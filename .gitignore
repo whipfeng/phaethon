@@ -52,3 +52,6 @@ subscription_cache/
 # Screenshots archive (local only)
 /screenshots/
 scripts/.env
+
+# AI CLI local state
+.cli-local/

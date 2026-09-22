@@ -55,3 +55,4 @@ scripts/.env
 
 # AI CLI local state
 .cli-local/
+scripts/signing.key

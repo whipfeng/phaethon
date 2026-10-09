@@ -408,7 +408,7 @@ mesh:
 ```yaml
 - name: proxy-a
   type: h_tunnel
-  url: http://203.0.113.10:<HT_PORT>/ui/resdata/
+  url: http://example.invalid/ui/resdata/
   password: "${PROXY_A_PASSWORD}"
   p2p: false  # 禁用 P2P，回退到传统 BIND 模式
 ```

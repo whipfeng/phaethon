@@ -20,5 +20,5 @@ Split TUN and Mesh into standalone pages, improve rules UX.
 ## Deployed
 
 - VM (198.51.100.65): verified
-- QG (192.0.2.40): verified
+- QG (192.0.2.41): verified
 - JF: N/A (h_tunnel only, no admin TUN/Mesh)

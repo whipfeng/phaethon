@@ -56,3 +56,9 @@ scripts/.env
 # AI CLI local state
 .cli-local/
 scripts/signing.key
+
+# Other AI CLI local settings
+.cli-local/
+
+# Local archive (untracked clutter moved here)
+/archive/

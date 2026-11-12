@@ -3499,5 +3499,10 @@ allowlist。新增 `wsEnabledFor` 单测覆盖默认值与开关。
 - 即 mesh/OS ≈ 0.96×（down）、1.15×（up），与显式开启 WS 时一致，且本轮
   未再出现 ~5.5s 离群。
 
-**待办**：desk-c 仍是 626（WS 默认关闭），需换 628 包后其 `desk-proxy` 才会
-默认走 WS；via SSH 路径尚未复测。
+**desk-c 升级**：desk-c 已换 `v0.8.0-628-g909dc1e-htid`，未设置
+`PHAETHON_HT_WS` 时 `desk-proxy` 直接建立
+`[HT-WS] persistent websocket established: url=ws://192.0.2.2:<JF_SERVICE_PORT>/...`；
+拓扑 `desk-c(1/5) ↔ jf(5/1)` 配对正常。qg/jf/desk-c 均为 628。
+
+**待办**：via SSH 路径尚未复测；“WS 握手失败回退 HTTP”未现场构造，
+依赖已有单测与回退分支。

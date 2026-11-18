@@ -5,10 +5,10 @@
 - 2026-11-17 22:03：通过 qg 控制台上传 v0.8.2 包并 POST publish；
   publish 响应前 SSH 连接被 reset（desk-b 的 mesh 连接断开）。
 - 2026-11-18 10:47：复核发现 desk-b 离线：
-  - `desk-b.phn` 被 qg 解析为本地 fakeIP `100.0.0.103`（非 desk-b 子网），控制台无响应；
+  - `desk-b.phn` 被 qg 解析为本地 fakeIP `<IP_OTHER_006>`（非 desk-b 子网），控制台无响应；
   - jf 的 peers 只有 gg/qg/qgw，没有 desk-b；
   - qg 拓扑中没有 desk-b 的边；
-  - 内置 SSH（mesh IP `100.84.1.21:22`）`Connection reset`。
+  - 内置 SSH（mesh IP `<IP_desk-b_MESH_A>:22`）`Connection reset`。
 
 ## 影响
 

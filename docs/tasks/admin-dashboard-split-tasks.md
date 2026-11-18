@@ -19,6 +19,6 @@ Split TUN and Mesh into standalone pages, improve rules UX.
 
 ## Deployed
 
-- VM (<IP>): verified
-- QG (<IP>): verified
+- VM (<IP_VM_OS>): verified
+- QG (<IP_QG_OLD_41>): verified
 - JF: N/A (h_tunnel only, no admin TUN/Mesh)

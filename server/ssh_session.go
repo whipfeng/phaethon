@@ -39,7 +39,32 @@ func sessionEnv() []string {
 		}
 		out = append(out, kv)
 	}
+	// Windows processes normally carry no locale variables. A POSIX shell and
+	// every tmux server started from it then fall back to the C locale, where
+	// UTF-8 is treated as individual bytes (mojibake) and CJK is one column
+	// wide (cursor and layout drift). Supply a UTF-8 locale when the worker
+	// has none.
+	if !hasUTF8Locale(out) {
+		out = append(out, "LANG=C.UTF-8", "LC_ALL=C.UTF-8")
+	}
 	return out
+}
+
+// hasUTF8Locale reports whether the environment already selects a UTF-8
+// locale. LC_ALL wins over LANG, but either one being UTF-8 is enough here.
+func hasUTF8Locale(env []string) bool {
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, "LANG=") &&
+			!strings.HasPrefix(kv, "LC_ALL=") &&
+			!strings.HasPrefix(kv, "LC_CTYPE=") {
+			continue
+		}
+		v := strings.ToUpper(kv[strings.IndexByte(kv, '=')+1:])
+		if strings.Contains(v, "UTF-8") || strings.Contains(v, "UTF8") {
+			return true
+		}
+	}
+	return false
 }
 
 // sessionProc 抽象被拉起进程的双向管道与生命周期。

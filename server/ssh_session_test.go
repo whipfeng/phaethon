@@ -47,6 +47,30 @@ func TestSessionEnvFiltersWorkerAndSessionManagerVars(t *testing.T) {
 	}
 }
 
+// TestSessionEnvProvidesUTF8Locale Windows 上没有 LANG 时，会话必须拿到 UTF-8
+// locale，否则 tmux 以 C locale 渲染中文会乱码且宽字符错位。
+func TestSessionEnvProvidesUTF8Locale(t *testing.T) {
+	t.Setenv("LANG", "")
+	t.Setenv("LC_ALL", "")
+	t.Setenv("LC_CTYPE", "")
+
+	env := sessionEnv()
+	has := func(key string) bool {
+		for _, kv := range env {
+			if strings.HasPrefix(kv, key+"=") {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("LANG") || !has("LC_ALL") {
+		t.Fatalf("session env must provide a UTF-8 locale, got %v", env)
+	}
+	if !hasUTF8Locale(env) {
+		t.Fatalf("session env locale is not UTF-8")
+	}
+}
+
 // TestResolveShellDBOverride 配置了 shell 时必须优先于自动探测。
 func TestResolveShellDBOverride(t *testing.T) {
 	setupShellTestDB(t)

@@ -152,6 +152,13 @@ func RelayWithRateLimit(left, right net.Conn, upLimiter, downLimiter *config.Rat
 
 // GenerateSelfSignedCert generates a self-signed TLS certificate.
 func GenerateSelfSignedCert() (tls.Certificate, error) {
+	return GenerateSelfSignedCertForHosts()
+}
+
+// GenerateSelfSignedCertForHosts generates a self-signed certificate that
+// carries the given DNS names / IPs as SAN (and the first one as CN), so
+// clients that check the certificate hostname against their SNI still pass.
+func GenerateSelfSignedCertForHosts(hosts ...string) (tls.Certificate, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return tls.Certificate{}, err
@@ -168,6 +175,24 @@ func GenerateSelfSignedCert() (tls.Certificate, error) {
 		ExtKeyUsage: []x509.ExtKeyUsage{
 			x509.ExtKeyUsageServerAuth,
 		},
+	}
+
+	for _, h := range hosts {
+		h = strings.TrimSuffix(strings.TrimSpace(h), ".")
+		if h == "" {
+			continue
+		}
+		if ip := net.ParseIP(h); ip != nil {
+			template.IPAddresses = append(template.IPAddresses, ip)
+		} else {
+			template.DNSNames = append(template.DNSNames, strings.ToLower(h))
+		}
+	}
+	switch {
+	case len(template.DNSNames) > 0:
+		template.Subject.CommonName = template.DNSNames[0]
+	case len(template.IPAddresses) > 0:
+		template.Subject.CommonName = template.IPAddresses[0].String()
 	}
 
 	certDER, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
@@ -355,11 +380,11 @@ func GlobalLogLevel() LogLevel {
 // RotatingFileWriter implements io.Writer with size-based log rotation.
 // When the file exceeds maxSize, it renames to .old and starts fresh.
 type RotatingFileWriter struct {
-	mu       sync.Mutex
-	file     *os.File
-	path     string
-	maxSize  int64
-	curSize  int64
+	mu      sync.Mutex
+	file    *os.File
+	path    string
+	maxSize int64
+	curSize int64
 }
 
 // NewRotatingFileWriter creates a rotating file writer.

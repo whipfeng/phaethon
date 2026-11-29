@@ -240,13 +240,17 @@
             </div>
             <form id="ssh-key-form" onsubmit="addSSHKey(event)">
                 <div class="form-group">
-                    <label data-i18n="admin.sshKeyName">备注</label>
-                    <input type="text" id="ssh-key-name" class="form-control" placeholder="备注（设备/归属）" data-i18n-placeholder="admin.sshKeyNamePh">
+                    <label data-i18n="admin.sshKeyNameOpt">备注（可选）</label>
+                    <input type="text" id="ssh-key-name" class="form-control" placeholder="备注（设备/归属，可选）" data-i18n-placeholder="admin.sshKeyNamePh">
                 </div>
                 <div class="form-group">
                     <label data-i18n="admin.sshKeyPub">公钥</label>
-                    <textarea id="ssh-key-pubkey" class="form-control" rows="4" placeholder="ssh-ed25519 AAAA... comment（authorized_keys 单行）" data-i18n-placeholder="admin.sshKeyPubPh" required></textarea>
+                    <textarea id="ssh-key-pubkey" class="form-control" rows="4" placeholder="ssh-ed25519 AAAA... [注释可选]（authorized_keys 单行）" data-i18n-placeholder="admin.sshKeyPubPh" required></textarea>
+                    <p class="text-muted" style="margin-top:0.25rem; font-size:0.85em;" data-i18n="admin.sshKeyPubHelp">
+                        格式：ssh-ed25519 / ssh-rsa … 空格 公钥内容，末尾注释非必填。
+                    </p>
                 </div>
+                <div id="ssh-key-error" class="text-muted" style="display:none; color:var(--danger); margin-bottom:0.5rem;"></div>
                 <div class="form-actions">
                     <button type="button" onclick="closeSSHKeyModal()" class="btn btn-outline" data-i18n="common.cancel">取消</button>
                     <button type="submit" class="btn btn-primary" data-i18n="common.add">添加</button>
@@ -287,6 +291,23 @@
         const el = document.getElementById('ssh-status');
         el.textContent = msg || '';
         el.style.color = isErr ? 'var(--danger)' : 'var(--text-muted)';
+    }
+
+    function T(key, fallback) {
+        return (typeof i18n !== 'undefined') ? i18n.t(key, fallback) : fallback;
+    }
+
+    // 操作反馈统一走右下角 toast，与代理/映射等页面保持一致。
+    function toast(msg, type) {
+        if (typeof showToast === 'function') showToast(msg, type);
+        else sshStatus(msg, type === 'error');
+    }
+
+    function sshKeyError(msg) {
+        const el = document.getElementById('ssh-key-error');
+        if (!el) return;
+        el.textContent = msg || '';
+        el.style.display = msg ? '' : 'none';
     }
 
     function renderSSHPTY(pty) {
@@ -403,9 +424,9 @@
                 document.execCommand('copy');
                 document.body.removeChild(ta);
             }
-            sshStatus('公钥已复制到剪贴板');
+            toast(T('admin.sshCopied', '公钥已复制到剪贴板'), 'success');
         } catch (err) {
-            sshStatus('复制失败，请手动选择公钥文本：' + err.message, true);
+            toast(T('admin.sshCopyFailed', '复制失败，请手动选择公钥文本') + '：' + err.message, 'error');
         }
     };
 
@@ -438,6 +459,7 @@
 
     window.openSSHKeyModal = function() {
         document.getElementById('ssh-key-form').reset();
+        sshKeyError('');
         document.getElementById('ssh-key-modal').classList.remove('hidden');
     };
 
@@ -449,21 +471,30 @@
         if (event) event.preventDefault();
         const name = document.getElementById('ssh-key-name').value.trim();
         const pubkey = document.getElementById('ssh-key-pubkey').value.trim();
-        if (!pubkey) { sshStatus('公钥内容不能为空', true); return; }
+        if (!pubkey) {
+            const msg = T('admin.sshKeyEmpty', '公钥内容不能为空');
+            sshKeyError(msg);
+            toast(msg, 'error');
+            return;
+        }
+        sshKeyError('');
         try {
             const res = await fetch('./api/ssh/keys', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({name: name, pubkey: pubkey})
             });
-            const data = await res.json();
+            const data = await res.json().catch(() => ({}));
             if (!res.ok) throw new Error(data.error || 'add fail');
             document.getElementById('ssh-key-form').reset();
             closeSSHKeyModal();
-            sshStatus('公钥已添加');
+            toast(T('admin.sshAdded', '公钥已添加'), 'success');
             loadSSH();
         } catch (err) {
-            sshStatus('Add failed: ' + err.message, true);
+            // 弹窗仍打开，错误就地显示在公钥框下方，避免用户看不到。
+            const msg = T('admin.sshAddFailed', '添加失败') + '：' + err.message;
+            sshKeyError(msg);
+            toast(msg, 'error');
         }
     };
 
@@ -471,10 +502,10 @@
         try {
             const res = await fetch('./api/ssh/keys/' + fpEnc, {method: 'DELETE'});
             if (!res.ok) throw new Error((await res.json()).error || 'delete fail');
-            sshStatus('公钥已删除');
+            toast(T('admin.sshDeleted', '公钥已删除'), 'success');
             loadSSH();
         } catch (err) {
-            sshStatus('Delete failed: ' + err.message, true);
+            toast(T('admin.sshDeleteFailed', '删除失败') + '：' + err.message, 'error');
         }
     };
 

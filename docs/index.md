@@ -109,6 +109,7 @@
 
 | 文档 | 描述 | 状态 |
 |------|------|------|
+| [edge-a-trojan-sni-dpi-20261130.md](issues/edge-a-trojan-sni-dpi-20261130.md) | edge-a trojan 映射 Shadowrocket 连不上：链路 DPI 精确拦截 example.com，含 SNI→密码严格化与证书 SAN 修复 | 已定位 |
 | [p2p-v8-mesh-regression.md](issues/p2p-v8-mesh-regression.md) | P2P v8 重写审查发现（10 项 + 路由环路分析，含阻断级 mesh 注册丢失） | 已修复（10/10） |
 | [shadowrocket-gg-ssh-idle-freeze.md](issues/shadowrocket-gg-ssh-idle-freeze.md) | Shadowrocket → GG → mesh SSH 空闲 freeze：两端 relay 日志闭环，确认关闭发起方为 SR 客户端 | 已结案 |
 | [full-code-audit-20261109.md](issues/full-code-audit-20261109.md) | 全仓功能设计与代码逻辑审计（6 组只读审阅，P0/P1/P2 清单 + 决策点 + 修复批次） | 待讨论 |

@@ -1,5 +1,7 @@
 # Mesh Gossip 协议优化与全网拓扑设计方案
 
+> **历史文档**：其中基于 hop 距离与邻居互证的传播模型已被 v11 链路状态取代，现行方案见 `mesh-link-state-convergence.md`。
+
 ## 背景
 
 ### 原始需求

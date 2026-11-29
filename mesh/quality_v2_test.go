@@ -134,7 +134,7 @@ func (s *hysteresisPeerSender) GetLinkNIC() *LinkNIC    { return s.nic }
 // TestApplyHysteresisBoundary verifies A4: a new nextHop is adopted only
 // when it beats the incumbent's CURRENT cost by ≥15%.
 func TestApplyHysteresisBoundary(t *testing.T) {
-	m := &MeshManager{nodeID: "self", topology: NewTopology()}
+	m := &MeshManager{nodeID: "self", topology: NewTopology("self")}
 	// The incumbent's first hop B must have a live LinkNIC, otherwise the
 	// retention branch never runs (audit item 19).
 	bSender := &hysteresisPeerSender{nodeID: "B"}
@@ -183,7 +183,7 @@ func TestApplyHysteresisBoundary(t *testing.T) {
 // TestApplyHysteresisDeadIncumbent verifies that a new path is adopted when
 // the incumbent's links no longer exist in the graph.
 func TestApplyHysteresisDeadIncumbent(t *testing.T) {
-	m := &MeshManager{nodeID: "self", topology: NewTopology()}
+	m := &MeshManager{nodeID: "self", topology: NewTopology("self")}
 	m.routeTable.Store(&routeTable{bestPaths: map[string]dijkstraResult{
 		"T": {NextHop: "B", Cost: 50, Path: []string{"B", "T"}},
 	}})
@@ -206,7 +206,7 @@ func TestApplyHysteresisDeadIncumbent(t *testing.T) {
 // incumbent's graph edges are still alive but its first-hop LinkNIC is gone
 // (peer no longer in topology), the incumbent is NOT retained.
 func TestApplyHysteresisDeadIncumbentNIC(t *testing.T) {
-	m := &MeshManager{nodeID: "self", topology: NewTopology()} // no peers registered
+	m := &MeshManager{nodeID: "self", topology: NewTopology("self")} // no peers registered
 	m.routeTable.Store(&routeTable{bestPaths: map[string]dijkstraResult{
 		"T": {NextHop: "B", Cost: 50, Path: []string{"B", "T"}, LinkNIC: NewLinkNIC(1, nil, "B", nil)},
 	}})

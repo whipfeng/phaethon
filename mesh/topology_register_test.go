@@ -30,7 +30,7 @@ func (s *linkTestSender) GetLinkNIC() *LinkNIC    { return nil }
 // configured proxies to the same peer (desk-proxy and desk-proxy_WS) must both stay
 // registered, otherwise the topology edge collapses to a single link.
 func TestRegisterPeerKeepsMultipleLinksToSameNode(t *testing.T) {
-	topo := NewTopology()
+	topo := NewTopology("self")
 	a := &linkTestSender{nodeID: "jf", proxy: "desk-proxy", localSeq: 11, remoteQ: 21}
 	b := &linkTestSender{nodeID: "jf", proxy: "desk-proxy_WS", localSeq: 12, remoteQ: 22}
 
@@ -45,7 +45,7 @@ func TestRegisterPeerKeepsMultipleLinksToSameNode(t *testing.T) {
 // TestRegisterPeerReplacesReconnectedLink: re-registering the same proxy with a
 // new seq is a reconnect of one link, not a second link.
 func TestRegisterPeerReplacesReconnectedLink(t *testing.T) {
-	topo := NewTopology()
+	topo := NewTopology("self")
 	old := &linkTestSender{nodeID: "jf", proxy: "desk-proxy", localSeq: 11, remoteQ: 21}
 	other := &linkTestSender{nodeID: "jf", proxy: "desk-proxy_WS", localSeq: 12, remoteQ: 22}
 	recon := &linkTestSender{nodeID: "jf", proxy: "desk-proxy", localSeq: 31, remoteQ: 41}
@@ -80,7 +80,7 @@ func TestRegisterPeerReplacesReconnectedLink(t *testing.T) {
 // TestRegisterPeerKeepsDistinctInboundLinks: links without a proxy name are
 // identified by their seq pair, so two inbound links from the same node stay.
 func TestRegisterPeerKeepsDistinctInboundLinks(t *testing.T) {
-	topo := NewTopology()
+	topo := NewTopology("self")
 	a := &linkTestSender{nodeID: "desk-a", localSeq: 5, remoteQ: 7}
 	b := &linkTestSender{nodeID: "desk-a", localSeq: 6, remoteQ: 8}
 
@@ -94,7 +94,7 @@ func TestRegisterPeerKeepsDistinctInboundLinks(t *testing.T) {
 
 // TestRegisterPeerKeepsDifferentNodes guards against over-eager dedupe.
 func TestRegisterPeerKeepsDifferentNodes(t *testing.T) {
-	topo := NewTopology()
+	topo := NewTopology("self")
 	topo.RegisterPeer(&linkTestSender{nodeID: "jf", proxy: "desk-proxy", localSeq: 1, remoteQ: 2})
 	topo.RegisterPeer(&linkTestSender{nodeID: "gg", proxy: "desk-proxy", localSeq: 1, remoteQ: 2})
 

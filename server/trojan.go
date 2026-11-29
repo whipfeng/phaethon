@@ -471,60 +471,62 @@ func StartTrojan(mapping *config.Mapping) (net.Listener, error) {
 	return startTLS(mapping.ListenAddr, mapping.Port, srv)
 }
 
+// normalizeSNI canonicalizes a TLS server name for routing. SNI is
+// case-insensitive and a trailing root dot is insignificant; config and
+// client hello must be normalized before comparison.
+func normalizeSNI(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimSuffix(s, ".")
+	return strings.ToLower(s)
+}
+
 // StartTrojanSNI starts a Trojan server with SNI-based routing for multiple mappings on the same port
 func StartTrojanSNI(mappings []*config.Mapping, port int) (net.Listener, error) {
-	// Build SNI -> mapping/cert maps
+	// Build SNI -> mapping/cert maps. Fallback order for an unmatched SNI:
+	// the mapping with an empty Sni, then a sole mapping on this port. With
+	// several SNI mappings and no default, the connection is rejected rather
+	// than silently routed to another mapping's password.
 	sniCerts := make(map[string]*tls.Certificate)
 	sniMappings := make(map[string]*config.Mapping)
 	var defaultCert *tls.Certificate
 	var defaultMapping *config.Mapping
+	solo := len(mappings) == 1
 
 	for _, m := range mappings {
-		cert, err := util.GenerateSelfSignedCert()
+		cert, err := util.GenerateSelfSignedCertForHosts(m.Sni)
 		if err != nil {
 			return nil, fmt.Errorf("trojan-sni: generate cert fail: %w", err)
 		}
-		if m.Sni != "" {
-			sniCerts[m.Sni] = &cert
-			sniMappings[m.Sni] = m
+		if key := normalizeSNI(m.Sni); key != "" {
+			if prev, dup := sniMappings[key]; dup {
+				util.LogModuleWarn("trojan", "duplicate SNI %q on port %d: mapping %q overrides %q", key, port, m.Name, prev.Name)
+			}
+			sniCerts[key] = &cert
+			sniMappings[key] = m
+			if solo {
+				defaultCert = &cert
+				defaultMapping = m
+			}
 		} else {
 			defaultCert = &cert
 			defaultMapping = m
 		}
 	}
 
-	if defaultCert == nil && len(sniCerts) > 0 {
-		for sni, cert := range sniCerts {
-			defaultCert = cert
-			defaultMapping = sniMappings[sni]
-			break
-		}
-	}
-
-	// Build a single tls.Config with GetConfigForClient for SNI-based cert selection.
-	// Certificates is also set as a fallback — GetConfigForClient always returns
-	// a per-SNI config in the current implementation, but keeping the fallback
-	// makes the code more defensive against future changes.
-	var allCerts []tls.Certificate
-	for _, cert := range sniCerts {
-		allCerts = append(allCerts, *cert)
-	}
-	if defaultCert != nil {
-		allCerts = append(allCerts, *defaultCert)
-	}
-
 	tlsConf := &tls.Config{
-		Certificates: allCerts,
+		MinVersion: tls.VersionTLS12,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			sni := hello.ServerName
+			sni := normalizeSNI(hello.ServerName)
 			cert, ok := sniCerts[sni]
 			if !ok {
 				cert = defaultCert
 			}
 			if cert == nil {
-				return nil, fmt.Errorf("no cert for SNI: %s", sni)
+				util.LogModuleWarn("trojan", "reject unknown SNI=%q from %s (no default mapping)", hello.ServerName, hello.Conn.RemoteAddr())
+				return nil, fmt.Errorf("no cert for SNI: %q", hello.ServerName)
 			}
 			return &tls.Config{
+				MinVersion:   tls.VersionTLS12,
 				Certificates: []tls.Certificate{*cert},
 			}, nil
 		},
@@ -564,7 +566,7 @@ func StartTrojanSNI(mappings []*config.Mapping, port int) (net.Listener, error) 
 				// minutes instead of the OS-default ~2h black hole.
 				configureTCPConn(tlsConn)
 
-				sni := tlsConn.ConnectionState().ServerName
+				sni := normalizeSNI(tlsConn.ConnectionState().ServerName)
 				m, ok := sniMappings[sni]
 				if !ok {
 					m = defaultMapping

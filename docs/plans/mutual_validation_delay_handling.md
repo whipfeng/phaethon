@@ -1,5 +1,7 @@
 # 节点级互相印证处理传播延迟示例
 
+> **历史文档**：v11 已改为链路状态（版本 + TTL + floor），不再使用邻居互证。现行方案见 `mesh-link-state-convergence.md`。
+
 ## 场景
 - X 和 Y 是邻居
 - Z 是中间节点，从 X 和 Y 接收 gossip

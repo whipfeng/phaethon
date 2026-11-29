@@ -26,6 +26,10 @@ import (
 
 const (
 	MeshDomainSuffix = "phn"
+
+	// ownLSAVersionBucket persists each node's last issued LSA version, so an
+	// origin's version stays monotonic across restarts and clock steps.
+	ownLSAVersionBucket = "mesh_lsa_version"
 )
 
 func NodeDomain(nodeID string) string {
@@ -133,7 +137,8 @@ type MeshPeerInfo struct {
 	LossRate    float64   `json:"lossRate,omitempty"`    // loss rate (0.0-1.0)
 }
 
-// PeerWithHop pairs a peer sender with its hop count.
+// PeerWithHop pairs a peer sender with the handshake marker it carried
+// (0 = sender's own LSA, 1 = relayed). It is not a distance.
 type PeerWithHop struct {
 	Peer PeerSender
 	Hop  int
@@ -387,6 +392,17 @@ type MeshManager struct {
 	// Updated atomically by criticalWorker after modifying topology.peers.
 	topologySnapshot atomic.Value // stores *TopologySnapshot
 
+	// Own link-state advertisement version. Each node is the sole producer of
+	// its own LSA; the version is seeded from the wall clock and bumped on
+	// every issuance so a restart cannot move it backwards past peers' prune
+	// floors. The last issued value is persisted, because a peer that pruned
+	// the old incarnation keeps its version as a floor — a wall-clock-only
+	// seed would be rejected forever if the clock stepped backwards (VM
+	// snapshot restore, RTC-less device, NTP correction).
+	ownLSAMu     sync.Mutex
+	ownLSAVer    uint64
+	ownLSALoaded bool
+
 	// DNS hijacker and Fake-IP pool (mesh DNS service)
 	dnsHijacker *DNSHijacker
 	fakeIPPool  *FakeIPPool
@@ -430,11 +446,9 @@ type MeshManager struct {
 	OnPeerRegistered func(nodeID string)
 }
 
-// nodeInfo stores information about a discovered node (from claimedSubnets).
+// nodeInfo stores information about a discovered node (from its LSA).
 type nodeInfo struct {
-	sender PeerSender // nil for own node
 	subnet *net.IPNet
-	hop    int
 }
 
 // routeTable is an immutable snapshot of routing state, swapped atomically.
@@ -471,7 +485,7 @@ func NewMeshManager(nodeID string, vip net.IP, additionalVIPs []net.IP, subnet *
 		subnetStr:       subnetStr,
 		domainSuffixes:  domainSuffixes,
 		advertise:       canonicalizeCIDRs(advertise),
-		topology:        NewTopology(),
+		topology:        NewTopology(nodeID),
 		network:         network,
 		subnetPrefixLen: subnetPrefixLen,
 		closeCh:         make(chan struct{}),
@@ -1129,8 +1143,9 @@ func (m *MeshManager) ResolveDomainSubnet(src net.IP, domain string) (*net.IPNet
 		return nil, false
 	}
 
-	// Local node (sender == nil) → use local pool
-	if nodeInfo.sender == nil {
+	// Local node → use local pool. Identity, not a nil sender, decides this:
+	// indirect nodes also have no direct sender.
+	if selectedNodeID == m.nodeID {
 		util.LogModuleDebug("mesh", "[MESH] ResolveDomainSubnet(%s): node %s is local, use local pool", domain, selectedNodeID)
 		return nil, false
 	}
@@ -1660,54 +1675,57 @@ func (m *MeshManager) GetFullTopology() map[string]interface{} {
 		}
 	}
 
-	// Learned edges from ClaimedSubnets.Neighbors
-	// Each claim's Neighbors field lists the origin's direct neighbors with link quality
-	for _, p := range peers {
-		for _, cs := range p.ClaimedSubnets {
-			for _, neighbor := range cs.Neighbors {
-				// Drop self-edges learned from gossip (stale/looping carriers).
-				if cs.NodeID == neighbor.NodeID {
-					continue
-				}
-				key := edgeKey(cs.NodeID, neighbor.NodeID)
+	// Learned edges from the flooded link-state database. Each origin's LSA is
+	// the authoritative, versioned statement of its direct links; an expired
+	// LSA disappears from the graph together with the routes it backed.
+	lsas := m.topology.GetLSAs()
+	for _, lsa := range lsas {
+		if lsa.Origin == "" || lsa.Origin == m.nodeID {
+			continue
+		}
+		for _, neighbor := range lsa.Neighbors {
+			// Drop self-edges learned from gossip (stale/looping carriers).
+			if lsa.Origin == neighbor.NodeID {
+				continue
+			}
+			key := edgeKey(lsa.Origin, neighbor.NodeID)
 
-				// Convert GossipLink to FullTopologyLink
-				var links []FullTopologyLink
-				for _, gossipLink := range neighbor.Links {
-					cost := linkCost(gossipLink.SRTT, gossipLink.LossRate, gossipLink.RetransRate, gossipLink.DropRate, gossipLink.SojournMs, 1.0)
-					links = append(links, FullTopologyLink{
-						LocalSeq:     gossipLink.LocalSeq,
-						RemoteSeq:    gossipLink.RemoteSeq,
-						FriendlyName: gossipLink.FriendlyName,
-						SRTT:         gossipLink.SRTT,
-						LossRate:     gossipLink.LossRate,
-						RetransRate:  gossipLink.RetransRate,
-						Cost:         cost,
-					})
-				}
+			// Convert GossipLink to FullTopologyLink
+			var links []FullTopologyLink
+			for _, gossipLink := range neighbor.Links {
+				cost := linkCost(gossipLink.SRTT, gossipLink.LossRate, gossipLink.RetransRate, gossipLink.DropRate, gossipLink.SojournMs, 1.0)
+				links = append(links, FullTopologyLink{
+					LocalSeq:     gossipLink.LocalSeq,
+					RemoteSeq:    gossipLink.RemoteSeq,
+					FriendlyName: gossipLink.FriendlyName,
+					SRTT:         gossipLink.SRTT,
+					LossRate:     gossipLink.LossRate,
+					RetransRate:  gossipLink.RetransRate,
+					Cost:         cost,
+				})
+			}
 
-				if edge, exists := edgeSet[key]; exists {
-					// Edge already exists (from local peers), add learned links
-					// Deduplicate by seq pair
-					for _, link := range links {
-						linkExists := false
-						for _, existingLink := range edge.Links {
-							if existingLink.LocalSeq == link.LocalSeq && existingLink.RemoteSeq == link.RemoteSeq {
-								linkExists = true
-								break
-							}
-						}
-						if !linkExists {
-							edge.Links = append(edge.Links, link)
+			if edge, exists := edgeSet[key]; exists {
+				// Edge already exists (from local peers), add learned links
+				// Deduplicate by seq pair
+				for _, link := range links {
+					linkExists := false
+					for _, existingLink := range edge.Links {
+						if existingLink.LocalSeq == link.LocalSeq && existingLink.RemoteSeq == link.RemoteSeq {
+							linkExists = true
+							break
 						}
 					}
-				} else {
-					// Create new edge with learned links
-					edgeSet[key] = &FullTopologyEdge{
-						From:  cs.NodeID,
-						To:    neighbor.NodeID,
-						Links: links,
+					if !linkExists {
+						edge.Links = append(edge.Links, link)
 					}
+				}
+			} else {
+				// Create new edge with learned links
+				edgeSet[key] = &FullTopologyEdge{
+					From:  lsa.Origin,
+					To:    neighbor.NodeID,
+					Links: links,
 				}
 			}
 		}
@@ -1719,23 +1737,21 @@ func (m *MeshManager) GetFullTopology() map[string]interface{} {
 		for _, nodeID := range []string{e.From, e.To} {
 			if !nodeSet[nodeID] {
 				nodeSet[nodeID] = true
-				// Try to find subnet info from peers' claimed subnets
+				// Find subnet info from the origin's LSA
 				var vip, subnet string
-				for _, p := range peers {
-					for _, cs := range p.ClaimedSubnets {
-						if cs.NodeID == nodeID {
-							subnet = cs.SubnetStr
-							if cs.Subnet != nil {
-								if v := DeriveVIPFromSubnet(cs.Subnet); v != nil {
-									vip = v.String()
-								}
-							}
-							break
-						}
+				for _, lsa := range lsas {
+					if lsa.Origin != nodeID || lsa.Subnet == "" {
+						continue
 					}
-					if subnet != "" {
-						break
+					_, ipNet, err := net.ParseCIDR(lsa.Subnet)
+					if err != nil {
+						continue
 					}
+					subnet = ipNet.String()
+					if v := DeriveVIPFromSubnet(ipNet); v != nil {
+						vip = v.String()
+					}
+					break
 				}
 				nodes = append(nodes, FullTopologyNode{
 					NodeID: nodeID,
@@ -2035,18 +2051,6 @@ func (m *MeshManager) ResolveMeshDomain(domain string) net.IP {
 	return nil
 }
 
-// claimHopFor returns the peer's claim hop for the given origin nodeID —
-// the real distance to the origin through that peer. ok=false when the
-// peer carries no claim for the nodeID (copy without path support).
-func claimHopFor(peer *PeerInfo, nodeID string) (int, bool) {
-	for _, cs := range peer.ClaimedSubnets {
-		if cs.NodeID == nodeID {
-			return cs.Hop, true
-		}
-	}
-	return 0, false
-}
-
 func (m *MeshManager) recomputeRoutes() {
 	// Take all snapshots under lock upfront to minimize lock holding time
 	m.mu.RLock()
@@ -2070,18 +2074,16 @@ func (m *MeshManager) recomputeRoutes() {
 	}
 	util.LogModuleInfo("mesh", "[RECOMPUTE-ROUTES] node=%s peerCount=%d peers=%v", m.nodeID, len(peers), peerIDs)
 
-	// Collect all peers per prefix (not just the best one).
+	// Collect all owners per prefix (not just the best one).
 	// ownPrefixes tracks prefixes owned by this node (no forwarding needed).
 	type peerEntry struct {
-		sender PeerSender
-		hop    int
 		prefix *net.IPNet
-		owner  string // nodeID anchoring this entry (display only)
+		owner  string // LSA origin
 	}
 	allEntries := make(map[string][]peerEntry)
 	ownPrefixes := make(map[string]bool)
 
-	// Own subnet (Hop=0) — this node owns it, no forwarding.
+	// Own subnet — this node owns it, no forwarding.
 	_, ownSubnet, _ := net.ParseCIDR(m.subnetStr)
 	if ownSubnet != nil {
 		ownPrefixes[ownSubnet.String()] = true
@@ -2096,46 +2098,30 @@ func (m *MeshManager) recomputeRoutes() {
 		ownPrefixes[canon] = true
 	}
 
-	// Peer routes (non-mesh, referencing owner node). Candidate score =
-	// the sender's claim hop for the owner (= real distance through that
-	// peer); candidates without claim support are invalid and dropped.
-	for _, peer := range peers {
-		if peer.Sender == nil {
+	// Non-mesh routes and mesh subnets come from the flooded link-state
+	// database: each origin's LSA is the sole source of what that node owns,
+	// so a partitioned owner disappears together with its LSA after LSATTL.
+	lsas := m.topology.GetLSAs()
+	for _, lsa := range lsas {
+		if lsa.Origin == "" || lsa.Origin == m.nodeID {
 			continue
 		}
-		for _, r := range peer.Routes {
-			hop, ok := claimHopFor(peer, r.NodeID)
-			if !ok {
-				continue // No claim support for the owner, drop the copy
-			}
-			// Key by the canonical network, not the peer's textual form:
-			// different owners may advertise the same network as
-			// "192.0.2.12/24" and "192.0.2.0/24".
-			_, canon, ok := canonicalCIDR(r.PrefixStr)
+		for _, r := range lsa.Routes {
+			ipNet, canon, ok := canonicalCIDR(r)
 			if !ok {
 				continue
 			}
-			allEntries[canon] = append(allEntries[canon], peerEntry{peer.Sender, hop, r.Prefix, r.NodeID})
+			allEntries[canon] = append(allEntries[canon], peerEntry{ipNet, lsa.Origin})
 		}
-	}
-
-	// Peer claimed subnets (mesh routing)
-	for _, peer := range peers {
-		if peer.Sender == nil {
+		if lsa.Subnet == "" {
 			continue
 		}
-		if peer.Subnet != nil {
-			key := peer.Subnet.String()
-			allEntries[key] = append(allEntries[key], peerEntry{peer.Sender, 1, peer.Subnet, peer.NodeID()})
+		_, ipNet, err := net.ParseCIDR(lsa.Subnet)
+		if err != nil {
+			continue
 		}
-		for _, cs := range peer.ClaimedSubnets {
-			// The peer's own claim (hop=1, own nodeID) duplicates the
-			// peer.Subnet entry already appended above.
-			if cs.Hop == 1 && cs.NodeID == peer.NodeID() {
-				continue
-			}
-			allEntries[cs.SubnetStr] = append(allEntries[cs.SubnetStr], peerEntry{peer.Sender, cs.Hop, cs.Subnet, cs.NodeID})
-		}
+		key := ipNet.String()
+		allEntries[key] = append(allEntries[key], peerEntry{ipNet, lsa.Origin})
 	}
 
 	// Build MeshRoute slice: exclude own prefixes from peer routes.
@@ -2272,73 +2258,34 @@ func (m *MeshManager) recomputeRoutes() {
 		}
 	}
 
-	// Build a map of nodeID → (subnet, hop) from ClaimedSubnets
-	type nodeInfoLocal struct {
-		subnet *net.IPNet
-		hop    int
-	}
-	nodeIDToInfo := make(map[string]nodeInfoLocal)
-	for _, peer := range peers {
-		if peer.Sender == nil {
+	// Add every origin's domain suffixes from the link-state database as
+	// dynamic — every owner of the same suffix is kept so the admin view and
+	// per-flow election see all of them. A suffix the local node also declares
+	// still resolves locally (see selectEgressNodeIDForDomain).
+	for _, lsa := range lsas {
+		if lsa.Origin == "" || lsa.Origin == m.nodeID {
 			continue
 		}
-		// Peer's own subnet
-		if peer.Subnet != nil {
-			if _, exists := nodeIDToInfo[peer.NodeID()]; !exists {
-				nodeIDToInfo[peer.NodeID()] = nodeInfoLocal{peer.Subnet, 1}
-			}
-		}
-		// Peer's learned claims
-		for _, cs := range peer.ClaimedSubnets {
-			if existing, exists := nodeIDToInfo[cs.NodeID]; !exists || cs.Hop < existing.hop {
-				nodeIDToInfo[cs.NodeID] = nodeInfoLocal{cs.Subnet, cs.Hop}
-			}
+		for _, suffix := range lsa.Domains {
+			domainTrie.Insert(suffix, lsa.Origin, RouteSourceDynamic)
 		}
 	}
 
-	// Add peer domain suffixes (from gossip) as dynamic — every owner of the
-	// same suffix is kept so the admin view and per-flow election see all of
-	// them. A suffix the local node also declares still resolves locally
-	// (see selectEgressNodeIDForDomain).
-	for _, peer := range peers {
-		if peer.Sender == nil {
-			continue
-		}
-		for _, entry := range peer.DomainSuffixes {
-			// Insert into unified trie with dynamic source
-			domainTrie.Insert(entry.Suffix, entry.NodeID, RouteSourceDynamic)
-		}
-	}
-
-	// Static trie: auto-generate nodeID.phn entries from claimed subnets
+	// Static trie: auto-generate nodeID.phn entries from each origin's LSA.
 	type nodeClaim struct {
-		sender PeerSender
 		subnet *net.IPNet
-		hop    int
 	}
 	bestNodes := make(map[string]nodeClaim)
-	bestNodes[m.nodeID] = nodeClaim{nil, ownSubnet, 0}
-	for _, peer := range peers {
-		if peer.Sender == nil {
+	bestNodes[m.nodeID] = nodeClaim{ownSubnet}
+	for _, lsa := range lsas {
+		if lsa.Origin == "" || lsa.Origin == m.nodeID || lsa.Subnet == "" {
 			continue
 		}
-		nid := peer.NodeID()
-		if nid == "" || nid == m.nodeID {
+		_, ipNet, err := net.ParseCIDR(lsa.Subnet)
+		if err != nil {
 			continue
 		}
-		if peer.Subnet != nil {
-			if existing, ok := bestNodes[nid]; !ok || 1 < existing.hop {
-				bestNodes[nid] = nodeClaim{peer.Sender, peer.Subnet, 1}
-			}
-		}
-		for _, cs := range peer.ClaimedSubnets {
-			if cs.NodeID == m.nodeID || cs.NodeID == "" {
-				continue
-			}
-			if existing, ok := bestNodes[cs.NodeID]; !ok || cs.Hop < existing.hop {
-				bestNodes[cs.NodeID] = nodeClaim{peer.Sender, cs.Subnet, cs.Hop}
-			}
-		}
+		bestNodes[lsa.Origin] = nodeClaim{ipNet}
 	}
 	// Insert nodeID.phn entries into unified domain trie as static
 	for nid := range bestNodes {
@@ -2356,17 +2303,13 @@ func (m *MeshManager) recomputeRoutes() {
 	// Convert bestNodes to nodeMap for routeTable
 	nodeMap := make(map[string]*nodeInfo)
 	for nid, claim := range bestNodes {
-		nodeMap[nid] = &nodeInfo{
-			sender: claim.sender,
-			subnet: claim.subnet,
-			hop:    claim.hop,
-		}
+		nodeMap[nid] = &nodeInfo{subnet: claim.subnet}
 	}
 
-	// Build topology graph and compute best paths using Dijkstra
-	// Use neighbor-validated claims to prevent stale nodes/links from persisting
-	validatedClaims := m.buildValidatedClaims(peers)
-	graph := m.buildTopologyGraph(validatedClaims)
+	// Build the topology graph from the flooded link-state database and
+	// compute best paths with Dijkstra. LSAs are version-gated and age out
+	// after LSATTL, so no neighbor mutual-validation pass is needed.
+	graph := m.buildTopologyGraph(peers, lsas)
 	bestPaths := dijkstra(graph, m.nodeID)
 	bestPaths = m.applyHysteresis(graph, bestPaths)
 
@@ -2463,11 +2406,11 @@ func (m *MeshManager) recomputeRoutes() {
 	}
 	// Log auto-generated nodeID.phn entries
 	var autoDomains []string
-	for nid, entry := range bestNodes {
-		if entry.sender == nil {
+	for nid := range bestNodes {
+		if nid == m.nodeID {
 			autoDomains = append(autoDomains, fmt.Sprintf("%s.phn(self)", nid))
 		} else {
-			autoDomains = append(autoDomains, fmt.Sprintf("%s.phn(→%s,hop=%d)", nid, entry.sender.GetNodeID(), entry.hop))
+			autoDomains = append(autoDomains, fmt.Sprintf("%s.phn", nid))
 		}
 	}
 	util.LogModuleInfo("mesh", "[MESH] domain trie: auto nodeID.phn entries=%v", autoDomains)
@@ -2535,8 +2478,9 @@ func (m *MeshManager) findNextHops(dstIP net.IP) []PeerWithHop {
 }
 
 // findNextHopsFallback is the fallback logic when Dijkstra paths are not available.
-// Returns ALL peers (including multiple links to same node) sorted by hop count.
-// Multi-link load balancing is handled by SendToNode (design §2.8).
+// Returns ALL peers carrying a claim for the target (including multiple links to
+// the same node); multi-link load balancing is handled by SendToNode (§2.8).
+// The Hop field is only the handshake marker, so ties fall through to link cost.
 func (m *MeshManager) findNextHopsFallback(targetNodeIDs []string, peers []*PeerInfo) []PeerWithHop {
 	type peerWithHop struct {
 		peer PeerSender
@@ -2620,7 +2564,7 @@ func (m *MeshManager) criticalWorker() {
 				info := ev.gossip
 				util.LogModuleDebug("mesh", "[MESH] gossip from %s: routes=%d domainSuffixes=%d claimedSubnets=%d",
 					ev.sender.GetNodeID(), len(info.Routes), len(info.DomainSuffixes), len(info.ClaimedSubnets))
-				if m.topology.UpdateGossip(ev.sender, info) {
+				if accepted, _ := m.topology.UpdateGossip(ev.sender, info); accepted {
 					m.updateTopologySnapshot()
 					m.recomputeRoutes()
 					db.BumpRuntimeVersion("mesh")
@@ -2648,6 +2592,14 @@ func (m *MeshManager) gossipWorker() {
 		case <-m.closeCh:
 			return
 		case <-ticker.C:
+			// Expire LSAs whose origin stopped refreshing. This is what
+			// converges a partitioned island to zero: no relay can keep an
+			// advertisement alive past LSATTL once its origin is gone.
+			if m.topology.pruneStaleLSAs(LSATTL) {
+				m.recomputeRoutes()
+				db.BumpRuntimeVersion("mesh")
+				util.LogModuleInfo("mesh", "[MESH] expired stale LSAs (ttl=%s)", LSATTL)
+			}
 			m.broadcastGossip()
 		case ev := <-m.normalCh:
 			switch ev.kind {
@@ -2717,7 +2669,6 @@ func (m *MeshManager) broadcastGossip() {
 		util.LogModuleDebug("mesh", "[MESH] broadcastGossip: no peers")
 		return
 	}
-	util.LogModuleDebug("mesh", "[MESH] broadcastGossip: sending to %d peers", len(allPeers))
 
 	m.mu.RLock()
 	advertise := make([]string, len(m.advertise))
@@ -2726,260 +2677,39 @@ func (m *MeshManager) broadcastGossip() {
 	copy(domainSuffixes, m.domainSuffixes)
 	m.mu.RUnlock()
 
-	// Build global claimed subnets table (mesh subnets)
-	type globalClaimEntry struct {
-		hop       int
-		nextHop   *PeerInfo // nil = own claim
-		nodeID    string
-		subnet    string
-		neighbors []GossipNeighbor
-	}
-	bestClaims := make(map[string]globalClaimEntry)
+	// Our own LSA: one authoritative advertisement, versioned by us on every
+	// issuance. Peers refill their LastSeen only from these newer versions,
+	// so a relayed copy can never keep a partitioned origin alive.
+	ownLSA := m.buildOwnLSA(allPeers, advertise, domainSuffixes)
+	ownLSA.Version = m.bumpOwnLSAVersion()
 
-	// Collect own neighbors (direct peer nodeIDs with link quality)
-	// Group links by nodeID (support multiple links between same nodes)
-	neighborMap := make(map[string]*GossipNeighbor)
-	for _, peer := range allPeers {
-		if peer.Sender != nil {
-			nodeID := peer.NodeID()
-			if _, ok := neighborMap[nodeID]; !ok {
-				neighborMap[nodeID] = &GossipNeighbor{
-					NodeID: nodeID,
-					Links:  []GossipLink{},
-				}
-			}
-			// Get seq values for gossip advertisement
-			localSeq := peer.Sender.GetLocalSeq()
-			remoteSeq := peer.Sender.GetRemoteSeq()
-			friendlyName := peer.Sender.GetFriendlyName() // empty for passive peers
+	// The flooded link-state database. Every entry is forwarded verbatim with
+	// its origin's version; we never rewrite hops or pick a "best" copy.
+	lsas := m.topology.GetLSAs()
 
-			link := GossipLink{
-				LocalSeq:     localSeq,
-				RemoteSeq:    remoteSeq,
-				FriendlyName: friendlyName,
-			}
-
-			// Use localSeq as internal key for qualityTracker
-			if m.qualityTracker != nil {
-				quality := m.qualityTracker.Get(nodeID, localSeq)
-				avgRTT, lossRate, jitter := quality.Stats()
-				link.SRTT = float64(avgRTT) / float64(time.Millisecond) // Preserve sub-millisecond precision
-				link.LossRate = lossRate
-				link.Jitter = jitter
-				dropRate, sojournMs := quality.EgressStats()
-				link.DropRate = dropRate
-				link.SojournMs = sojournMs
-				if r, ok := quality.RetransRate(); ok {
-					link.RetransRate = r
-				}
-			}
-			neighborMap[nodeID].Links = append(neighborMap[nodeID].Links, link)
-		}
-	}
-
-	// Convert map to slice
-	ownNeighbors := make([]GossipNeighbor, 0, len(neighborMap))
-	for _, neighbor := range neighborMap {
-		ownNeighbors = append(ownNeighbors, *neighbor)
-	}
-
-	// Own claim (Hop=0, with neighbors)
-	bestClaims[m.subnetStr] = globalClaimEntry{0, nil, m.nodeID, m.subnetStr, ownNeighbors}
-
-	// Peer claims
+	debug := util.GetModuleLogLevel("mesh") <= util.LogLevelDebug
 	for _, peer := range allPeers {
 		if peer.Sender == nil {
 			continue
 		}
-		// Peer's learned claims (includes peer's own subnet with hop=1)
-		debugClaims := util.GetModuleLogLevel("mesh") <= util.LogLevelDebug
-		for _, cs := range peer.ClaimedSubnets {
-			if existing, ok := bestClaims[cs.SubnetStr]; !ok || cs.Hop < existing.hop {
-				if debugClaims {
-					via := "-"
-					if existing.nextHop != nil {
-						via = existing.nextHop.NodeID()
-					}
-					util.LogModuleDebug("mesh", "[GOSSIP-SEL] take subnet=%s owner=%s hop=%d via=%s (from=%s nbrs=%d) replaced=[hop=%d via=%s nbrs=%d]",
-						cs.SubnetStr, cs.NodeID, cs.Hop, peer.NodeID(), peer.NodeID(), len(cs.Neighbors),
-						existing.hop, via, len(existing.neighbors))
-				}
-				bestClaims[cs.SubnetStr] = globalClaimEntry{cs.Hop, peer, cs.NodeID, cs.SubnetStr, cs.Neighbors}
-			} else if debugClaims && cs.Hop == existing.hop {
-				// Equal hop: first one wins and a neighbor-poor duplicate can
-				// shadow a complete claim. Log it — this is the asymmetry that
-				// makes one node's topology lose an edge another node keeps.
-				util.LogModuleDebug("mesh", "[GOSSIP-SEL] skip subnet=%s from=%s hop=%d nbrs=%d (kept hop=%d nbrs=%d)",
-					cs.SubnetStr, peer.NodeID(), cs.Hop, len(cs.Neighbors), existing.hop, len(existing.neighbors))
-			}
-		}
-	}
+		peerID := peer.NodeID()
 
-	// Link-level mutual validation: filter out links where the reverse side doesn't exist.
-	// Rule: if X declares a link to Y with (localSeq=L, remoteSeq=R), then Y must declare
-	// a link to X with (localSeq=R, remoteSeq=L). This prevents stale links from persisting.
-	// This follows the same "strict validation, wait for bidirectional confirmation" pattern.
-	nodeIDToClaim := make(map[string]globalClaimEntry, len(bestClaims))
-	for _, c := range bestClaims {
-		nodeIDToClaim[c.nodeID] = c
-	}
-	// Union of every claim copy per node, including our own claim, so a
-	// relayed claim's link back to us still validates (see mergedNeighborLinks).
-	merged := mergedNeighborLinks(m.nodeID, ownNeighbors, allPeers)
-	validatedClaims := make(map[string]globalClaimEntry, len(bestClaims))
-	for subnet, claim := range bestClaims {
-		if claim.hop == 0 {
-			// Own claim, always valid
-			validatedClaims[subnet] = claim
-			continue
-		}
-
-		// Validate each link in each neighbor
-		var validatedNeighbors []GossipNeighbor
-		for _, neighbor := range claim.neighbors {
-			if _, ok := nodeIDToClaim[neighbor.NodeID]; !ok {
-				// Neighbor doesn't exist, skip all its links
+		claims := make([]GossipClaimedSubnet, 0, len(lsas)+1)
+		claims = append(claims, ownLSA)
+		for _, l := range lsas {
+			// Split horizon: never send an origin its own LSA back, and never
+			// echo our own (we are the authority for it).
+			if l.Origin == "" || l.Origin == m.nodeID || l.Origin == peerID {
 				continue
-			}
-
-			// Check each link for matching reverse
-			var validatedLinks []GossipLink
-			for _, gossipLink := range neighbor.Links {
-				// Both sides must declare an edge to each other; exact seq
-				// equality is preferred but not required (see mergedNeighborLinks).
-				if linkDeclared(merged, neighbor.NodeID, claim.nodeID) {
-					validatedLinks = append(validatedLinks, gossipLink)
-				}
-			}
-
-			if len(validatedLinks) > 0 {
-				validatedNeighbors = append(validatedNeighbors, GossipNeighbor{
-					NodeID: neighbor.NodeID,
-					Links:  validatedLinks,
-				})
-			}
-		}
-
-		if len(validatedNeighbors) > 0 {
-			// Claim has at least one validated neighbor, keep it with validated neighbors only
-			validatedClaim := claim
-			validatedClaim.neighbors = validatedNeighbors
-			validatedClaims[subnet] = validatedClaim
-		}
-		// If no validated neighbors, claim is dropped entirely
-	}
-	bestClaims = validatedClaims
-
-	// Build global route table (non-mesh routes, referencing owner node)
-	type globalRouteEntry struct {
-		nextHop *PeerInfo // nil = own route
-		nodeID  string
-		prefix  string
-		hop     int // real distance to the owner through nextHop (0 = own route)
-	}
-	// Aggregate by (value, owner) so several owners of the same network all
-	// survive and keep propagating; keying by value alone collapsed the relayed
-	// view to a single owner and made non-adjacent nodes pick blindly. A
-	// comparable struct avoids delimiter escaping entirely.
-	type aggKey struct{ value, owner string }
-	bestRoutes := make(map[aggKey]globalRouteEntry)
-
-	// Own advertise routes
-	for _, r := range advertise {
-		_, canon, ok := canonicalCIDR(r)
-		if !ok {
-			continue
-		}
-		bestRoutes[aggKey{canon, m.nodeID}] = globalRouteEntry{nil, m.nodeID, canon, 0}
-	}
-	// Peer routes (reference owner node). Score = the sender's claim hop
-	// for the owner (real distance through that peer); copies without
-	// claim support are invalid and dropped.
-	for _, peer := range allPeers {
-		if peer.Sender == nil {
-			continue
-		}
-		for _, r := range peer.Routes {
-			hop, ok := claimHopFor(peer, r.NodeID)
-			if !ok {
-				continue
-			}
-			_, canon, ok := canonicalCIDR(r.PrefixStr)
-			if !ok {
-				continue
-			}
-			key := aggKey{canon, r.NodeID}
-			if e, exists := bestRoutes[key]; !exists || hop < e.hop {
-				bestRoutes[key] = globalRouteEntry{peer, r.NodeID, canon, hop}
-			}
-		}
-	}
-
-	// Build global domain suffix map (referencing owner node)
-	type globalDSEntry struct {
-		nextHop *PeerInfo // nil = own entry
-		nodeID  string
-		suffix  string
-		hop     int // real distance to the owner through nextHop (0 = own entry)
-	}
-	// Key by (suffix, owner) like routes: several nodes declaring the same
-	// suffix must all survive and keep propagating; keying by suffix alone
-	// collapsed the view to the nearest owner.
-	bestDS := make(map[aggKey]globalDSEntry)
-	for _, s := range domainSuffixes {
-		bestDS[aggKey{s, m.nodeID}] = globalDSEntry{nil, m.nodeID, s, 0}
-	}
-	for _, peer := range allPeers {
-		if peer.Sender == nil {
-			continue
-		}
-		for _, entry := range peer.DomainSuffixes {
-			hop, ok := claimHopFor(peer, entry.NodeID)
-			if !ok {
-				continue
-			}
-			key := aggKey{entry.Suffix, entry.NodeID}
-			if e, exists := bestDS[key]; !exists || hop < e.hop {
-				bestDS[key] = globalDSEntry{peer, entry.NodeID, entry.Suffix, hop}
-			}
-		}
-	}
-
-	// Per-peer: filter by split horizon and send
-	for _, peer := range allPeers {
-		if peer.Sender == nil {
-			continue
-		}
-
-		// Filter routes: exclude entries where nextHop's nodeID == this peer's nodeID
-		var routes []GossipRoute
-		for _, e := range bestRoutes {
-			if e.nextHop != nil && e.nextHop.NodeID() == peer.NodeID() {
-				continue // split horizon
-			}
-			routes = append(routes, GossipRoute{Prefix: e.prefix, NodeID: e.nodeID})
-		}
-
-		// Filter domain suffixes: exclude entries where nextHop's nodeID == this peer's nodeID
-		var ds []GossipDomainSuffix
-		for _, e := range bestDS {
-			if e.nextHop != nil && e.nextHop.NodeID() == peer.NodeID() {
-				continue // split horizon
-			}
-			ds = append(ds, GossipDomainSuffix{Suffix: e.suffix, NodeID: e.nodeID})
-		}
-
-		// Filter claimed subnets: exclude entries where nextHop's nodeID == this peer's nodeID
-		var claims []GossipClaimedSubnet
-		for _, e := range bestClaims {
-			if e.nextHop != nil && e.nextHop.NodeID() == peer.NodeID() {
-				continue // split horizon
 			}
 			claims = append(claims, GossipClaimedSubnet{
-				Subnet:    e.subnet,
-				NodeID:    e.nodeID,
-				Hop:       e.hop,
-				Neighbors: e.neighbors,
+				Subnet:    l.Subnet,
+				NodeID:    l.Origin,
+				Version:   l.Version,
+				Hop:       1,
+				Neighbors: l.Neighbors,
+				Routes:    l.Routes,
+				Domains:   l.Domains,
 			})
 		}
 
@@ -2987,8 +2717,6 @@ func (m *MeshManager) broadcastGossip() {
 			Cmd:             "gossip",
 			ProtocolVersion: P2PProtocolVersion,
 			Seq:             peer.Sender.GetLocalSeq(), // 对端用它设置 RemoteSeq（§5.3）
-			DomainSuffixes:  ds,
-			Routes:          routes,
 			ClaimedSubnets:  claims,
 		}
 		// UDP 腿协商字段必须经每条 gossip 路径注入（设计 §3 R1）：缺省即"停止宣告"，
@@ -3001,13 +2729,98 @@ func (m *MeshManager) broadcastGossip() {
 		if err != nil {
 			continue
 		}
-		if util.GetModuleLogLevel("mesh") <= util.LogLevelDebug {
-			util.LogModuleDebug("mesh", "[GOSSIP-OUT] to=%s claims=%s", peer.NodeID(), summarizeGossipClaims(claims))
+		if debug {
+			util.LogModuleDebug("mesh", "[GOSSIP-OUT] to=%s claims=%s", peerID, summarizeGossipClaims(claims))
 		} else {
-			util.LogModuleDebug("mesh", "[MESH] sending gossip to %s: claimedSubnets=%d routes=%d", peer.NodeID(), len(claims), len(routes))
+			util.LogModuleDebug("mesh", "[MESH] sending gossip to %s: claimedSubnets=%d", peerID, len(claims))
 		}
 		peer.Sender.SendGossip(data)
 	}
+}
+
+// buildOwnLSA assembles this node's single authoritative link-state
+// advertisement: its subnet, its direct links, and the prefixes/domains it
+// owns. The caller assigns Version.
+func (m *MeshManager) buildOwnLSA(allPeers []*PeerInfo, advertise, domainSuffixes []string) GossipClaimedSubnet {
+	neighborMap := make(map[string]*GossipNeighbor)
+	for _, peer := range allPeers {
+		if peer.Sender == nil {
+			continue
+		}
+		nodeID := peer.NodeID()
+		if nodeID == "" || nodeID == m.nodeID {
+			continue
+		}
+		if _, ok := neighborMap[nodeID]; !ok {
+			neighborMap[nodeID] = &GossipNeighbor{NodeID: nodeID, Links: []GossipLink{}}
+		}
+		localSeq := peer.Sender.GetLocalSeq()
+		link := GossipLink{
+			LocalSeq:     localSeq,
+			RemoteSeq:    peer.Sender.GetRemoteSeq(),
+			FriendlyName: peer.Sender.GetFriendlyName(), // empty for passive peers
+		}
+		if m.qualityTracker != nil {
+			quality := m.qualityTracker.Get(nodeID, localSeq)
+			avgRTT, lossRate, jitter := quality.Stats()
+			link.SRTT = float64(avgRTT) / float64(time.Millisecond)
+			link.LossRate = lossRate
+			link.Jitter = jitter
+			link.DropRate, link.SojournMs = quality.EgressStats()
+			if r, ok := quality.RetransRate(); ok {
+				link.RetransRate = r
+			}
+		}
+		neighborMap[nodeID].Links = append(neighborMap[nodeID].Links, link)
+	}
+	neighbors := make([]GossipNeighbor, 0, len(neighborMap))
+	for _, n := range neighborMap {
+		neighbors = append(neighbors, *n)
+	}
+
+	routes := make([]string, 0, len(advertise))
+	for _, r := range advertise {
+		if _, canon, ok := canonicalCIDR(r); ok {
+			routes = append(routes, canon)
+		}
+	}
+	return GossipClaimedSubnet{
+		Subnet:    m.subnetStr,
+		NodeID:    m.nodeID,
+		Hop:       0,
+		Neighbors: neighbors,
+		Routes:    routes,
+		Domains:   append([]string(nil), domainSuffixes...),
+	}
+}
+
+// bumpOwnLSAVersion returns a strictly increasing version seeded from the wall
+// clock and backed by a persisted value, so it never moves backwards across a
+// restart or a clock step. The persisted value is the floor other nodes keep
+// after pruning a vanished incarnation.
+func (m *MeshManager) bumpOwnLSAVersion() uint64 {
+	m.ownLSAMu.Lock()
+	defer m.ownLSAMu.Unlock()
+	if !m.ownLSALoaded {
+		if db.IsInitialized() {
+			if raw, err := db.GetRawKeyValue(ownLSAVersionBucket, m.nodeID); err == nil {
+				if v, err := strconv.ParseUint(string(raw), 10, 64); err == nil {
+					m.ownLSAVer = v
+				}
+			}
+		}
+		m.ownLSALoaded = true
+	}
+	now := uint64(time.Now().UnixMilli())
+	if now <= m.ownLSAVer {
+		m.ownLSAVer++
+	} else {
+		m.ownLSAVer = now
+	}
+	if db.IsInitialized() {
+		_ = db.PutRawKeyValue(ownLSAVersionBucket, m.nodeID, []byte(strconv.FormatUint(m.ownLSAVer, 10)))
+	}
+	return m.ownLSAVer
 }
 
 // qualityLoop periodically pulls ACK-based link quality stats from P2P layer
@@ -3360,7 +3173,10 @@ func (m *MeshManager) getHopForPeer(candidates []PeerWithHop, peer PeerSender) i
 }
 
 // BuildGossipInfo builds the current gossip content (used for hello messages).
-// Returns a global view without per-peer split horizon filtering.
+// It mirrors the periodic flood: our own LSA plus every stored LSA, without
+// per-peer split horizon. Flat Routes/DomainSuffixes are emitted for the hello
+// frame's legacy consumers; ClaimedSubnets carries the authoritative
+// per-origin form.
 func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 	allPeers := m.topology.GetAllPeers()
 
@@ -3371,165 +3187,43 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 	copy(domainSuffixes, m.domainSuffixes)
 	m.mu.RUnlock()
 
-	// Build global claimed subnets table (mesh subnets)
-	type globalClaimEntry struct {
-		hop       int
-		nodeID    string
-		subnet    string
-		neighbors []GossipNeighbor
+	own := m.buildOwnLSA(allPeers, advertise, domainSuffixes)
+	own.Version = m.bumpOwnLSAVersion()
+
+	lsas := m.topology.GetLSAs()
+	claims := make([]GossipClaimedSubnet, 0, len(lsas)+1)
+	claims = append(claims, own)
+
+	routes := make([]GossipRoute, 0, len(own.Routes))
+	for _, r := range own.Routes {
+		routes = append(routes, GossipRoute{Prefix: r, NodeID: m.nodeID})
 	}
-	bestClaims := make(map[string]globalClaimEntry)
-
-	// Collect own neighbors (direct peer nodeIDs with link quality)
-	// Group links by nodeID (support multiple links between same nodes)
-	neighborMap := make(map[string]*GossipNeighbor)
-	for _, peer := range allPeers {
-		if peer.Sender != nil {
-			nodeID := peer.NodeID()
-			if _, ok := neighborMap[nodeID]; !ok {
-				neighborMap[nodeID] = &GossipNeighbor{
-					NodeID: nodeID,
-					Links:  []GossipLink{},
-				}
-			}
-			// Get seq values for gossip advertisement
-			localSeq := peer.Sender.GetLocalSeq()
-			remoteSeq := peer.Sender.GetRemoteSeq()
-			friendlyName := peer.Sender.GetFriendlyName() // empty for passive peers
-
-			link := GossipLink{
-				LocalSeq:     localSeq,
-				RemoteSeq:    remoteSeq,
-				FriendlyName: friendlyName,
-			}
-
-			// Use localSeq as internal key for qualityTracker
-			if m.qualityTracker != nil {
-				quality := m.qualityTracker.Get(nodeID, localSeq)
-				avgRTT, lossRate, jitter := quality.Stats()
-				link.SRTT = float64(avgRTT) / float64(time.Millisecond) // Preserve sub-millisecond precision
-				link.LossRate = lossRate
-				link.Jitter = jitter
-				dropRate, sojournMs := quality.EgressStats()
-				link.DropRate = dropRate
-				link.SojournMs = sojournMs
-				if r, ok := quality.RetransRate(); ok {
-					link.RetransRate = r
-				}
-			}
-			neighborMap[nodeID].Links = append(neighborMap[nodeID].Links, link)
-		}
+	ds := make([]GossipDomainSuffix, 0, len(own.Domains))
+	for _, s := range own.Domains {
+		ds = append(ds, GossipDomainSuffix{Suffix: s, NodeID: m.nodeID})
 	}
 
-	// Convert map to slice
-	ownNeighbors := make([]GossipNeighbor, 0, len(neighborMap))
-	for _, neighbor := range neighborMap {
-		ownNeighbors = append(ownNeighbors, *neighbor)
-	}
-
-	// Own claim (Hop=0, with neighbors)
-	bestClaims[m.subnetStr] = globalClaimEntry{0, m.nodeID, m.subnetStr, ownNeighbors}
-
-	// Peer claims
-	for _, peer := range allPeers {
-		if peer.Sender == nil {
+	for _, l := range lsas {
+		if l.Origin == "" || l.Origin == m.nodeID {
 			continue
 		}
-		for _, cs := range peer.ClaimedSubnets {
-			if existing, ok := bestClaims[cs.SubnetStr]; !ok || cs.Hop < existing.hop {
-				bestClaims[cs.SubnetStr] = globalClaimEntry{cs.Hop, cs.NodeID, cs.SubnetStr, cs.Neighbors}
-			}
-		}
-	}
-
-	// Build global route table (non-mesh routes, referencing owner node).
-	// Score = the sender's claim hop for the owner (real distance through
-	// that peer); copies without claim support are invalid and dropped.
-	type routeEntry struct {
-		route GossipRoute
-		hop   int // 0 = own route
-	}
-	// Aggregate by (value, owner): every advertised owner of the same network
-	// must keep propagating, not just the closest copy. A comparable struct
-	// avoids delimiter escaping entirely.
-	type aggKey struct{ value, owner string }
-	bestRoutes := make(map[aggKey]routeEntry)
-
-	// Own advertise routes
-	for _, r := range advertise {
-		_, canon, ok := canonicalCIDR(r)
-		if !ok {
-			continue
-		}
-		bestRoutes[aggKey{canon, m.nodeID}] = routeEntry{GossipRoute{Prefix: canon, NodeID: m.nodeID}, 0}
-	}
-	// Peer routes (reference owner node)
-	for _, peer := range allPeers {
-		if peer.Sender == nil {
-			continue
-		}
-		for _, r := range peer.Routes {
-			hop, ok := claimHopFor(peer, r.NodeID)
-			if !ok {
-				continue
-			}
-			_, canon, ok := canonicalCIDR(r.PrefixStr)
-			if !ok {
-				continue
-			}
-			key := aggKey{canon, r.NodeID}
-			if e, exists := bestRoutes[key]; !exists || hop < e.hop {
-				bestRoutes[key] = routeEntry{GossipRoute{Prefix: canon, NodeID: r.NodeID}, hop}
-			}
-		}
-	}
-
-	// Build global domain suffix map (referencing owner node)
-	type dsEntry struct {
-		ds  GossipDomainSuffix
-		hop int // 0 = own entry
-	}
-	// Key by (suffix, owner) like routes, so every node declaring the same
-	// suffix keeps propagating instead of collapsing to the nearest one.
-	bestDS := make(map[aggKey]dsEntry)
-	for _, s := range domainSuffixes {
-		bestDS[aggKey{s, m.nodeID}] = dsEntry{GossipDomainSuffix{Suffix: s, NodeID: m.nodeID}, 0}
-	}
-	for _, peer := range allPeers {
-		if peer.Sender == nil {
-			continue
-		}
-		for _, entry := range peer.DomainSuffixes {
-			hop, ok := claimHopFor(peer, entry.NodeID)
-			if !ok {
-				continue
-			}
-			key := aggKey{entry.Suffix, entry.NodeID}
-			if e, exists := bestDS[key]; !exists || hop < e.hop {
-				bestDS[key] = dsEntry{GossipDomainSuffix{Suffix: entry.Suffix, NodeID: entry.NodeID}, hop}
-			}
-		}
-	}
-
-	// Convert to slices
-	routes := make([]GossipRoute, 0, len(bestRoutes))
-	for _, e := range bestRoutes {
-		routes = append(routes, e.route)
-	}
-
-	ds := make([]GossipDomainSuffix, 0, len(bestDS))
-	for _, e := range bestDS {
-		ds = append(ds, e.ds)
-	}
-
-	claims := make([]GossipClaimedSubnet, 0, len(bestClaims))
-	for _, c := range bestClaims {
 		claims = append(claims, GossipClaimedSubnet{
-			Subnet:    c.subnet,
-			NodeID:    c.nodeID,
-			Hop:       c.hop,
-			Neighbors: c.neighbors,
+			Subnet:    l.Subnet,
+			NodeID:    l.Origin,
+			Version:   l.Version,
+			Hop:       1,
+			Neighbors: l.Neighbors,
+			Routes:    l.Routes,
+			Domains:   l.Domains,
 		})
+		for _, r := range l.Routes {
+			if _, canon, ok := canonicalCIDR(r); ok {
+				routes = append(routes, GossipRoute{Prefix: canon, NodeID: l.Origin})
+			}
+		}
+		for _, s := range l.Domains {
+			ds = append(ds, GossipDomainSuffix{Suffix: s, NodeID: l.Origin})
+		}
 	}
 
 	return &GossipInfo{
@@ -3558,132 +3252,12 @@ type TopologyGraph struct {
 	Edges map[string]map[string][]*LinkQualityInfo // from -> to -> links (multiple links supported)
 }
 
-// validatedClaim represents a neighbor-validated subnet claim.
-// Validation rule: a link X→Y with (localSeq=L, remoteSeq=R) is only valid
-// if Y also declares a link to X with (localSeq=R, remoteSeq=L).
-type validatedClaim struct {
-	nodeID    string
-	subnet    string
-	hop       int
-	neighbors []GossipNeighbor
-}
-
-// buildValidatedClaims aggregates claims from all peers and filters them via
-// link-level mutual validation. Only claims (and links) with bidirectional
-// confirmation are returned. This prevents stale nodes/links from persisting
-// in the topology graph after a peer goes offline.
-func (m *MeshManager) buildValidatedClaims(allPeers []*PeerInfo) map[string]validatedClaim {
-	// Build raw best claims: subnet → best (lowest hop) claim
-	type rawClaim struct {
-		hop       int
-		nodeID    string
-		subnet    string
-		neighbors []GossipNeighbor
-	}
-	best := make(map[string]rawClaim)
-
-	// Collect own neighbors (direct peer nodeIDs with link quality)
-	neighborMap := make(map[string]*GossipNeighbor)
-	for _, peer := range allPeers {
-		if peer.Sender == nil {
-			continue
-		}
-		nodeID := peer.NodeID()
-		if _, ok := neighborMap[nodeID]; !ok {
-			neighborMap[nodeID] = &GossipNeighbor{
-				NodeID: nodeID,
-				Links:  []GossipLink{},
-			}
-		}
-		localSeq := peer.Sender.GetLocalSeq()
-		remoteSeq := peer.Sender.GetRemoteSeq()
-		link := GossipLink{
-			LocalSeq:     localSeq,
-			RemoteSeq:    remoteSeq,
-			FriendlyName: peer.Sender.GetFriendlyName(),
-		}
-		if m.qualityTracker != nil {
-			quality := m.qualityTracker.Get(nodeID, localSeq)
-			avgRTT, lossRate, jitter := quality.Stats()
-			link.SRTT = float64(avgRTT) / float64(time.Millisecond) // Preserve sub-millisecond precision
-			link.LossRate = lossRate
-			link.Jitter = jitter
-		}
-		neighborMap[nodeID].Links = append(neighborMap[nodeID].Links, link)
-	}
-	ownNeighbors := make([]GossipNeighbor, 0, len(neighborMap))
-	for _, n := range neighborMap {
-		ownNeighbors = append(ownNeighbors, *n)
-	}
-
-	// Own claim (Hop=0)
-	best[m.subnetStr] = rawClaim{0, m.nodeID, m.subnetStr, ownNeighbors}
-
-	// Peer claims (lowest hop wins)
-	for _, peer := range allPeers {
-		if peer.Sender == nil {
-			continue
-		}
-		for _, cs := range peer.ClaimedSubnets {
-			if existing, ok := best[cs.SubnetStr]; !ok || cs.Hop < existing.hop {
-				best[cs.SubnetStr] = rawClaim{cs.Hop, cs.NodeID, cs.SubnetStr, cs.Neighbors}
-			}
-		}
-	}
-
-	// Index by nodeID for reverse-lookup during validation
-	nodeIDToClaim := make(map[string]rawClaim, len(best))
-	for _, c := range best {
-		nodeIDToClaim[c.nodeID] = c
-	}
-	// Union of every claim copy per node, including our own claim, so a
-	// relayed claim's link back to us still validates (see mergedNeighborLinks).
-	merged := mergedNeighborLinks(m.nodeID, ownNeighbors, allPeers)
-
-	// Link-level mutual validation: keep only links whose reverse exists.
-	result := make(map[string]validatedClaim, len(best))
-	for subnet, claim := range best {
-		if claim.hop == 0 {
-			result[subnet] = validatedClaim{claim.nodeID, claim.subnet, claim.hop, claim.neighbors}
-			continue
-		}
-		var validatedNeighbors []GossipNeighbor
-		for _, neighbor := range claim.neighbors {
-			if _, ok := nodeIDToClaim[neighbor.NodeID]; !ok {
-				continue
-			}
-			var validatedLinks []GossipLink
-			for _, gossipLink := range neighbor.Links {
-				// A link is trusted when BOTH sides declare an edge to each
-				// other (anti-loop / anti-stale requirement). Exact
-				// (localSeq,remoteSeq) equality is preferred, but it must not be
-				// required: seq pairs change on reconnect, and a relayed claim
-				// can carry the previous incarnation. Checking only the single
-				// best copy here silently deleted healthy edges (e.g. qg↔jf),
-				// which then removed the only good route to jf from the
-				// Dijkstra graph and pushed traffic onto a 200ms+ jittery link.
-				if linkDeclared(merged, neighbor.NodeID, claim.nodeID) {
-					validatedLinks = append(validatedLinks, gossipLink)
-				}
-			}
-			if len(validatedLinks) > 0 {
-				validatedNeighbors = append(validatedNeighbors, GossipNeighbor{
-					NodeID: neighbor.NodeID,
-					Links:  validatedLinks,
-				})
-			}
-		}
-		if len(validatedNeighbors) > 0 {
-			result[subnet] = validatedClaim{claim.nodeID, claim.subnet, claim.hop, validatedNeighbors}
-		}
-	}
-	return result
-}
-
-// buildTopologyGraph builds a global topology graph from validated claims.
-// Uses neighbor-validated claims to prevent stale nodes/links from persisting
-// in the topology graph after a peer goes offline.
-func (m *MeshManager) buildTopologyGraph(validatedClaims map[string]validatedClaim) *TopologyGraph {
+// buildTopologyGraph builds the global link-state graph: our own direct links
+// (which carry the first-hop LinkNIC and live quality) plus every stored LSA's
+// declared links. Staleness is handled by the LSA version/expiry mechanism, so
+// there is no separate mutual-validation pass: if an origin stops refreshing,
+// its LSA (and every edge it declared) disappears after LSATTL.
+func (m *MeshManager) buildTopologyGraph(allPeers []*PeerInfo, lsas []*NodeLSA) *TopologyGraph {
 	graph := &TopologyGraph{
 		Nodes: make(map[string]bool),
 		Edges: make(map[string]map[string][]*LinkQualityInfo),
@@ -3692,7 +3266,6 @@ func (m *MeshManager) buildTopologyGraph(validatedClaims map[string]validatedCla
 	// Add own links (direct neighbors)
 	selfID := m.nodeID
 	graph.Nodes[selfID] = true
-	allPeers := m.topology.GetAllPeers()
 	for _, peer := range allPeers {
 		if peer.Sender == nil {
 			continue
@@ -3740,26 +3313,24 @@ func (m *MeshManager) buildTopologyGraph(validatedClaims map[string]validatedCla
 		graph.Edges[selfID][neighborID] = append(graph.Edges[selfID][neighborID], link)
 	}
 
-	// Extract links from validated claims (not raw peer claims).
-	// This ensures stale nodes/links are filtered out by neighbor validation.
-	for _, claim := range validatedClaims {
-		fromNode := claim.nodeID
-
-		// Skip own claim (already added above)
-		if fromNode == selfID {
+	// Extract links from every stored LSA. Each origin is the only authority
+	// for its own links; an origin that stops refreshing is pruned, which
+	// removes its edges from the graph in the same step.
+	for _, lsa := range lsas {
+		fromNode := lsa.Origin
+		if fromNode == "" || fromNode == selfID {
 			continue
 		}
 
 		graph.Nodes[fromNode] = true
 
-		for _, neighbor := range claim.neighbors {
+		for _, neighbor := range lsa.Neighbors {
 			toNode := neighbor.NodeID
-			if toNode == fromNode {
+			if toNode == "" || toNode == fromNode {
 				continue
 			}
 			graph.Nodes[toNode] = true
 
-			// Process all validated links to this neighbor
 			for _, gossipLink := range neighbor.Links {
 				cost := 1000.0
 				if gossipLink.SRTT > 0 {
@@ -3773,7 +3344,7 @@ func (m *MeshManager) buildTopologyGraph(validatedClaims map[string]validatedCla
 					SRTT:      gossipLink.SRTT,
 					LossRate:  gossipLink.LossRate,
 					// Remote nodes already bake confidence into the values
-					// they gossip; validated-claim freshness covers staleness.
+					// they gossip; LSA freshness covers staleness.
 					Cost: cost,
 				}
 
@@ -4009,62 +3580,6 @@ func resolvePeerLinkNIC(t *Topology, nextHop string) *LinkNIC {
 		}
 	}
 	return nil
-}
-
-// mergedNeighborLinks unions the neighbor links declared by every claim copy we
-// hold for each node: nodeID -> neighborNodeID -> (localSeq,remoteSeq) -> link.
-//
-// The lowest-hop claim copy used by bestClaims can be partial: a relayed copy
-// may have been formed before the owner learned a new peer, so it can be
-// missing a neighbor that another copy still carries. Validating against only
-// that one copy deleted healthy edges (qg↔jf), removed the good route from the
-// Dijkstra graph and pushed traffic onto a 200ms+ link. Unioning the copies
-// keeps the anti-loop requirement (both sides must declare each other) without
-// depending on which relay happened to be first.
-//
-// The local node's own claim MUST be included: without it, a received claim's
-// link back to us never validates, so the claim gets relayed with that link
-// stripped. Every node would then appear, to its peers, to have no link to the
-// node that relayed it — e.g. jf saw "qg→vm" but no "vm→qg", so its Dijkstra
-// could not route vm via qg and fell back to a 1s-RTT path.
-func mergedNeighborLinks(selfNodeID string, ownNeighbors []GossipNeighbor, allPeers []*PeerInfo) map[string]map[string]map[[2]uint16]GossipLink {
-	out := make(map[string]map[string]map[[2]uint16]GossipLink)
-	add := func(nodeID string, neighbors []GossipNeighbor) {
-		byNode := out[nodeID]
-		if byNode == nil {
-			byNode = make(map[string]map[[2]uint16]GossipLink)
-			out[nodeID] = byNode
-		}
-		for _, nb := range neighbors {
-			links := byNode[nb.NodeID]
-			if links == nil {
-				links = make(map[[2]uint16]GossipLink)
-				byNode[nb.NodeID] = links
-			}
-			for _, l := range nb.Links {
-				links[[2]uint16{l.LocalSeq, l.RemoteSeq}] = l
-			}
-		}
-	}
-	add(selfNodeID, ownNeighbors)
-	for _, p := range allPeers {
-		if p.Sender == nil {
-			continue
-		}
-		for _, cs := range p.ClaimedSubnets {
-			add(cs.NodeID, cs.Neighbors)
-		}
-	}
-	return out
-}
-
-// linkEnqueuedOK reports whether owner's claim declares a link to peer.
-func linkDeclared(merged map[string]map[string]map[[2]uint16]GossipLink, owner, peer string) bool {
-	byNode := merged[owner]
-	if byNode == nil {
-		return false
-	}
-	return len(byNode[peer]) > 0
 }
 
 // edgeKey returns a canonical key for an edge between two nodes (sorted order).

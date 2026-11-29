@@ -23,13 +23,17 @@ type PeerDomainSuffixEntry struct {
 	NodeID string // domain suffix owner
 }
 
-// PeerClaimedSubnetEntry represents a subnet claim learned via gossip, with hop count and neighbors.
+// PeerClaimedSubnetEntry represents one link-state advertisement as last seen
+// from a peer, kept for the admin per-peer view. Hop is only the handshake
+// marker carried on the wire (0 = sender's own LSA, 1 = relayed); it is NOT a
+// distance and is never used for routing.
 type PeerClaimedSubnetEntry struct {
 	Subnet    *net.IPNet
 	SubnetStr string
 	NodeID    string
-	Hop       int              // hop count (already incremented on receive)
-	Neighbors []GossipNeighbor // direct neighbors of this node with link quality
+	Version   uint64
+	Hop       int              // 0 = sender's own LSA, 1 = relayed
+	Neighbors []GossipNeighbor // origin's direct neighbors with link quality
 }
 
 // summarizeNeighbors renders neighbor node IDs plus their link seq pairs, so a
@@ -46,15 +50,15 @@ func summarizeNeighbors(nbrs []GossipNeighbor) string {
 	return strings.Join(parts, " ")
 }
 
-// summarizePeerClaims renders inbound (post hop-increment) claims for logging.
+// summarizePeerClaims renders inbound claims for logging.
 func summarizePeerClaims(claims []PeerClaimedSubnetEntry) string {
 	if len(claims) == 0 {
 		return "-"
 	}
 	parts := make([]string, 0, len(claims))
 	for _, c := range claims {
-		parts = append(parts, fmt.Sprintf("%s@%s(h%d){%s}",
-			c.NodeID, c.SubnetStr, c.Hop, summarizeNeighbors(c.Neighbors)))
+		parts = append(parts, fmt.Sprintf("%s@%s(v%d){%s}",
+			c.NodeID, c.SubnetStr, c.Version, summarizeNeighbors(c.Neighbors)))
 	}
 	return strings.Join(parts, " ")
 }
@@ -66,8 +70,8 @@ func summarizeGossipClaims(claims []GossipClaimedSubnet) string {
 	}
 	parts := make([]string, 0, len(claims))
 	for _, c := range claims {
-		parts = append(parts, fmt.Sprintf("%s@%s(h%d){%s}",
-			c.NodeID, c.Subnet, c.Hop, summarizeNeighbors(c.Neighbors)))
+		parts = append(parts, fmt.Sprintf("%s@%s(v%d){%s}",
+			c.NodeID, c.Subnet, c.Version, summarizeNeighbors(c.Neighbors)))
 	}
 	return strings.Join(parts, " ")
 }
@@ -126,12 +130,19 @@ type GossipNeighbor struct {
 	Links  []GossipLink `json:"links,omitempty"` // links to this neighbor
 }
 
-// GossipClaimedSubnet is a serializable subnet claim with nodeId, hop count, and neighbors.
+// GossipClaimedSubnet is one origin's link-state advertisement, flooded
+// verbatim across the mesh. Version is bumped by the origin on every issuance;
+// receivers keep only the highest version per NodeID and forward it unchanged.
+// Hop is not a distance — 0 marks the sender's own advertisement (the P2P
+// handshake marker), 1 marks a relayed one.
 type GossipClaimedSubnet struct {
 	Subnet    string           `json:"subnet"`
-	NodeID    string           `json:"nodeId"`
-	Hop       int              `json:"hop"`
-	Neighbors []GossipNeighbor `json:"neighbors,omitempty"` // direct neighbors with link quality
+	NodeID    string           `json:"nodeId"`              // origin node ID
+	Version   uint64           `json:"version"`             // origin LSA version
+	Hop       int              `json:"hop,omitempty"`       // 0 = sender's own LSA, else relayed
+	Neighbors []GossipNeighbor `json:"neighbors,omitempty"` // origin's direct neighbors
+	Routes    []string         `json:"routes,omitempty"`    // non-mesh prefixes owned by origin
+	Domains   []string         `json:"domains,omitempty"`   // domain suffixes owned by origin
 }
 
 // GossipTopologyEdge represents a topology edge in gossip messages.
@@ -151,13 +162,22 @@ type GossipTopologyEdge struct {
 // frame per design §5.3), ping/pong active link probing, mandatory version negotiation
 // (mismatch = disconnect + Warn). Number skips 9 because v9 is already deployed with
 // a different GossipLink wire format; reusing 9 would make old nodes accept new peers.
-const P2PProtocolVersion = 10
+// Version 11: link-state rewrite. The distance-vector hop field is gone: every
+// node originates one LSA (Origin+Version+Neighbors+Routes+Domains), LSAs are
+// flooded verbatim, and an origin that stops refreshing is forgotten after
+// LSATTL. v10 peers keep incrementing hops and cannot interop.
+const P2PProtocolVersion = 11
 
 // P2PProtocolVersionMin is the oldest protocol this build accepts. Peers in
 // [min, current] negotiate down to the lower version (D25); peers below the
 // minimum only fail the current attempt — they keep being probed and
 // reconnected, so an upgrade on either side recovers automatically.
-const P2PProtocolVersionMin = 9
+const P2PProtocolVersionMin = 11
+
+// LSATTL is how long a heard link-state advertisement is kept without a
+// refresh. An origin that stops refreshing (crash, partition) is forgotten
+// after this window instead of lingering forever behind a circular relay.
+const LSATTL = 45 * time.Second
 
 // Capability names advertised in hello/gossip (D25). Optional features are
 // enabled per peer from the intersection of both sides' capability sets.
@@ -213,15 +233,167 @@ type GossipLaneRx struct {
 	Rx uint64 `json:"rx"`
 }
 
-// Topology tracks mesh peers and their advertised capabilities.
-type Topology struct {
-	mu    sync.RWMutex
-	peers []*PeerInfo
+// NodeLSA is the authoritative link-state advertisement for one origin, kept
+// by every node that has heard it. Only the origin issues new versions; a
+// relayed copy keeps the origin's version and never refreshes LastSeen. That
+// is what lets an origin disappear (crash, partition) after LSATTL instead of
+// being kept alive by a circular relay.
+type NodeLSA struct {
+	Origin    string
+	Version   uint64
+	Subnet    string
+	Neighbors []GossipNeighbor
+	Routes    []string
+	Domains   []string
+	LastSeen  time.Time
+
+	// via is the direct peer that delivered this version ("" for our own LSA).
+	// It is used as split horizon: the copy is not sent straight back.
+	via string
 }
 
-// NewTopology creates an empty topology.
-func NewTopology() *Topology {
-	return &Topology{}
+// Topology tracks mesh peers and the flooded link-state database.
+type Topology struct {
+	mu       sync.RWMutex
+	peers    []*PeerInfo
+	lsaTable map[string]*NodeLSA
+	// lsaFloor is the highest pruned version per origin. Without it a frozen
+	// LSA could be resurrected by a peer that still holds it: the receiver no
+	// longer has an entry, accepts the old version again, and the two keep
+	// trading the same version forever. A version at or below the floor is
+	// dead for good (a restarted origin issues wall-clock versions, so its new
+	// incarnation is safely above the floor).
+	lsaFloor map[string]uint64
+	// selfID is this node's own ID. An advertisement whose origin is self is
+	// never stored: our own LSA is authoritative and produced on demand.
+	selfID string
+}
+
+// NewTopology creates an empty topology owned by selfID.
+func NewTopology(selfID string) *Topology {
+	return &Topology{
+		lsaTable: make(map[string]*NodeLSA),
+		lsaFloor: make(map[string]uint64),
+		selfID:   selfID,
+	}
+}
+
+// GetLSAs returns a snapshot of the link-state table (pointers are immutable
+// once stored; callers must not mutate them).
+func (t *Topology) GetLSAs() []*NodeLSA {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	out := make([]*NodeLSA, 0, len(t.lsaTable))
+	for _, l := range t.lsaTable {
+		out = append(out, l)
+	}
+	return out
+}
+
+// GetLSA returns the stored advertisement for origin, or nil.
+func (t *Topology) GetLSA(origin string) *NodeLSA {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.lsaTable[origin]
+}
+
+// SubnetForNode returns the subnet an origin advertised, or nil when unknown.
+func (t *Topology) SubnetForNode(nodeID string) *net.IPNet {
+	if nodeID == "" {
+		return nil
+	}
+	t.mu.RLock()
+	l := t.lsaTable[nodeID]
+	t.mu.RUnlock()
+	if l == nil || l.Subnet == "" {
+		return nil
+	}
+	_, ipNet, err := net.ParseCIDR(l.Subnet)
+	if err != nil {
+		return nil
+	}
+	return ipNet
+}
+
+// upsertLSALocked stores adv only when its version is strictly newer than the
+// one already known and above the origin's prune floor. Callers hold t.mu.
+func (t *Topology) upsertLSALocked(adv *NodeLSA) (accepted, contentChanged bool) {
+	if adv.Origin == "" {
+		return false, false
+	}
+	if floor, ok := t.lsaFloor[adv.Origin]; ok && adv.Version <= floor {
+		return false, false
+	}
+	cur, ok := t.lsaTable[adv.Origin]
+	if ok && adv.Version <= cur.Version {
+		return false, false
+	}
+	changed := !ok || !lsaContentEqual(cur, adv)
+	adv.LastSeen = time.Now()
+	t.lsaTable[adv.Origin] = adv
+	return true, changed
+}
+
+// lsaContentEqual compares the routable content of two advertisements,
+// ignoring version and link quality: quality changes every ping cycle and must
+// not trigger a re-flood.
+func lsaContentEqual(a, b *NodeLSA) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Subnet != b.Subnet {
+		return false
+	}
+	if !stringSetEqual(a.Routes, b.Routes) || !stringSetEqual(a.Domains, b.Domains) {
+		return false
+	}
+	if len(a.Neighbors) != len(b.Neighbors) {
+		return false
+	}
+	for i := range a.Neighbors {
+		if !compareGossipNeighbors(a.Neighbors[i], b.Neighbors[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// stringSetEqual compares two string slices as multisets, independent of order.
+func stringSetEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	counts := make(map[string]int, len(a))
+	for _, s := range a {
+		counts[s]++
+	}
+	for _, s := range b {
+		counts[s]--
+		if counts[s] < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// pruneStaleLSAs drops advertisements not refreshed within maxAge and records
+// their version as a floor so they cannot be resurrected. Returns true if the
+// table changed.
+func (t *Topology) pruneStaleLSAs(maxAge time.Duration) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cutoff := time.Now().Add(-maxAge)
+	changed := false
+	for origin, l := range t.lsaTable {
+		if l.LastSeen.Before(cutoff) {
+			if l.Version > t.lsaFloor[origin] {
+				t.lsaFloor[origin] = l.Version
+			}
+			delete(t.lsaTable, origin)
+			changed = true
+		}
+	}
+	return changed
 }
 
 // linkIdentity identifies one physical link to a node. An outbound link is
@@ -244,12 +416,8 @@ func (t *Topology) RegisterPeer(sender PeerSender) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	// Drop the stale entry of the *same link* (reconnect before the old entry
-	// was unregistered). Leftovers keep advertising their last known claims —
-	// including neighbor lists — and can shadow live data in bestClaims, which
-	// shows up as permanently missing topology edges until a restart. Matching
-	// on nodeID alone would also delete a second, live link to the same node
-	// and collapse its topology edge to a single link. nodeID is empty until
-	// the first gossip, so only dedupe when it is known.
+	// was unregistered). Matching on nodeID alone would delete a second, live
+	// link to the same node and collapse its topology edge to a single link.
 	if id := sender.GetNodeID(); id != "" {
 		self := linkIdentity(sender)
 		kept := t.peers[:0]
@@ -279,9 +447,15 @@ func (t *Topology) UnregisterPeer(sender PeerSender) {
 	}
 }
 
-// UpdateGossip updates a peer's gossip data in-place.
-// Finds the peer by Sender pointer. Returns false if sender not found (data discarded).
-func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) bool {
+// UpdateGossip folds a peer's flooded LSAs into the link-state database and
+// refreshes the peer's raw view for the admin pages.
+//
+// accepted is true when at least one advertisement carried a newer version
+// (stored and LastSeen refreshed); contentChanged is true when that version
+// actually changed routable content. Only the origin's own issuance can be
+// newer, so a relayed copy never extends another node's lifetime — the
+// property that makes a partitioned origin age out instead of circulating.
+func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, contentChanged bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -295,103 +469,147 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) bool {
 		}
 	}
 	if peer == nil {
-		return false
+		return false, false
 	}
 
-	// Parse routes (reference owner node, hop count derived from ClaimedSubnets)
-	var routes []PeerRouteEntry
+	senderID := sender.GetNodeID()
+
+	// Legacy flat routes/domains are folded into the matching origin's LSA so
+	// a node that still sends the flat form keeps working. A per-LSA copy
+	// always wins when present.
+	routesByOrigin := make(map[string][]string)
 	for _, r := range info.Routes {
-		_, ipNet, err := net.ParseCIDR(r.Prefix)
-		if err != nil {
+		if r.NodeID == "" || r.Prefix == "" {
 			continue
 		}
-		routes = append(routes, PeerRouteEntry{
-			Prefix:    ipNet,
-			PrefixStr: ipNet.String(), // canonical network form
-			NodeID:    r.NodeID,
-		})
+		routesByOrigin[r.NodeID] = append(routesByOrigin[r.NodeID], r.Prefix)
 	}
-
-	// Parse domain suffixes (reference owner node, hop count and subnet derived from ClaimedSubnets)
-	var domainSuffixes []PeerDomainSuffixEntry
+	domainsByOrigin := make(map[string][]string)
 	for _, ds := range info.DomainSuffixes {
-		domainSuffixes = append(domainSuffixes, PeerDomainSuffixEntry{
-			Suffix: ds.Suffix,
-			NodeID: ds.NodeID,
-		})
-	}
-
-	// Parse claimed subnets (increment hop count, preserve neighbors)
-	var claimedSubnets []PeerClaimedSubnetEntry
-	for _, cs := range info.ClaimedSubnets {
-		_, ipNet, err := net.ParseCIDR(cs.Subnet)
-		if err != nil {
+		if ds.NodeID == "" || ds.Suffix == "" {
 			continue
 		}
-		claimedSubnets = append(claimedSubnets, PeerClaimedSubnetEntry{
-			Subnet:    ipNet,
-			SubnetStr: ipNet.String(), // canonical network form
-			NodeID:    cs.NodeID,
-			Hop:       cs.Hop + 1,
-			Neighbors: cs.Neighbors,
-		})
+		domainsByOrigin[ds.NodeID] = append(domainsByOrigin[ds.NodeID], ds.Suffix)
 	}
 
-	// Gossip claim tracing (mesh=debug): shows exactly what a peer told us,
-	// including each neighbor's link seqs. Needed to tell "upstream stripped
-	// the link" apart from "we dropped it locally".
-	if util.GetModuleLogLevel("mesh") <= util.LogLevelDebug {
-		util.LogModuleDebug("mesh", "[GOSSIP-IN] from=%s claims=%s",
-			sender.GetNodeID(), summarizePeerClaims(claimedSubnets))
-	}
-
-	// Derive peer's own subnet from ClaimedSubnets with hop=1 (originally hop=0 from sender)
 	var subnet *net.IPNet
 	var subnetStr string
-	for _, cs := range claimedSubnets {
-		if cs.Hop == 1 && cs.NodeID != "" {
-			// This is the sender's own subnet (hop was 0, now 1 after increment)
-			subnet = cs.Subnet
-			subnetStr = cs.SubnetStr
-			break
+	var displayClaims []PeerClaimedSubnetEntry
+	for _, cs := range info.ClaimedSubnets {
+		if cs.NodeID == "" {
+			continue
+		}
+		var ipNet *net.IPNet
+		if cs.Subnet != "" {
+			if _, parsed, err := net.ParseCIDR(cs.Subnet); err == nil {
+				ipNet = parsed
+			}
+		}
+		routes := cs.Routes
+		if len(routes) == 0 {
+			routes = routesByOrigin[cs.NodeID]
+		}
+		domains := cs.Domains
+		if len(domains) == 0 {
+			domains = domainsByOrigin[cs.NodeID]
+		}
+		if ipNet != nil {
+			displayClaims = append(displayClaims, PeerClaimedSubnetEntry{
+				Subnet:    ipNet,
+				SubnetStr: ipNet.String(),
+				NodeID:    cs.NodeID,
+				Version:   cs.Version,
+				Hop:       cs.Hop,
+				Neighbors: cs.Neighbors,
+			})
+		}
+		// Our own LSA is authoritative and rebuilt on demand; an echoed copy
+		// must never shadow it.
+		if cs.NodeID == t.selfID {
+			continue
+		}
+		ok, changed := t.upsertLSALocked(&NodeLSA{
+			Origin:    cs.NodeID,
+			Version:   cs.Version,
+			Subnet:    cs.Subnet,
+			Neighbors: cs.Neighbors,
+			Routes:    routes,
+			Domains:   domains,
+			via:       senderID,
+		})
+		accepted = accepted || ok
+		contentChanged = contentChanged || changed
+		// The sender's own advertisement (Hop==0) names the subnet backing its
+		// LinkNIC; P2P already validated it during handshake.
+		if cs.Hop == 0 && cs.NodeID == senderID && ipNet != nil {
+			subnet = ipNet
+			subnetStr = ipNet.String()
 		}
 	}
 
-	// Check if anything changed
-	changed := false
-	if peer.SubnetStr != subnetStr {
-		changed = true
+	// Raw per-peer view for admin/legacy readers (routing reads the LSA table).
+	var routes []PeerRouteEntry
+	seenRoute := make(map[string]bool)
+	addRoute := func(prefix, nodeID string) {
+		_, ipNet, err := net.ParseCIDR(prefix)
+		if err != nil {
+			return
+		}
+		canon := ipNet.String()
+		key := nodeID + "|" + canon
+		if seenRoute[key] {
+			return
+		}
+		seenRoute[key] = true
+		routes = append(routes, PeerRouteEntry{Prefix: ipNet, PrefixStr: canon, NodeID: nodeID})
 	}
-	if !domainSuffixesEqual(peer.DomainSuffixes, domainSuffixes) {
-		changed = true
+	for _, r := range info.Routes {
+		addRoute(r.Prefix, r.NodeID)
 	}
-	if !routesEqual(peer.Routes, routes) {
-		changed = true
+	for _, cs := range info.ClaimedSubnets {
+		for _, r := range cs.Routes {
+			addRoute(r, cs.NodeID)
+		}
 	}
-	if !claimedSubnetsEqual(peer.ClaimedSubnets, claimedSubnets) {
-		changed = true
+	seenDomain := make(map[string]bool)
+	var domainSuffixes []PeerDomainSuffixEntry
+	addDomain := func(suffix, nodeID string) {
+		key := nodeID + "|" + suffix
+		if suffix == "" || seenDomain[key] {
+			return
+		}
+		seenDomain[key] = true
+		domainSuffixes = append(domainSuffixes, PeerDomainSuffixEntry{Suffix: suffix, NodeID: nodeID})
+	}
+	for _, ds := range info.DomainSuffixes {
+		addDomain(ds.Suffix, ds.NodeID)
+	}
+	for _, cs := range info.ClaimedSubnets {
+		for _, d := range cs.Domains {
+			addDomain(d, cs.NodeID)
+		}
 	}
 
-	// Publish a NEW PeerInfo instead of mutating the existing one in place.
-	//
-	// Readers (broadcastGossip via the atomic topology snapshot, GetFullTopology,
-	// GetPeer) hold *PeerInfo pointers and read fields WITHOUT holding t.mu. With
-	// in-place mutation they could observe a half-updated struct — most dangerous
-	// for ClaimedSubnets, where a torn/stale slice header yields the previous
-	// gossip's neighbor list (e.g. a link that was just added is missing from the
-	// claims we forward). Replacing the pointer makes every read see a complete,
-	// immutable version.
+	// Gossip claim tracing (mesh=debug): shows exactly what a peer told us.
+	if util.GetModuleLogLevel("mesh") <= util.LogLevelDebug {
+		util.LogModuleDebug("mesh", "[GOSSIP-IN] from=%s claims=%s",
+			senderID, summarizePeerClaims(displayClaims))
+	}
+
+	// Publish a NEW PeerInfo instead of mutating the existing one in place:
+	// readers hold *PeerInfo pointers and read fields without t.mu, so a
+	// replaced pointer keeps every read internally consistent.
 	t.peers[idx] = &PeerInfo{
 		Sender:         peer.Sender,
 		Subnet:         subnet,
 		SubnetStr:      subnetStr,
 		DomainSuffixes: domainSuffixes,
 		Routes:         routes,
-		ClaimedSubnets: claimedSubnets,
+		ClaimedSubnets: displayClaims,
 		LastSeen:       time.Now(),
 	}
 
-	return changed
+	return accepted, contentChanged
 }
 
 // GetAllPeers returns a snapshot of all peers.
@@ -447,60 +665,10 @@ func DeriveGIPFromSubnet(subnet *net.IPNet) net.IP {
 	return gip
 }
 
-// routesEqual compares two route slices for equality.
-func routesEqual(a, b []PeerRouteEntry) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].PrefixStr != b[i].PrefixStr || a[i].NodeID != b[i].NodeID {
-			return false
-		}
-	}
-	return true
-}
-
-// domainSuffixesEqual compares two domain suffix entry slices for equality.
-func domainSuffixesEqual(a, b []PeerDomainSuffixEntry) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].Suffix != b[i].Suffix || a[i].NodeID != b[i].NodeID {
-			return false
-		}
-	}
-	return true
-}
-
-// claimedSubnetsEqual compares two claimed subnet entry slices for equality.
-func claimedSubnetsEqual(a, b []PeerClaimedSubnetEntry) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].SubnetStr != b[i].SubnetStr || a[i].NodeID != b[i].NodeID || a[i].Hop != b[i].Hop {
-			return false
-		}
-		// Compare neighbors
-		if len(a[i].Neighbors) != len(b[i].Neighbors) {
-			return false
-		}
-		// Compare each neighbor
-		for j := range a[i].Neighbors {
-			if !compareGossipNeighbors(a[i].Neighbors[j], b[i].Neighbors[j]) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // compareGossipNeighbors compares two GossipNeighbor structs for equality.
 // Only link identity fields participate: SRTT/LossRate/Jitter change every
 // ping cycle and must NOT mark gossip as changed (that would recompute routes
-// every cycle via processGossip). Quality updates flow through qualityLoop's
-// periodic recompute instead (环路-3).
+// every cycle); quality updates flow through the periodic recompute instead.
 func compareGossipNeighbors(a, b GossipNeighbor) bool {
 	if a.NodeID != b.NodeID {
 		return false

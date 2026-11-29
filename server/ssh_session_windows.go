@@ -15,8 +15,6 @@ import (
 	"github.com/UserExistsError/conpty"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
-
-	"phaethon/util"
 )
 
 // Windows：ConPTY 全交互（Win10 1809+），不可用时用部署目录自带的
@@ -83,9 +81,7 @@ func (p *conptyProc) Resize(cols, rows uint32) {
 	if p.closed {
 		return
 	}
-	if err := p.cpty.Resize(int(cols), int(rows)); err != nil {
-		util.LogModuleWarn("ssh", "conpty resize %dx%d failed: %v", cols, rows, err)
-	}
+	_ = p.cpty.Resize(int(cols), int(rows))
 }
 
 func (p *conptyProc) Wait() error {

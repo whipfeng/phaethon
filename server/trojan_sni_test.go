@@ -59,9 +59,10 @@ func TestTrojanSNIFallbackToDefaultOnly(t *testing.T) {
 	}
 }
 
-// A sole mapping on the port serves as its own fallback, so SNI-less clients
-// keep working, and its certificate carries the SNI as SAN.
-func TestTrojanSNISoleMappingFallbackAndCertSAN(t *testing.T) {
+// A sole mapping with a non-empty Sni answers only for that exact SNI; it is
+// not an implicit fallback for SNI-less or unknown clients. Its certificate
+// still carries the SNI as SAN.
+func TestTrojanSNISoleMappingRequiresSNI(t *testing.T) {
 	ln, err := StartTrojanSNI([]*config.Mapping{
 		{Name: "solo", Sni: "www.example.com", Password: "a"},
 	}, 0)
@@ -70,19 +71,24 @@ func TestTrojanSNISoleMappingFallbackAndCertSAN(t *testing.T) {
 	}
 	defer ln.Close()
 
-	for _, sni := range []string{"", "www.example.com"} {
-		conn, err := dialTrojanSNI(ln, sni)
-		if err != nil {
-			t.Fatalf("sni=%q should reach the sole mapping: %v", sni, err)
+	conn, err := dialTrojanSNI(ln, "www.example.com")
+	if err != nil {
+		t.Fatalf("matching SNI should reach the sole mapping: %v", err)
+	}
+	leaf := conn.ConnectionState().PeerCertificates[0]
+	if err := leaf.VerifyHostname("www.example.com"); err != nil {
+		t.Fatalf("cert must carry SNI as SAN: %v", err)
+	}
+	if leaf.Subject.CommonName != "www.example.com" {
+		t.Fatalf("CN = %q, want www.example.com", leaf.Subject.CommonName)
+	}
+	conn.Close()
+
+	for _, sni := range []string{"", "other.example"} {
+		if conn, err := dialTrojanSNI(ln, sni); err == nil {
+			conn.Close()
+			t.Fatalf("sni=%q must not fall back to a sole non-empty SNI mapping", sni)
 		}
-		leaf := conn.ConnectionState().PeerCertificates[0]
-		if err := leaf.VerifyHostname("www.example.com"); err != nil {
-			t.Fatalf("cert must carry SNI as SAN: %v", err)
-		}
-		if leaf.Subject.CommonName != "www.example.com" {
-			t.Fatalf("CN = %q, want www.example.com", leaf.Subject.CommonName)
-		}
-		conn.Close()
 	}
 }
 

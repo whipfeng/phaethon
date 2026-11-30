@@ -31,7 +31,7 @@ func takeoverInstanceLock(dataDir string) error {
 		return fmt.Errorf("lock is held but its owner cannot be identified; stop the other instance manually")
 	}
 	if !sameDeployment(holder.PID, holder.Exe) {
-		return fmt.Errorf("lock owner pid %d is not this deployment's phaethon (%s); refusing to kill it", holder.PID, holder.Exe)
+		return fmt.Errorf("lock owner pid %d is not this deployment's binary (%s); refusing to kill it", holder.PID, holder.Exe)
 	}
 
 	targets := []int{holder.PID}
@@ -61,7 +61,7 @@ func takeoverInstanceLock(dataDir string) error {
 	return fmt.Errorf("timed out waiting for pid %d to release %s", holder.PID, path)
 }
 
-// sameDeployment reports whether pid runs this phaethon binary (same path, or
+// sameDeployment reports whether pid runs this deployment binary (same path, or
 // same directory + file name). On platforms without /proc the executable path
 // cannot be read, so the path recorded in the lock file is used instead — the
 // lock file lives in the data directory and is only written by its owner.

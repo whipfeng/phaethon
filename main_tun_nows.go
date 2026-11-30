@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -73,10 +74,10 @@ func reexecAsWatchdog() {
 	if len(ext) > 0 && len(base) > len(ext) {
 		base = base[:len(base)-len(ext)]
 	}
-	if base == "phaethon-watchdog" {
+	if strings.HasSuffix(base, "-watchdog") {
 		return
 	}
-	wdPath := filepath.Join(dir, "phaethon-watchdog"+ext)
+	wdPath := filepath.Join(dir, base+"-watchdog"+ext)
 	if err := copyFile(exe, wdPath); err != nil {
 		if _, statErr := os.Stat(wdPath); statErr == nil {
 			// Already exists (possibly locked), reuse it.

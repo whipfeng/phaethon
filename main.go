@@ -766,7 +766,7 @@ func main() {
 	}
 
 	util.LogModuleInfo("system", "")
-	util.LogModuleInfo("system", "phaethon %s", Version)
+	util.LogModuleInfo("system", "service %s", Version)
 	util.LogModuleInfo("system", "------------------------我是分隔符------------------------~~~")
 
 	// Determine working directory for config loading.
@@ -802,8 +802,8 @@ func main() {
 		releaseInstanceLock, lockErr = acquireInstanceLock(dataDir)
 	}
 	if lockErr != nil {
-		util.LogModuleError("system", "another phaethon instance is already running: %v", lockErr)
-		fmt.Fprintf(os.Stderr, "another phaethon instance is already running: %v\n", lockErr)
+		util.LogModuleError("system", "another service instance is already running: %v", lockErr)
+		fmt.Fprintf(os.Stderr, "another service instance is already running: %v\n", lockErr)
 		os.Exit(instanceConflictExitCode)
 	}
 	defer releaseInstanceLock()
@@ -1235,12 +1235,12 @@ func prepareFirstRun(workDir string) error {
 // named files are used in place when present: auto-renaming would strand a
 // rollback to a pre-rename binary with a missing DB (first-run wizard).
 const (
-	appDBFile              = "app.db"
-	appLogFile             = "app.log"
-	appWatchdogLogFile     = "app-watchdog.log"
-	legacyDBFile           = "phaethon.db"
-	legacyLogFile          = "phaethon.log"
-	legacyWatchdogLogFile  = "phaethon-watchdog.log"
+	appDBFile             = "app.db"
+	appLogFile            = "app.log"
+	appWatchdogLogFile    = "app-watchdog.log"
+	legacyDBFile          = "phaethon.db"
+	legacyLogFile         = "phaethon.log"
+	legacyWatchdogLogFile = "phaethon-watchdog.log"
 )
 
 // resolveArtifactPath picks the on-disk path for a data/log artifact: the
@@ -1278,12 +1278,9 @@ func runWatchdogMode() {
 	// runtime recycle that thread would deliver SIGTERM to a healthy worker.
 	runtime.LockOSThread()
 
-	// The watchdog never enters run(), so module log levels are never
-	// configured and the global default (Error) silences every watchdog
-	// line. Default the watchdog's own module to Info so first-run notices
-	// and restart decisions are visible, then let PHAETHON_LOG_MODULES
-	// override it like it does for the worker.
-	util.SetModuleLogLevel("main", util.LogLevelInfo)
+	// Silent by default like the worker: watchdog restart decisions live in
+	// data/logs/upgrade.log (audit trail) and errors land at the global
+	// Error default. Raise via PHAETHON_LOG_MODULES when debugging.
 	if moduleConfig := os.Getenv("PHAETHON_LOG_MODULES"); moduleConfig != "" {
 		util.ParseModuleLogLevels(moduleConfig)
 	}

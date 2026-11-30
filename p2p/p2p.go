@@ -3826,7 +3826,7 @@ func (m *P2PManager) BuildInfo() (version, platform, arch, buildTag string) {
 	return m.version, m.platform, m.arch, m.buildTag
 }
 
-// CacheInventory returns the p2p-cache entries with file sizes and mod times.
+// CacheInventory returns the bin-cache entries with file sizes and mod times.
 // Used by the admin console to show the node's binary version history.
 func (m *P2PManager) CacheInventory() []CacheEntryInfo {
 	if m.cache == nil {

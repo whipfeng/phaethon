@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -265,20 +266,25 @@ var (
 )
 
 func init() {
+	// Silent by default: every module inherits the global Error level, so a
+	// stock deployment writes (almost) nothing — sensitive environments do
+	// not leak topology/behavior through logs. Raise selectively when
+	// debugging via PHAETHON_LOG_MODULES (env) or the console's per-module
+	// log-level page (/api/log/modules); the upgrade audit trail
+	// (data/logs/upgrade.log) is level-independent and always written.
 	currentLogLevel.Store(int32(LogLevelError))
-	// System module (startup/shutdown markers) defaults to Info
-	moduleLogLevels["system"] = LogLevelInfo
-	// TUN lifecycle events are rare and operationally important (interface
-	// disappeared, recreate failed, EMFILE); keep them visible even when the
-	// global level is error. PHAETHON_LOG_MODULES can still override this.
-	moduleLogLevels["tun"] = LogLevelWarn
-	// Mesh lane lifecycle and h_tunnel carrier events are the primary
-	// diagnostics for transfer/stall incidents (lane warm/remove cycles, WS
-	// establishment, HTTP fallback). They are low-volume (a few lines per
-	// minute per peer) and invisible at the global error default, which left
-	// degradation windows undiagnosable (2026-11-23 desk-c incident).
-	moduleLogLevels["p2p"] = LogLevelInfo
-	moduleLogLevels["htunnel"] = LogLevelInfo
+}
+
+// AppFileBase returns the running binary's base name without the .exe
+// suffix. On-disk artifact names (data/log/cache namespaces) derive from it,
+// so a renamed deployment (sensitive environment) leaves no product-name
+// trace. Falls back to the historical name when the path is unavailable.
+func AppFileBase() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "phaethon"
+	}
+	return strings.TrimSuffix(filepath.Base(exe), ".exe")
 }
 
 // SetModuleLogLevel sets the log level for a specific module.

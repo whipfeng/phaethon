@@ -97,7 +97,33 @@
 - 拒绝降级：预检发现目标版本 > 包版本时投 no（原因注明），不阻断强制路径——
   操作员可对子集强制（本期不做强制，记录为后续）。
 
-## 10. 实施切片
+## 11. 节点间认证（2026-11-30 操作员拍板：per-node token 手动分发）
+
+**语义**：mesh 连通不构成管理授权。token 由目标节点管理员在目标节点控制台生成
+（API 密钥页，明文仅显示一次）、**手动**分发给协调器操作员录入凭据管理
+（`/api/peer-tokens`，掩码显示）。拿到某节点的 token = 该节点显式授权协调器
+操作它；未录入 = 未授权，批量操作预检直接拒绝并注明"未授权"。
+
+- 协调器→目标的指令调用（拉取执行/预检投票/激活/pin 轮询）统一携带
+  `X-Admin-Token: <目标自己的 token>`；目标复用现有 verifyAPIToken（哈希校验）。
+- 包文件下载（`GET /api/packages/{id}/download`）与邻居包清单
+  （`GET /api/packages`）保持公开（只读已签名文件/元数据，混跑期 v138 节点的
+  推逻辑也依赖公开 receive）。
+- token 存储：协调器库 `BucketPeerTokens`（明文——协调器库本身含代理凭据，
+  同一敏感级别，受 hardenPrivateFile 保护）。
+- 收回授权 = 目标删除自己的 API 密钥，或协调器侧 DELETE 凭据。
+
+## 12. 版本号通知集成
+
+批量功能接入控制台统一的版本号通知体系（不使用私有轮询）：
+
+- 后端：拉取/接收落库 → `BumpRuntimeVersion("packages")`（包列表自动刷新）；
+  Job 目标状态与阶段变化 → `BumpRuntimeVersion("batch")`（经 SSE 推送）。
+- 前端：BatchOps 经 `onPageBusinessVersion('batch', ...)` 订阅——版本变化时
+  重拉当前 Job 进度；SSE 断线时 app.js 自带回退轮询 `/api/versions`。
+- PackagePage 原有 `packages` topic 订阅（package.html:76）不动。
+
+## 13. 实施切片
 
 1. 节点侧三端点（pull / validate-activate / network 聚合依赖的 download 复用）；
 2. BatchJob 存储与 Job runner；

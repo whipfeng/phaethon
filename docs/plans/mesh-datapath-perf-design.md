@@ -146,3 +146,57 @@ if err == nil && n != len(buf) {
    >1（打日志或计数）、吞吐不低于阶段一；多流并发公平性抽查
    （两条流各应得 ≈50%）；内存 profile 确认预算生效（上限 8MB/peer）
 4. 全程：CPU 观测（Mac 0% 基线不回退）、错误日志归零
+
+---
+
+## 四、队列架构研判与现行参数基线（2026-12-01）
+
+### 4.1 与主流做法对照
+
+- **多队列本身是主流**：Linux `fq_codel`（3.12 起默认 qdisc）就是按 flow hash 分流队列 +
+  deficit 轮转 + 每流/全局包数限额。本实现的 `dataQueues[256]` + DRR quantum + 全局字节
+  预算与之同构；`controlCh`/`dnsQueue` 的优先级分层对应 `pfifo_fast` 的 band 与 CAKE 的 tin。
+- **差异在位置而非形态**：`fq_codel` 部署在真正成为瓶颈的网卡 egress；mesh 的瓶颈在用户态
+  承载链路（UDP/TCP leg），内核 qdisc 管不到，因此把同构逻辑放在写循环之前是合理替代。
+- **不在主流之列**：按包大小分级（原 `smallCh` 实验）。主流 qdisc 不做包大小分级，已删除。
+
+### 4.2 现行出站参数（per peer）
+
+| 层 | 参数 | 说明 |
+|---|---|---|
+| `controlCh` | 512 帧 | gossip/ping/pong，最高优先级，满即丢 |
+| `dnsQueue` | 512 帧 | UDP:53，次高优先级，满即丢 |
+| `dataQueues[256]` | 每队 512 帧 | 惰性分配；hash 落点保流序 |
+| 全局数据预算 | 4MB/peer | `dataQueueByteBudget` |
+| DRR | quantum 4KB | 每流每轮字节配额，≈2–3 个 MTU 帧 |
+| `drrOutput` | 16 帧 | 刻意做小，让 DRR 顺序权归调度器 |
+| 单批写 | ≤64 帧且 ≤16KB | `maxBatchFrames` / `maxBatchBytes` |
+| 在飞 credit | Σ(cap−inflight) | gated lane cap=2×BDP 夹 [64KB,512KB]；TCP 内核 `NOTSENT_LOWAT` 时放空 |
+| UDP leg 出站 | 无队列 | 逐帧 `WriteTo`，超 `declaredMTU-28` 只 warn + `legOversize` 计数 |
+
+### 4.3 语义澄清（易误读点）
+
+- **4MB 是内存天花板，不是队列目标**：gated leg 上在飞窗口 ≤512KB；预算只有在写循环被
+  卡住（承载停顿/credit 耗尽）时才被填满，此时丢帧就是交给内层 TCP 的拥塞信号。不要把它
+  当成需要“用完”的缓冲。
+- **预算是 DRR 出队时归还**：已出队但尚未上线的帧（`drrOutput` + 写批次）不计入预算，
+  其规模由 `drrOutput=16` 与单批 16KB 界定。
+- **credit 耗尽时仅 control/DNS 可越过闸门**（原 `smallReserve` 已随 `smallCh` 删除）。
+- **UDP leg 的 `legDrops` 混合两种事件**：本地 `WriteTo` 失败与链路真实丢包共用一个计数，
+  诊断时需结合 `legPhase`、`legIn/legOut` 增速与 `legOversize` 判断。暂不拆分。
+
+### 4.4 入站参数
+
+- 4 个 worker × 4096 帧，按 inner-flow hash 钉死一个 worker（保序）；DNS 独立共享队列
+  4096（2 worker）。
+- 全局字节预算 32MB。在 MTU 尺寸帧下，队列深度（≈29MB）先于预算生效；预算的作用是兜住
+  **绕过 MTU 钳制的超长帧**（4096 深队列 × 64KB 帧可达数百 MB），不是日常流量约束。
+- DNS 帧现在计入同一预算，并同时做“队列满 / 预算耗尽”两种丢弃计数。
+
+### 4.5 本轮修正（已落地）
+
+1. 删除 `smallCh` 整条死链：`enableSmallPriority`、`smallReserve/smallBypass`、
+   `isSmallInteractiveData` 及其单测；写循环只保留 control → DNS → DRR 三路。
+2. 入站预算 64MB → 32MB，与 4×4096+DNS 的实际容量对齐；DNS 分支补预算校验与回滚。
+3. `Peer` 快照新增 `legOversize`（`/api/mesh` 的 `peers[].legOversize`），代理 runtime
+   同时输出 `legDrops`/`legOversize`，补上“MTU 不变量被破坏”的唯一直接信号。

@@ -1,7 +1,7 @@
 # Mesh 层 per-link leg 预算与路径 MTU 自适应设计（一次性根治）
 
-> 版本: 0.6.2
-> 日期: 2026-11-30
+> 版本: 0.6.3
+> 日期: 2026-12-01
 > 状态: 主方向已实机验证通过（mb 办公线路 1280 钳制生效）；§4.11 无向链路预算
 > 修正已实现并通过单测（含被动 leg 声明值继承）；发起端 TCP MSS 消费链已
 > 代码核对 + 单测锁定（双向 1189/1149），见 §4.11.5
@@ -26,6 +26,7 @@
 | 0.6.0 | 2026-11-30 | 落地 §4.11：`TopologyGraph.normaliseUndirectedLegMTU()` 在构图后对每对节点做双向 min 合并并回填两侧边；路由/闸门/选路消费的 `PathMTU` 全部来自合并后的图，故被动端与第三方同时修正。新增 `TestNormaliseUndirectedLegMTU`、`TestDijkstraPathMTUInheritsReverseDeclaration`；`mesh/config/p2p` 全绿 | Phaethon Dev |
 | 0.6.1 | 2026-11-30 | 被动 leg 诊断值继承：`declaredMTU` 改 `atomic.Uint32`，`handleGossip` 从对端自身 LSA（hop 0）取指向本节点的链路声明并经 `SetDeclaredMTU` 只降不升写入；新增 `TestPeerDeclaredLinkMTU`、`TestUDPLegInheritsDeclaredMTU`、`TestUDPLegDeclaredMTUTakesTighter`。§4.11.5 记录反向吞吐未定论，下一步核对发起端 TCP MSS 而非重复测速 | Phaethon Dev |
 | 0.6.2 | 2026-11-30 | 核对 TCP MSS 消费链：主动连接（`connect.go:562`）与被动接受（`accept.go:206/520` 的 `FindRoute`）都经 RouteSelector branch 2/3 取得 `InnerMTU`，双向 MSS=1149；补 `TestRouteSelectorInnerMTUBudget` 锁定 1280→1189、未声明/宽路径→1400、IPIP 分支同值。结论：代码无需调整，反向吞吐不再复测 | Phaethon Dev |
+| 0.6.3 | 2026-12-01 | 队列体系研判后落地可观测性缺口：`Peer` 快照新增 `legOversize` 并在 `/api/mesh` 与代理 runtime 输出；同步删除 p2p 侧 `smallCh` 死链、入站预算 64MB→32MB 并与 DNS 计入对齐（详见 `mesh-datapath-perf-design.md` §4） | Phaethon Dev |
 
 ---
 
@@ -569,6 +570,10 @@ qg 的 `/api/p2p` 显示：到 mb 有两条 —— `id=10`（`transport=udp`，`
 | `transitMTUBypass` | 快路径因超预算退回 netstack 的帧数 | 兜底层触发频率 |
 | `transitIpipReframe` | 中转超预算 IPIP 帧剥壳重封的帧数 | 验证 IPIP 兜底生效 |
 | `transitMTUDrop` | 兜底后仍无法处理（如重组超时）而丢弃的帧数 | 异常告警，正常应极低 |
+
+落地状态（2026-12-01）：`legOversize` 已通过 `Peer` 快照暴露在 `/api/mesh` 的
+`peers[].legOversize`，代理 runtime（`p2pRuntimeByProxy`）同时输出 `legDrops`/`legOversize`；
+其余 `legMaxDgram/legOverBudget/legFragHint` 仍为设计预留，尚未实现计数。
 
 日志（首条 + 每 1000 条）：选路命中窄路径时 info 一次
 `[ROUTE] dst=... pathMTU=1280 innerBudget=1189 via=...`；leg 建立时

@@ -99,10 +99,12 @@ const meshInboundWorkers = 4
 
 const (
 	// meshInboundByteBudget bounds total bytes queued for inbound mesh
-	// workers. Data frames beyond this are dropped: mesh data is an overlay
-	// and inner TCP retransmits, while a stalled read loop would also delay
-	// pongs and look like a dead link.
-	meshInboundByteBudget = 64 << 20 // 64MB across all inbound workers
+	// workers, DNS included. At MTU-sized frames the per-queue depth already
+	// caps memory (4 workers + DNS, 4096 frames each ≈ 29MB), so this budget
+	// does not bind for normal traffic; it exists to catch oversized frames
+	// that bypassed the MTU clamp, which could otherwise pin hundreds of MB in
+	// 4096-deep queues.
+	meshInboundByteBudget = 32 << 20
 
 	// defaultMaxInboundSessions bounds concurrent passive (inbound) P2P
 	// sessions. Overridable via PHAETHON_MAX_P2P_SESSIONS.
@@ -454,12 +456,6 @@ const (
 	drrOutputDepth = 16
 )
 
-// enableSmallPriority keeps the earlier per-packet SSH small-data experiment
-// compiled as a reference, but it is disabled: packet-size classification is
-// not how mainstream qdiscs work. The production path is DRR quantum + AQM
-// style queueing + carrier backpressure.
-const enableSmallPriority = false
-
 // DRRScheduler implements Deficit Round Robin fair scheduling for multiple data queues.
 // v3: real deficit-gated draining (design §3.2) + per-peer byte budget refund.
 type DRRScheduler struct {
@@ -646,7 +642,6 @@ type Peer struct {
 	dataQueuesMu    sync.Mutex
 	dataQueuesReady atomic.Bool
 	drrOutput       chan writeReq // DRR scheduler output channel
-	smallCh         chan writeReq // latency-sensitive small data (interactive) priority queue
 	controlCh       chan writeReq // gossip/ping/pong priority queue
 	stopCh          chan struct{}
 	stopOnce        sync.Once        // ensures stopCh is closed exactly once
@@ -660,7 +655,11 @@ type Peer struct {
 	LegIn    uint64 `json:"legIn,omitempty"`
 	LegOut   uint64 `json:"legOut,omitempty"`
 	LegDrops uint64 `json:"legDrops,omitempty"`
-	LegPort  int    `json:"legPort,omitempty"`
+	// LegOversize counts frames that exceeded the leg's datagram budget and
+	// were handed to outer IP fragmentation. A non-zero value means the inner
+	// MTU clamp was bypassed — the PMTU black-hole precondition.
+	LegOversize uint64 `json:"legOversize,omitempty"`
+	LegPort     int    `json:"legPort,omitempty"`
 
 	// flowNotify wakes peerWriteLoop to re-check its in-flight credit after
 	// a LaneAck/cap adjustment (§3.4 write gate). Buffered 1, drop-on-full.
@@ -675,7 +674,7 @@ type Peer struct {
 
 	// CARRIER-STALL diagnostic only: number of data frames enqueued but not
 	// yet written, and the enqueue time of the oldest. Lets the stall log tell
-	// a local write-path park (frames waiting in dataQueues/drrOutput/smallCh)
+	// a local write-path park (frames waiting in dataQueues/drrOutput)
 	// apart from a real wire blackout (nothing queued, but no pong comes back).
 	queuedDataFrames atomic.Int64
 	oldestQueuedNano atomic.Int64
@@ -1233,14 +1232,6 @@ func (m *P2PManager) peerWriteLoop(peer *Peer) {
 		return true
 	}
 
-	// smallReserve is a bounded overrun allowed for latency-sensitive small
-	// data while the peer-wide in-flight credit is exhausted. Bulk flows can
-	// consume the whole credit; without this reserve an interactive SSH packet
-	// waits behind the bulk in-flight window (observed 1.1s sojourn under a
-	// bulk upload even though actual writes took only milliseconds).
-	const smallReserve = int64(64 << 10)
-	var smallBypass int64
-
 	for {
 		// §3.4 write gate. On synchronous carriers with a kernel-bounded
 		// backlog (TCP_NOTSENT_LOWAT), real transport backpressure replaces the
@@ -1255,11 +1246,7 @@ func (m *P2PManager) peerWriteLoop(peer *Peer) {
 				credit = peer.stripe.writeCredit()
 			}
 		}
-		if credit > 0 {
-			smallBypass = 0
-		}
 		var first writeReq
-		fromSmall := false
 		if credit > 0 {
 			select {
 			case <-peer.stopCh:
@@ -1268,25 +1255,16 @@ func (m *P2PManager) peerWriteLoop(peer *Peer) {
 				continue
 			case first = <-peer.controlCh:
 			case first = <-peer.dnsQueue:
-			case first = <-peer.smallCh:
-				fromSmall = true
 			case req, ok := <-peer.drrOutput:
 				if !ok {
 					return
 				}
 				first = req
 			}
-		} else if smallBypass < smallReserve {
-			select {
-			case <-peer.stopCh:
-				return
-			case <-peer.flowNotify:
-			case first = <-peer.controlCh:
-			case first = <-peer.dnsQueue:
-			case first = <-peer.smallCh:
-				fromSmall = true
-			}
 		} else {
+			// Credit exhausted: only control and DNS may bypass the gate.
+			// Bulk data stays queued until lane acks free credit; DRR blocks
+			// on drrOutput, so the data queues absorb the backlog.
 			select {
 			case <-peer.stopCh:
 				return
@@ -1306,14 +1284,9 @@ func (m *P2PManager) peerWriteLoop(peer *Peer) {
 			if batchBudget > maxBatchBytes {
 				batchBudget = maxBatchBytes
 			}
-			batch = collectWriteBatch(peer, first, maxBatchFrames, batchBudget, fromSmall)
+			batch = collectWriteBatch(peer, first, maxBatchFrames, batchBudget)
 		} else {
-			batch = collectPriorityBatch(peer, first, maxBatchFrames, smallReserve-smallBypass, fromSmall)
-			for _, req := range batch {
-				if !req.isControl && !req.dns && req.frameType == frame.FrameMeshPacket {
-					smallBypass += int64(len(req.data))
-				}
-			}
+			batch = collectPriorityBatch(peer, first, maxBatchFrames)
 		}
 		if !writeBatch(batch) {
 			return
@@ -1322,26 +1295,22 @@ func (m *P2PManager) peerWriteLoop(peer *Peer) {
 }
 
 // collectWriteBatch adds the frames already waiting on the peer queues to
-// first, ordered control → DNS → small-interactive → data, up to max frames.
-// Data frames (including small-interactive frames) are additionally bounded by
-// maxDataBytes (the write gate's remaining credit) so one batch cannot overshoot
-// the cap by more than one frame.
-func collectWriteBatch(peer *Peer, first writeReq, max int, maxDataBytes int64, fromSmall bool) []writeReq {
-	var ctrl, dns, small, data []writeReq
+// first, ordered control → DNS → data, up to max frames. Data frames are
+// additionally bounded by maxDataBytes (the write gate's remaining credit) so
+// one batch cannot overshoot the cap by more than one frame.
+func collectWriteBatch(peer *Peer, first writeReq, max int, maxDataBytes int64) []writeReq {
+	var ctrl, dns, data []writeReq
 	var dataBytes int64
 	switch {
 	case first.isControl:
 		ctrl = append(ctrl, first)
 	case first.dns:
 		dns = append(dns, first)
-	case fromSmall:
-		small = append(small, first)
-		dataBytes += int64(len(first.data))
 	default:
 		data = append(data, first)
 		dataBytes += int64(len(first.data))
 	}
-	n := 1
+	n := len(ctrl) + len(dns) + len(data)
 	drain := func(ch chan writeReq, dst []writeReq) []writeReq {
 		for n < max {
 			select {
@@ -1356,17 +1325,6 @@ func collectWriteBatch(peer *Peer, first writeReq, max int, maxDataBytes int64, 
 	}
 	ctrl = drain(peer.controlCh, ctrl)
 	dns = drain(peer.dnsQueue, dns)
-	for n < max && dataBytes < maxDataBytes {
-		select {
-		case req := <-peer.smallCh:
-			small = append(small, req)
-			dataBytes += int64(len(req.data))
-			n++
-		default:
-			goto smallDone
-		}
-	}
-smallDone:
 	for n < max && dataBytes < maxDataBytes {
 		select {
 		case req := <-peer.drrOutput:
@@ -1381,26 +1339,21 @@ dataDone:
 	batch := make([]writeReq, 0, n)
 	batch = append(batch, ctrl...)
 	batch = append(batch, dns...)
-	batch = append(batch, small...)
 	return append(batch, data...)
 }
 
-// collectPriorityBatch is the credit-exhausted variant: only control, DNS and
-// small-interactive frames are allowed, bounded by maxSmallBytes of reserved
-// credit. Bulk drrOutput frames stay queued until the credit recovers.
-func collectPriorityBatch(peer *Peer, first writeReq, max int, maxSmallBytes int64, fromSmall bool) []writeReq {
-	var ctrl, dns, small []writeReq
-	var smallBytes int64
+// collectPriorityBatch is the credit-exhausted variant: only control and DNS
+// frames are allowed. Bulk drrOutput frames stay queued until the credit
+// recovers.
+func collectPriorityBatch(peer *Peer, first writeReq, max int) []writeReq {
+	var ctrl, dns []writeReq
 	switch {
 	case first.isControl:
 		ctrl = append(ctrl, first)
 	case first.dns:
 		dns = append(dns, first)
-	case fromSmall:
-		small = append(small, first)
-		smallBytes += int64(len(first.data))
 	}
-	n := 1
+	n := len(ctrl) + len(dns)
 	drain := func(ch chan writeReq, dst []writeReq) []writeReq {
 		for n < max {
 			select {
@@ -1415,21 +1368,9 @@ func collectPriorityBatch(peer *Peer, first writeReq, max int, maxSmallBytes int
 	}
 	ctrl = drain(peer.controlCh, ctrl)
 	dns = drain(peer.dnsQueue, dns)
-	for n < max && smallBytes < maxSmallBytes {
-		select {
-		case req := <-peer.smallCh:
-			small = append(small, req)
-			smallBytes += int64(len(req.data))
-			n++
-		default:
-			goto smallDone
-		}
-	}
-smallDone:
 	batch := make([]writeReq, 0, n)
 	batch = append(batch, ctrl...)
-	batch = append(batch, dns...)
-	return append(batch, small...)
+	return append(batch, dns...)
 }
 
 // drrLoop runs the DRR fair scheduler in a dedicated goroutine.
@@ -1444,17 +1385,10 @@ func (m *P2PManager) drrLoop(peer *Peer) {
 			return // stopped
 		}
 
-		// Send batch to drrOutput channel. Latency-sensitive small data frames
-		// take the priority queue; if it is full, fall back to the normal DRR
-		// output so the scheduler never blocks.
+		// Send batch to drrOutput. The blocking send is the backpressure that
+		// stops DRR draining while the write loop is gated or the carrier is
+		// stalled, letting the data queues absorb the backlog.
 		for _, req := range batch {
-			if enableSmallPriority && isSmallInteractiveData(req.frameType, req.data) {
-				select {
-				case peer.smallCh <- req:
-					continue
-				default:
-				}
-			}
 			select {
 			case <-peer.stopCh:
 				return
@@ -1630,48 +1564,6 @@ func isDNSPacket(data []byte) bool {
 	return srcPort == 53 || dstPort == 53
 }
 
-// isSmallInteractiveData reports whether a mesh data frame belongs to a
-// latency-sensitive small flow (interactive SSH/terminal input or echo).
-// Such frames must not sit behind a bulk flow's peer-wide in-flight credit;
-// peerWriteLoop gives them a small reserved credit. Pure ACKs and MTU-sized
-// bulk frames stay in the normal DRR path.
-func isSmallInteractiveData(frameType byte, data []byte) bool {
-	if frameType != frame.FrameMeshPacket || len(data) == 0 || len(data) > 512 {
-		return false
-	}
-	pkt := frame.InnerPacket(data)
-	if len(pkt) < 20 || pkt[0]>>4 != 4 || pkt[9] != 6 {
-		return false
-	}
-	ihl := int(pkt[0]&0x0f) * 4
-	if ihl < 20 || len(pkt) < ihl+20 {
-		return false
-	}
-	tcp := pkt[ihl:]
-	tcpHdr := int(tcp[12]>>4) * 4
-	if tcpHdr < 20 || len(tcp) < tcpHdr {
-		return false
-	}
-	// Scope the priority to SSH (port 22): bulk flows on other ports keep the
-	// normal DRR order (no cross-class reordering). SSH carries both the
-	// user's interactive terminal and, in tests, bulk dd streams; its small
-	// data frames are the latency-sensitive ones.
-	srcPort := uint16(tcp[0])<<8 | uint16(tcp[1])
-	dstPort := uint16(tcp[2])<<8 | uint16(tcp[3])
-	if srcPort != 22 && dstPort != 22 {
-		return false
-	}
-	payload := len(tcp) - tcpHdr
-	flags := tcp[13]
-	// Pure ACKs (and ACK+FIN/RST with no payload) carry no interactive data;
-	// leaving them in DRR keeps the bulk flow's ACK train out of the priority
-	// queue. SYN/SYN-ACK and small data segments are latency-sensitive.
-	if payload == 0 && flags&0x10 != 0 {
-		return false
-	}
-	return true
-}
-
 // hashFlow computes a flow hash for fair scheduling using Jenkins one-at-a-time.
 // Uses 5-tuple (srcIP, dstIP, protocol, srcPort, dstPort) for TCP/UDP,
 // falls back to 3-tuple (srcIP, dstIP, protocol) for other protocols.
@@ -1801,7 +1693,6 @@ func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecr
 		transport:   t,
 		dnsQueue:    make(chan writeReq, 512),
 		drrOutput:   make(chan writeReq, drrOutputDepth),
-		smallCh:     make(chan writeReq, 512),
 		controlCh:   make(chan writeReq, 512),
 		flowNotify:  make(chan struct{}, 1),
 		stopCh:      make(chan struct{}),
@@ -2109,7 +2000,6 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 		Seq:         seq,
 		dnsQueue:    make(chan writeReq, 512),
 		drrOutput:   make(chan writeReq, drrOutputDepth),
-		smallCh:     make(chan writeReq, 512),
 		controlCh:   make(chan writeReq, 512),
 		flowNotify:  make(chan struct{}, 1),
 		pingTracker: newPingTracker(),
@@ -2507,16 +2397,25 @@ func (m *P2PManager) runSession(peer *Peer) {
 				// DNS frames go to the dedicated deep queue so data bursts cannot starve them.
 				if isDNSPacket(payload) {
 					// DNS keeps drop-on-full: UDP is order-tolerant and a stuck
-					// consumer must not stall the session read loop.
-					select {
-					case m.meshInboundDNSCh <- meshInboundPacket{fromNodeID: peer.NodeID, linkNIC: linkNIC, frame: payload}:
-						m.meshInboundBytes.Add(int64(len(payload)))
-						mesh.TraceForwarding("p2p_inbound_enqueued", payload, "peer=%s node=%s", peer.ID, peer.NodeID)
-						payloadReturned = true // Consumer will return it
-					default:
+					// consumer must not stall the session read loop. It shares
+					// the inbound byte budget with data frames.
+					dnsLen := int64(len(payload))
+					if m.meshInboundBytes.Add(dnsLen) > meshInboundByteBudget {
+						m.meshInboundBytes.Add(-dnsLen)
 						atomic.AddUint64(&m.meshInboundDrops, 1)
 						mesh.TraceForwarding("p2p_inbound_drop", payload, "peer=%s node=%s", peer.ID, peer.NodeID)
-						util.LogModuleDebug("p2p", "[P2P] meshInboundDNSCh full, dropping frame from %s", peer.NodeID)
+						util.LogModuleDebug("p2p", "[P2P] mesh inbound byte budget exhausted, dropping DNS frame from %s", peer.NodeID)
+					} else {
+						select {
+						case m.meshInboundDNSCh <- meshInboundPacket{fromNodeID: peer.NodeID, linkNIC: linkNIC, frame: payload}:
+							mesh.TraceForwarding("p2p_inbound_enqueued", payload, "peer=%s node=%s", peer.ID, peer.NodeID)
+							payloadReturned = true // Consumer will return it
+						default:
+							m.meshInboundBytes.Add(-dnsLen)
+							atomic.AddUint64(&m.meshInboundDrops, 1)
+							mesh.TraceForwarding("p2p_inbound_drop", payload, "peer=%s node=%s", peer.ID, peer.NodeID)
+							util.LogModuleDebug("p2p", "[P2P] meshInboundDNSCh full, dropping frame from %s", peer.NodeID)
+						}
 					}
 				} else {
 					// Data frames: pinned per-flow to one worker queue (§3.8).
@@ -3608,6 +3507,7 @@ func (m *P2PManager) GetPeers() []Peer {
 			form = p.leg.transportForm() // "udp" (leg routing) or "tcp" (backing off)
 			result[len(result)-1].LegPhase = p.leg.LegPhase()
 			result[len(result)-1].LegIn, result[len(result)-1].LegOut, result[len(result)-1].LegDrops = p.leg.LegCounters()
+			result[len(result)-1].LegOversize = p.leg.LegOversize()
 			result[len(result)-1].LegPort = p.leg.LegPort()
 		}
 		p.transportMu.Lock()

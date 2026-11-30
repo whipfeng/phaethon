@@ -6339,11 +6339,13 @@ func p2pRuntimeByProxy() map[string]map[string]interface{} {
 			continue
 		}
 		out[peer.ProxyName] = map[string]interface{}{
-			"status":    peer.Status,
-			"lastError": peer.LastError,
-			"transport": peer.Transport,
-			"legPhase":  peer.LegPhase,
-			"nodeId":    peer.NodeID,
+			"status":      peer.Status,
+			"lastError":   peer.LastError,
+			"transport":   peer.Transport,
+			"legPhase":    peer.LegPhase,
+			"legDrops":    peer.LegDrops,
+			"legOversize": peer.LegOversize,
+			"nodeId":      peer.NodeID,
 		}
 	}
 	return out

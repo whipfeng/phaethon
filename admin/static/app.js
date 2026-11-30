@@ -2860,26 +2860,6 @@ function drawMeshTopology(localNodeId, peers, directPeers, fullTopology) {
             meshTopoRelayout();
         });
 
-        // 交互门禁：未点击图块前覆盖层拦截 mousedown/wheel/touch，
-        // 外层页面滚动不受干扰；点击覆盖层启用交互，点击图块外失活。
-        const topoGate = document.getElementById('mesh-topo-gate');
-        const topoViewEl = document.getElementById('mesh-topology-view');
-        if (topoGate && topoViewEl && !topoGate._gateHandlersAttached) {
-            topoGate._gateHandlersAttached = true;
-            topoGate.addEventListener('click', function(e) {
-                e.stopPropagation();
-                topoGate.classList.add('hidden');
-                _topologyState.interactive = true;
-            });
-            document.addEventListener('mousedown', function(e) {
-                if (!_topologyState.interactive) return;
-                if (!topoViewEl.contains(e.target)) {
-                    _topologyState.interactive = false;
-                    topoGate.classList.remove('hidden');
-                }
-            });
-        }
-
         // Touch: same semantics as the mouse (drag a node, drag empty space to
         // pan, tap a node to open its console).
         canvas.addEventListener('touchstart', function(e) {
@@ -4646,3 +4626,26 @@ document.addEventListener('keydown', (e) => {
         flushPendingPageRefreshes();
     }
 });
+
+// ===== 拓扑图交互门禁（委托式 capture，元素重建免疫） =====
+// 未点击图块时覆盖层拦截 wheel/mousedown/touch，外层页面正常滚动；
+// 点击覆盖层启用交互；激活状态下点击/滚轮/触摸图块外即重新上锁。
+(function() {
+    if (window._topoGateWired) return;
+    window._topoGateWired = true;
+    const gateEl = () => document.getElementById('mesh-topo-gate');
+    const viewEl = () => document.getElementById('mesh-topology-view');
+    const isActive = () => { const g = gateEl(); return !!(g && g.classList.contains('hidden')); };
+    const outside = (e) => { const v = viewEl(); return !v || !v.contains(e.target); };
+    const lock = () => { const g = gateEl(); if (g) g.classList.remove('hidden'); };
+    // 点击门禁覆盖层 → 启用交互
+    document.addEventListener('click', function(e) {
+        const g = gateEl();
+        if (!g || g.classList.contains('hidden')) return;
+        if (g.contains(e.target)) g.classList.add('hidden');
+    }, true);
+    // 激活状态下：图块外的 mousedown / wheel / touchstart → 重新上锁
+    document.addEventListener('mousedown', function(e) { if (isActive() && outside(e)) lock(); }, true);
+    document.addEventListener('wheel', function(e) { if (isActive() && outside(e)) lock(); }, true);
+    document.addEventListener('touchstart', function(e) { if (isActive() && outside(e)) lock(); }, true);
+})();

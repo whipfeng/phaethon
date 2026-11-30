@@ -3,33 +3,23 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"phaethon/util"
+	"strings"
 	"testing"
 )
 
-// resolveArtifactPath must prefer the neutral name, fall back to the legacy
-// name in place (rollback compatibility with pre-rename binaries), and return
-// the neutral name for fresh creation.
-func TestResolveArtifactPath(t *testing.T) {
-	dir := t.TempDir()
-
-	// Fresh: neither exists -> neutral name for creation.
-	if got := resolveArtifactPath(dir, appDBFile, legacyDBFile); got != filepath.Join(dir, appDBFile) {
-		t.Fatalf("fresh: got %q", got)
+// DB/log filenames follow the running binary's base name (util.AppFileBase),
+// so renamed deployments get matching on-disk names without a cutover.
+func TestAppFileBaseFollowsBinaryName(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Skipf("cannot determine executable path: %v", err)
 	}
-
-	// Legacy only -> use legacy in place (no rename; rollback-safe).
-	if err := os.WriteFile(filepath.Join(dir, legacyDBFile), []byte("x"), 0600); err != nil {
-		t.Fatal(err)
+	want := strings.TrimSuffix(filepath.Base(exe), ".exe")
+	if got := util.AppFileBase(); got != want {
+		t.Fatalf("AppFileBase() = %q, want %q (base of %q)", got, want, exe)
 	}
-	if got := resolveArtifactPath(dir, appDBFile, legacyDBFile); got != filepath.Join(dir, legacyDBFile) {
-		t.Fatalf("legacy: got %q", got)
-	}
-
-	// Both exist -> neutral name wins (renamed deployment with leftover).
-	if err := os.WriteFile(filepath.Join(dir, appDBFile), []byte("x"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if got := resolveArtifactPath(dir, appDBFile, legacyDBFile); got != filepath.Join(dir, appDBFile) {
-		t.Fatalf("both: got %q", got)
+	if util.AppFileBase() == "" {
+		t.Fatal("AppFileBase() returned empty string")
 	}
 }

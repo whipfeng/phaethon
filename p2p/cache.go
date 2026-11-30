@@ -22,16 +22,49 @@ type CacheEntry struct {
 	BuildTag string `json:"buildTag,omitempty"`
 }
 
-// BinaryCache manages the p2p-cache/ directory.
+// BinaryCache manages the bin-cache/ directory (P2P-distributed binary cache).
 type BinaryCache struct {
 	dir string
 }
 
-// NewBinaryCache creates or opens the p2p-cache directory under workdir.
+// cachePrefix returns the running binary's base name (without the .exe
+// suffix) used to namespace cache files. A renamed deployment (sensitive
+// environment) gets its own namespace; the legacy phaethon_ prefix is swept
+// when it differs so no product-name trace survives a rename.
+func cachePrefix() string {
+	return util.AppFileBase()
+}
+
+// legacyCachePrefix namespaces files written before binaries could be
+// renamed. Swept by NewBinaryCache when the running prefix differs.
+const legacyCachePrefix = "phaethon_"
+
+// legacyCacheDir is the pre-rename cache location. Migrated to bin-cache on
+// open so existing environments keep their entries without a cutover.
+const legacyCacheDir = "p2p-cache"
+
+// NewBinaryCache creates or opens the bin-cache directory under workdir.
 func NewBinaryCache(workdir string) (*BinaryCache, error) {
-	dir := filepath.Join(workdir, "cache", "p2p-cache")
+	dir := filepath.Join(workdir, "cache", "bin-cache")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("create cache dir: %w", err)
+	}
+	if old := filepath.Join(workdir, "cache", legacyCacheDir); old != dir {
+		if _, err := os.Stat(old); err == nil {
+			if _, err := os.Stat(dir); err != nil {
+				_ = os.Rename(old, dir)
+			}
+		}
+	}
+	if p := cachePrefix(); p != legacyCachePrefix {
+		// Renamed deployment: drop entries from the old namespace.
+		if entries, err := os.ReadDir(dir); err == nil {
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), legacyCachePrefix) {
+					_ = os.Remove(filepath.Join(dir, e.Name()))
+				}
+			}
+		}
 	}
 	return &BinaryCache{dir: dir}, nil
 }
@@ -53,12 +86,12 @@ func validateCacheKey(platform, arch, buildTag, version string) error {
 }
 
 // cacheFileName builds the filename for a cache entry.
-// Format: phaethon_{platform}_{arch}[_{buildTag}]_{version}
+// Format: {binaryBase}_{platform}_{arch}[_{buildTag}]_{version}
 func cacheFileName(platform, arch, buildTag, version string) string {
 	if buildTag != "" {
-		return fmt.Sprintf("phaethon_%s_%s_%s_%s", platform, arch, buildTag, version)
+		return fmt.Sprintf("%s_%s_%s_%s_%s", cachePrefix(), platform, arch, buildTag, version)
 	}
-	return fmt.Sprintf("phaethon_%s_%s_%s", platform, arch, version)
+	return fmt.Sprintf("%s_%s_%s_%s", cachePrefix(), platform, arch, version)
 }
 
 // FilePath returns the full path for a cache entry.
@@ -167,12 +200,14 @@ func (c *BinaryCache) Inventory() []CacheEntryInfo {
 }
 
 // parseCacheFileName extracts CacheEntry from a filename like
-// "phaethon_linux_amd64_v1.2.3" or "phaethon_windows_amd64_win7_v1.2.3"
+// "phaethon_linux_amd64_v1.2.3" or "phaethon_windows_amd64_win7_v1.2.3",
+// with the leading namespace matching the running binary's base name.
 func parseCacheFileName(name string) (CacheEntry, bool) {
-	if !strings.HasPrefix(name, "phaethon_") {
+	prefix := cachePrefix() + "_"
+	if !strings.HasPrefix(name, prefix) {
 		return CacheEntry{}, false
 	}
-	rest := strings.TrimPrefix(name, "phaethon_")
+	rest := strings.TrimPrefix(name, prefix)
 
 	parts := strings.SplitN(rest, "_", 4)
 	if len(parts) < 3 {

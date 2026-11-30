@@ -46,15 +46,17 @@ const legacyCacheDir = "p2p-cache"
 // NewBinaryCache creates or opens the bin-cache directory under workdir.
 func NewBinaryCache(workdir string) (*BinaryCache, error) {
 	dir := filepath.Join(workdir, "cache", "bin-cache")
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return nil, fmt.Errorf("create cache dir: %w", err)
-	}
+	// Migrate the legacy directory before creating the new one: once
+	// MkdirAll runs, the "new dir missing" precondition never holds.
 	if old := filepath.Join(workdir, "cache", legacyCacheDir); old != dir {
 		if _, err := os.Stat(old); err == nil {
 			if _, err := os.Stat(dir); err != nil {
 				_ = os.Rename(old, dir)
 			}
 		}
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, fmt.Errorf("create cache dir: %w", err)
 	}
 	if p := cachePrefix(); p != legacyCachePrefix {
 		// Renamed deployment: drop entries from the old namespace.

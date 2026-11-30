@@ -129,6 +129,7 @@ func (s *hysteresisPeerSender) GetLocalSeq() uint16     { return 0 }
 func (s *hysteresisPeerSender) GetRemoteSeq() uint16    { return 0 }
 func (s *hysteresisPeerSender) GetFriendlyName() string { return s.nodeID }
 func (s *hysteresisPeerSender) HasProxy() bool          { return false }
+func (s *hysteresisPeerSender) GetLegMTU() uint16       { return 0 }
 func (s *hysteresisPeerSender) GetLinkNIC() *LinkNIC    { return s.nic }
 
 // TestApplyHysteresisBoundary verifies A4: a new nextHop is adopted only

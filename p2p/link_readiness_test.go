@@ -91,11 +91,11 @@ func TestLookupProxyPeerRouteRejectsClosedLink(t *testing.T) {
 	peer.SetLinkNIC(nic)
 	GlobalP2PManager = &P2PManager{proxyPeers: map[string]*Peer{"P": peer}}
 
-	if _, _, ok := LookupProxyPeerRoute("P"); !ok {
+	if _, _, _, ok := LookupProxyPeerRoute("P"); !ok {
 		t.Fatal("live link should resolve")
 	}
 	nic.MarkClosed()
-	if _, _, ok := LookupProxyPeerRoute("P"); ok {
+	if _, _, _, ok := LookupProxyPeerRoute("P"); ok {
 		t.Fatal("closed link must not resolve")
 	}
 }

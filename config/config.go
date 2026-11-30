@@ -46,15 +46,20 @@ type Proxy struct {
 	UDP                  *bool  `yaml:"udp,omitempty" json:"udp,omitempty"`
 	P2P                  *bool  `yaml:"p2p,omitempty" json:"p2p,omitempty"`
 	P2PUDP               *bool  `yaml:"p2p-udp,omitempty" json:"p2p-udp,omitempty"`
-	V2                   bool   `yaml:"v2,omitempty" json:"v2,omitempty"`
-	Cipher               string `yaml:"cipher,omitempty" json:"cipher,omitempty"`
-	Tfo                  bool   `yaml:"tfo,omitempty" json:"tfo,omitempty"`
-	URL                  string `yaml:"url,omitempty" json:"url,omitempty"`
-	ViaProxy             string `yaml:"via,omitempty" json:"via,omitempty"`                           // 通过哪个代理建立连接
-	HealthCheckURL       string `yaml:"health-check-url,omitempty" json:"health-check-url,omitempty"` // 健康检查 URL，配置后会通过代理发送实际请求验证
-	ReverseAddress       string `yaml:"reverse-address,omitempty" json:"reverse-address,omitempty"`
-	UpBps                int64  `yaml:"up-bps,omitempty" json:"up-bps,omitempty"`
-	DownBps              int64  `yaml:"down-bps,omitempty" json:"down-bps,omitempty"`
+	// PathMTU is the underlay path MTU this link's UDP leg traverses, declared
+	// by the operator. Absent/0 means undeclared (keep the 1400 overlay
+	// budget). One value drives leg datagram sizing, inner-IP fragmentation
+	// and MSS for this link.
+	PathMTU        *int   `yaml:"path-mtu,omitempty" json:"path-mtu,omitempty"`
+	V2             bool   `yaml:"v2,omitempty" json:"v2,omitempty"`
+	Cipher         string `yaml:"cipher,omitempty" json:"cipher,omitempty"`
+	Tfo            bool   `yaml:"tfo,omitempty" json:"tfo,omitempty"`
+	URL            string `yaml:"url,omitempty" json:"url,omitempty"`
+	ViaProxy       string `yaml:"via,omitempty" json:"via,omitempty"`                           // 通过哪个代理建立连接
+	HealthCheckURL string `yaml:"health-check-url,omitempty" json:"health-check-url,omitempty"` // 健康检查 URL，配置后会通过代理发送实际请求验证
+	ReverseAddress string `yaml:"reverse-address,omitempty" json:"reverse-address,omitempty"`
+	UpBps          int64  `yaml:"up-bps,omitempty" json:"up-bps,omitempty"`
+	DownBps        int64  `yaml:"down-bps,omitempty" json:"down-bps,omitempty"`
 	// Up/Down are the Clash/Mihomo shorthand bandwidth fields (in Mbps).
 	// They are converted to UpBps/DownBps (bytes per second) during Init.
 	Up   int64 `yaml:"up,omitempty" json:"up,omitempty"`
@@ -138,6 +143,20 @@ func (p *Proxy) IsP2PUDP() bool {
 // parent P2P switch is off, so it must not use the effective IsP2PUDP().
 func (p *Proxy) IsP2PUDPSet() bool {
 	return p != nil && p.P2PUDP != nil && *p.P2PUDP
+}
+
+// PathMTUValue returns the declared underlay path MTU for this link, or 0 when
+// absent. Values outside [576,1500] are treated as undeclared: a nonsense
+// declaration must not silently shrink every packet on the link.
+func (p *Proxy) PathMTUValue() int {
+	if p == nil || p.PathMTU == nil {
+		return 0
+	}
+	m := *p.PathMTU
+	if m < 576 || m > 1500 {
+		return 0
+	}
+	return m
 }
 
 // IsV2 reports whether the v2 data path is enabled for this proxy.

@@ -1,10 +1,10 @@
 # Mesh 层 per-link leg 预算与路径 MTU 自适应设计（一次性根治）
 
-> 版本: 0.6.1
+> 版本: 0.6.2
 > 日期: 2026-11-30
 > 状态: 主方向已实机验证通过（mb 办公线路 1280 钳制生效）；§4.11 无向链路预算
-> 修正已实现并通过单测（含被动 leg 声明值继承）；反向回程吞吐仍待定向验证，
-> 见 §4.11.5
+> 修正已实现并通过单测（含被动 leg 声明值继承）；发起端 TCP MSS 消费链已
+> 代码核对 + 单测锁定（双向 1189/1149），见 §4.11.5
 > 负责人: Phaethon Dev
 > 依据: `docs/plans/mtu_fragmentation_decisions.md` §8（commit `8ae3d9b`），
 > 主仓 HEAD `c367cec`（包含预期基线 `12fead9` 及其后 4 个提交），
@@ -25,6 +25,7 @@
 | 0.5.0 | 2026-11-30 | 四节点（mb/qg/qgw/vm）实机验证：上行（mb 发出）钳制生效 5.1MB/s；反向（vm→mb，经 qg 被动 leg 入 mb）未钳制、1.7MB/s，实测暴露**方向性缺口**。新增 §4.11：把 leg 预算定义为**物理链路的无向属性**（两端声明取 min，0 视为无约束），被动端继承、并随 gossip 让第三方算对路径 min | Phaethon Dev |
 | 0.6.0 | 2026-11-30 | 落地 §4.11：`TopologyGraph.normaliseUndirectedLegMTU()` 在构图后对每对节点做双向 min 合并并回填两侧边；路由/闸门/选路消费的 `PathMTU` 全部来自合并后的图，故被动端与第三方同时修正。新增 `TestNormaliseUndirectedLegMTU`、`TestDijkstraPathMTUInheritsReverseDeclaration`；`mesh/config/p2p` 全绿 | Phaethon Dev |
 | 0.6.1 | 2026-11-30 | 被动 leg 诊断值继承：`declaredMTU` 改 `atomic.Uint32`，`handleGossip` 从对端自身 LSA（hop 0）取指向本节点的链路声明并经 `SetDeclaredMTU` 只降不升写入；新增 `TestPeerDeclaredLinkMTU`、`TestUDPLegInheritsDeclaredMTU`、`TestUDPLegDeclaredMTUTakesTighter`。§4.11.5 记录反向吞吐未定论，下一步核对发起端 TCP MSS 而非重复测速 | Phaethon Dev |
+| 0.6.2 | 2026-11-30 | 核对 TCP MSS 消费链：主动连接（`connect.go:562`）与被动接受（`accept.go:206/520` 的 `FindRoute`）都经 RouteSelector branch 2/3 取得 `InnerMTU`，双向 MSS=1149；补 `TestRouteSelectorInnerMTUBudget` 锁定 1280→1189、未声明/宽路径→1400、IPIP 分支同值。结论：代码无需调整，反向吞吐不再复测 | Phaethon Dev |
 
 ---
 
@@ -509,19 +510,38 @@ qg 的 `/api/p2p` 显示：到 mb 有两条 —— `id=10`（`transport=udp`，`
 §4.8 的“多跳覆盖沿途窄链”“回程由回程方向节点声明覆盖”仍成立；**删除**“按发送
 方向各声明一次、天然对齐”的表述——实测证明被动侧不会自动获得声明，必须做无向合并。
 
-#### 4.11.5 复测结论与未决项（2026-11-30）
+#### 4.11.5 复测结论与 MSS 消费链核对（2026-11-30）
 
 - 路径预算：合并后 `/api/mesh` bestPaths 在 mb/qg/qgw/vm 一致显示走向 mb 的路径
   `pathMTU=1280`、`innerBudget=1189`（vm→mb、qg→mb 均由 0 变为 1280）。
 - 反向 50MB 复测（vm 工作站内置 SSH → mb，同窗口交替 3 轮）：28.1s / 48.9s / 36.1s，
-  与本修正前 30.8s 区间重叠、方差大，**尚不能判定钳制在源端生效**。
-- 关键区分：`pathMTU` 已在路由层正确（决定选路/闸门），但**源端发起 TCP 的 MSS**
-  取决于 fork 是否把 `RouteDecision.InnerMTU` 用于该连接的首段协商；若源端首跳是
-  TCP 载体（vm→qg 走 stripe），首跳 overlay MTU=1400 仍可能生成 1400 内层段，
-  到 qg 被动 UDP leg 才 1423B 外层落办公线路被分片。下一项应定向核对
-  “发起端 TCP MSS / 首段尺寸”而非重复测吞吐。
-- 被动 leg `declaredMTU` 继承（§4.11.3）只让 `legOversize` 诊断预算变准，不改变
-  上述吞吐；诊断口径以 `declaredMTU=1280 / maxDgram=1252` 为准。
+  与本修正前 30.8s 区间重叠、方差大，不能据此判定钳制是否在源端生效；按用户决策
+  不再复测吞吐，改为定向核对 MSS 消费链。
+- **MSS 消费链已核对（v0.6.2）**，两个方向都拿到 1189：
+  1. 选路：`route_selector.go:158-176` 对任何 LinkNIC 出口都置
+     `MeshEgress=true`、`InnerMTU=InnerBudgetForPath(LegMTU)`（1280→1189）；
+     branch 2（mesh 前缀）不依赖 `src`，`SelectRoute` 直接取
+     `nextHopLinkBudget(target).PathMTU`（无向合并后的图），因此**被动接受端
+     算出的预算与发起端一致**。
+  2. fork 路由：`stack.go:1924/2185` 把 `s.routeMTU(decision)` 传给 `makeRoute`
+     → `Route.mtu`；`MTU()`/`ExplicitMTU()` 返回 1189/非零。
+  3. 主动连接：`connect.go:562` 用 `ep.route` 的
+     `calculateAdvertisedMSS` → `advertisedMSS(1189, true, 0)` = 1189−20−20 = **1149**。
+  4. 被动接受：`accept.go:193-206` 的 `FindRoute(NICID, SYN.dst, SYN.src)` 同样走
+     RouteSelector（`remoteAddr`=对端 mesh IP → branch 2），SYN-ACK 的
+     `amss`/`MSS` 也是 **1149**；SYN cookie 路径 `accept.go:502-520` 相同。
+  5. 写路径：`ipv4.go:628-630` 用同一 `ExplicitMTU()` 收紧分片预算，UDP/ICMP 与
+     转发包也在 1189 内切分，IPIP 外层（`IsMeshOuter`）豁免。
+  结论：由于 TCP 的发送 MSS 取对端通告值，mb 的 SYN-ACK（1149）约束 vm→mb 上行，
+  vm 的 SYN（1149）约束 mb→vm 下行，双向都在办公线路预算内，无需按方向配置第二
+  个值。回归单测 `mesh/route_selector_inner_mtu_test.go`
+  （`TestRouteSelectorInnerMTUBudget`）锁定 1280→1189 / 未声明与宽路径→1400 /
+  IPIP 分支同值；fork 侧 `TestAdvertisedMSS` 锁定 1189→1149、1400→1360。
+- 被动 leg `declaredMTU` 继承（§4.11.3）只让 `legOversize` 诊断预算变准；诊断口径
+  以 `declaredMTU=1280 / maxDgram=1252` 为准。
+- 残留可选项（非阻塞）：若后续仍观察到反向慢速，优先看 `transitMTUBypass/
+  transitIpipReframe/legOversize` 计数与 OS 侧 TCP 路径（系统 sshd 经 TUN）的
+  DF 分片行为，而不是重复全量测速。
 
 ---
 

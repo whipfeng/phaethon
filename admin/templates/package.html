@@ -29,6 +29,29 @@
     <!-- Package list grouped by platform/arch -->
     <div id="package-groups-container"></div>
     <div id="package-list-empty" class="text-muted"></div>
+
+    <!-- 批量包操作：网络清单 / 节点凭据 / 批量拉取与激活 -->
+    <div class="card" id="batch-ops-card">
+        <h3 data-collapse><span class="collapse-icon" style="transform:rotate(90deg);">▶</span> 批量包操作（全网）</h3>
+        <div style="padding:0.5rem 0;">
+            <button class="btn btn-sm btn-outline" onclick="BatchOps.loadTokens()">刷新节点凭据</button>
+            <span class="text-muted" id="peer-tokens-status"></span>
+            <div id="peer-tokens-list" style="margin:0.5rem 0;"></div>
+            <div style="display:flex; gap:0.5rem; align-items:center; margin-bottom:0.5rem;">
+                <input id="peer-token-node" placeholder="nodeId（如 jf）" style="width:10rem;">
+                <input id="peer-token-value" placeholder="该节点控制台生成的 API 密钥明文" style="flex:1;">
+                <button class="btn btn-sm btn-primary" onclick="BatchOps.addToken()">录入凭据</button>
+            </div>
+            <p class="text-muted" style="font-size:0.85rem;">语义：录入某节点的 token = 该节点管理员授权本节点操作它。mesh 连通不构成授权。</p>
+            <button class="btn btn-sm btn-primary" onclick="BatchOps.loadInventory()">加载全网包清单</button>
+            <div id="network-inventory" style="margin:0.75rem 0;"></div>
+            <div id="batch-actions" style="display:none;">
+                <p class="text-muted" style="font-size:0.85rem;">批量拉取：把选中包从源节点拉到缺失节点（不自动激活）。批量激活：按波次逐波重启验证，P1 预检有否决票会暂停待裁决。</p>
+                <div id="batch-form"></div>
+                <div id="batch-job-progress" style="margin-top:0.5rem;"></div>
+            </div>
+        </div>
+    </div>
 </div>
 
 <script>
@@ -355,6 +378,200 @@
     };
 
     window.PackagePage = PackagePage;
+
+    // ===== 批量包操作（拉式分发：节点自主拉取，激活本地显式） =====
+    const BatchOps = {
+        inv: null,
+
+        async loadTokens() {
+            try {
+                const res = await fetchWithTimeout('./api/peer-tokens');
+                if (!res.ok) throw new Error('status ' + res.status);
+                const list = await res.json();
+                const el = document.getElementById('peer-tokens-list');
+                el.innerHTML = list.length === 0
+                    ? '<span class="text-muted">尚未录入任何节点凭据。</span>'
+                    : list.map(x => `<span class="tag" style="margin-right:0.4rem;">${x.node} (${x.token}) <a href="#" onclick="BatchOps.delToken('${x.node}');return false;" style="color:#f85149;">✕</a></span>`).join(' ');
+                document.getElementById('peer-tokens-status').textContent = `已录入 ${list.length} 个节点凭据`;
+            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+        },
+
+        async addToken() {
+            const node = document.getElementById('peer-token-node').value.trim();
+            const token = document.getElementById('peer-token-value').value.trim();
+            if (!node || !token) { showToast('需要 nodeId 和 token', 'error'); return; }
+            try {
+                const res = await fetch(`./api/peer-tokens/${encodeURIComponent(node)}`, {
+                    method: 'PUT', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({token: token})
+                });
+                if (!res.ok) throw new Error(await res.text());
+                showToast(node + ' 凭据已录入', 'success');
+                document.getElementById('peer-token-node').value = '';
+                document.getElementById('peer-token-value').value = '';
+                this.loadTokens();
+            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+        },
+
+        async delToken(node) {
+            try {
+                const res = await fetch(`./api/peer-tokens/${encodeURIComponent(node)}`, {method: 'DELETE'});
+                if (!res.ok) throw new Error('status ' + res.status);
+                this.loadTokens();
+            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+        },
+
+        async loadInventory() {
+            try {
+                const res = await fetchWithTimeout('./api/packages/network');
+                if (!res.ok) throw new Error('status ' + res.status);
+                const data = await res.json();
+                this.inv = data.nodes || [];
+                const pkgMap = {};
+                for (const n of this.inv) {
+                    for (const p of (n.packages || [])) {
+                        const key = `${p.version} / ${p.platform}/${p.arch}`;
+                        if (!pkgMap[key]) pkgMap[key] = {version: p.version, platform: p.platform, arch: p.arch, holders: [], missing: [], sampleId: p.id};
+                        pkgMap[key].holders.push(n.node);
+                    }
+                }
+                const nodes = this.inv.map(n => n.node);
+                for (const key of Object.keys(pkgMap)) {
+                    pkgMap[key].missing = nodes.filter(n => !pkgMap[key].holders.includes(n));
+                }
+                this.pkgMap = pkgMap;
+                const el = document.getElementById('network-inventory');
+                el.innerHTML = Object.keys(pkgMap).map(key => {
+                    const p = pkgMap[key];
+                    const holders = p.holders.map(h => `<span class="tag">✓ ${h}</span>`).join(' ');
+                    const missing = p.missing.map(m => `<label style="margin-right:0.6rem;"><input type="checkbox" class="inv-target" data-pkg="${key}" data-node="${m}"> ${m}</label>`).join('');
+                    return `<div style="margin-bottom:0.6rem;"><strong>${key}</strong><br>
+                        <span class="text-muted">持有:</span> ${holders || '—'}<br>
+                        <span class="text-muted">缺失:</span> ${missing || '—'}</div>`;
+                }).join('');
+                document.getElementById('batch-actions').style.display = 'block';
+                this.renderBatchForm();
+            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+        },
+
+        renderBatchForm() {
+            const keys = Object.keys(this.pkgMap || {});
+            const el = document.getElementById('batch-form');
+            if (keys.length === 0) { el.innerHTML = '<span class="text-muted">全网无包。</span>'; return; }
+            const latest = keys[keys.length - 1];
+            el.innerHTML = `
+                <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
+                    <select id="batch-pkg">${keys.map(k => `<option value="${k}" ${k === latest ? 'selected' : ''}>${k}</option>`).join('')}</select>
+                    <input id="batch-source" placeholder="源节点（默认持有者之一）" style="width:14rem;">
+                    <input id="batch-waves" placeholder="激活波次：node1,node2 | node3" style="flex:1;">
+                    <button class="btn btn-sm btn-primary" onclick="BatchOps.doPull()">批量拉取</button>
+                    <button class="btn btn-sm btn-danger" onclick="BatchOps.doActivate()">批量激活</button>
+                </div>`;
+        },
+
+        selectedPkg() {
+            const key = document.getElementById('batch-pkg').value;
+            for (const n of (this.inv || [])) {
+                for (const p of (n.packages || [])) {
+                    if (`${p.version} / ${p.platform}/${p.arch}` === key) return {pkg: p, key: key};
+                }
+            }
+            return null;
+        },
+
+        pickedTargets() {
+            return Array.from(document.querySelectorAll('.inv-target:checked')).map(x => x.dataset.node);
+        },
+
+        async doPull() {
+            const sel = this.selectedPkg();
+            if (!sel) { showToast('先加载清单', 'error'); return; }
+            const targets = this.pickedTargets();
+            if (targets.length === 0) { showToast('勾选缺失节点', 'error'); return; }
+            const source = document.getElementById('batch-source').value.trim()
+                || (sel.pkg && this.inv.find(n => (n.packages || []).some(p => p.id === sel.pkg.id))?.node) || '';
+            if (!source) { showToast('没有可用源节点', 'error'); return; }
+            await this.runBatch('./api/batch/pull', {id: sel.pkg.id, source: source, targets: targets});
+        },
+
+        async doActivate() {
+            const sel = this.selectedPkg();
+            if (!sel) { showToast('先加载清单', 'error'); return; }
+            const wavesRaw = document.getElementById('batch-waves').value.trim();
+            if (!wavesRaw) { showToast('需要波次（node1,node2 | node3）——注意目标节点须已持有该包（先批量拉取）', 'error'); return; }
+            const waves = wavesRaw.split('|').map(w => w.split(',').map(x => x.trim()).filter(Boolean));
+            if (waves.some(w => w.length === 0)) { showToast('波次格式错误', 'error'); return; }
+            await this.runBatch('./api/batch/activate', {id: sel.pkg.id, waves: waves});
+        },
+
+        async runBatch(url, body) {
+            try {
+                const res = await fetchWithTimeout(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.error || ('status ' + res.status));
+                showToast('Job 已创建: ' + data.id, 'success');
+                this.pollJob(data.id);
+            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+        },
+
+        async pollJob(jobId) {
+            const el = document.getElementById('batch-job-progress');
+            for (let i = 0; i < 240; i++) {
+                try {
+                    const res = await fetchWithTimeout('./api/batch/' + encodeURIComponent(jobId));
+                    if (res.ok) {
+                        const job = await res.json();
+                        const rows = (job.targets || []).map(t => `<tr><td>${t.node}</td><td>${t.state}</td><td>${t.reason || ''}</td></tr>`).join('');
+                        const actions = job.phase === 'blocked'
+                            ? `<button class="btn btn-sm btn-primary" onclick="BatchOps.commitBlocked('${job.id}')">按子集继续</button> <button class="btn btn-sm btn-outline" onclick="BatchOps.abortJob('${job.id}')">中止</button>`
+                            : ((job.phase === 'partial') ? `<button class="btn btn-sm btn-outline" onclick="BatchOps.retryFailed('${job.id}')">重试失败节点</button>` : '');
+                        el.innerHTML = `<p>Job ${job.id} — 阶段: <strong>${job.phase}</strong></p>
+                            <table><thead><tr><th>节点</th><th>状态</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table>${actions}`;
+                        if (['done', 'partial', 'aborted'].includes(job.phase)) return;
+                    }
+                } catch (e) { /* 轮询失败继续 */ }
+                await new Promise(r => setTimeout(r, 3000));
+            }
+        },
+
+        async commitBlocked(jobId) {
+            const targets = Array.from(document.querySelectorAll('#batch-job-progress tbody tr')).map(tr => tr.cells[0].textContent);
+            try {
+                const res = await fetchWithTimeout(`./api/batch/${encodeURIComponent(jobId)}/commit`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({targets: targets})});
+                if (!res.ok) throw new Error(await res.text());
+                this.pollJob(jobId);
+            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+        },
+
+        async abortJob(jobId) {
+            try {
+                await fetchWithTimeout(`./api/batch/${encodeURIComponent(jobId)}/abort`, {method: 'POST'});
+                this.pollJob(jobId);
+            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+        },
+
+        async retryFailed(jobId) {
+            const targets = Array.from(document.querySelectorAll('#batch-job-progress tbody tr'))
+                .filter(tr => tr.cells[1].textContent === 'failed' || tr.cells[1].textContent === 'prepare-no')
+                .map(tr => tr.cells[0].textContent);
+            if (targets.length === 0) { showToast('无可重试节点', 'error'); return; }
+            try {
+                const res = await fetchWithTimeout(`./api/batch/${encodeURIComponent(jobId)}/retry`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({targets: targets})});
+                if (!res.ok) throw new Error(await res.text());
+                this.pollJob(jobId);
+            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+        },
+
+        init() {
+            this.loadTokens();
+        },
+    };
+    window.BatchOps = BatchOps;
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => BatchOps.init());
+    } else {
+        BatchOps.init();
+    }
 
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', () => PackagePage.init());

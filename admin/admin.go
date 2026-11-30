@@ -474,6 +474,7 @@ type AdminServer struct {
 
 	// Mesh package distribution
 	peerLister     func() []PeerBrief                           // returns connected mesh peers
+	selfNodeID     string                                       // 本机 mesh node id（network 清单 self 标签）
 	meshDialFn     func(network, addr string) (net.Conn, error) // dials through mesh network
 	dnsResolver    func(domain string) (net.IP, error)          // resolves domain through mesh DNS
 	meshHTTPClient *http.Client                                 // HTTP client for mesh communication
@@ -541,6 +542,11 @@ func (s *AdminServer) SetDebugAPIEnabled(v bool) {
 // SetPeerLister sets the function to list connected mesh peers.
 func (s *AdminServer) SetPeerLister(f func() []PeerBrief) {
 	s.peerLister = f
+}
+
+// SetSelfNodeID sets this node's own mesh node id (network inventory self label).
+func (s *AdminServer) SetSelfNodeID(id string) {
+	s.selfNodeID = id
 }
 
 // SetMeshDialFn sets the function to dial through the mesh network.
@@ -1590,6 +1596,14 @@ func (s *AdminServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/packages", s.apiPackages)
 	mux.HandleFunc("/api/packages/upload", s.apiPackageUpload)
 	mux.HandleFunc("/api/packages/receive", s.apiPackageReceive)
+	mux.HandleFunc("/api/packages/pull", s.apiPackagePull)
+	mux.HandleFunc("/api/packages/validate-activate", s.apiPackageValidateActivate)
+	mux.HandleFunc("/api/packages/network", s.apiPackagesNetwork)
+	mux.HandleFunc("/api/batch/pull", s.apiBatchPull)
+	mux.HandleFunc("/api/batch/activate", s.apiBatchActivate)
+	mux.HandleFunc("/api/batch/", s.apiBatchItem)
+	mux.HandleFunc("/api/peer-tokens", s.apiPeerTokens)
+	mux.HandleFunc("/api/peer-tokens/", s.apiPeerTokenItem)
 	mux.HandleFunc("/api/packages/pin", s.apiPackagePin)
 	mux.HandleFunc("/api/packages/", s.apiPackageItem)
 	mux.HandleFunc("/api/mesh", s.apiMesh)

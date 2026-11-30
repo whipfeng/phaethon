@@ -331,7 +331,12 @@ func (s *AdminServer) apiPackageValidateActivate(w http.ResponseWriter, r *http.
 		jsonResponse(w, map[string]interface{}{"ok": false, "reason": "package missing (not pulled yet)"})
 		return
 	}
-	pkgPath := filepath.Join(packagesDir, meta.ID+".pkg")
+	// 文件可能在 pending（已上传未激活）或 packages（已激活）——与激活同款查找
+	pkgPath, ok := pkgPathFor(meta.ID)
+	if !ok {
+		jsonResponse(w, map[string]interface{}{"ok": false, "reason": "package missing (not pulled yet)"})
+		return
+	}
 	if _, err := signing.VerifyPkgMeta(pkgPath, signing.PublicKey); err != nil {
 		jsonResponse(w, map[string]interface{}{"ok": false, "reason": "package verify failed"})
 		return

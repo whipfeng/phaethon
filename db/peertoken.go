@@ -11,8 +11,17 @@ import (
 var BucketPeerTokens = []byte("peer-tokens")
 
 // PutPeerToken 录入/更新目标节点的 token。
+// 注意：不能走通用 Put()——它 json.Marshal(value)，[]byte 会被编码成
+// base64 字符串，读回的 token 与明文不符导致认证 401（2026-11-30 实锤）。
+// 这里直接用 bolt 原生写原始字节。
 func PutPeerToken(node, token string) error {
-	return Put(BucketPeerTokens, []byte(node), []byte(token))
+	return globalDB.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(BucketPeerTokens)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(node), []byte(token))
+	})
 }
 
 // GetPeerToken 读取目标节点的 token；未配置返回 ("", nil)。

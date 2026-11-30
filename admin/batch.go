@@ -268,9 +268,19 @@ func (s *AdminServer) resolvePeerPackageID(source, version, platform, arch strin
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("source list status %d", resp.StatusCode)
 	}
-	var pkgs []*db.PackageMeta
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&pkgs); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
 		return "", err
+	}
+	// 兼容对象包装（{"packages":[...]}）与数组两种形态
+	var wrapped struct {
+		Packages []*db.PackageMeta `json:"packages"`
+	}
+	var pkgs []*db.PackageMeta
+	if json.Unmarshal(raw, &wrapped) == nil && wrapped.Packages != nil {
+		pkgs = wrapped.Packages
+	} else if json.Unmarshal(raw, &pkgs) != nil {
+		return "", fmt.Errorf("decode source list failed")
 	}
 	for _, p := range pkgs {
 		if p.Version == version && p.Platform == platform && p.Arch == arch {

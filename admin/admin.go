@@ -3215,6 +3215,7 @@ func (s *AdminServer) apiMappings(w http.ResponseWriter, r *http.Request) {
 				util.LogModuleWarn("admin", "mapping update callback failed: %v", err)
 			}
 		}
+		db.BumpRuntimeVersion("mappings")
 		if replaced {
 			util.LogModuleInfo("admin", "mapping updated: %s (%s:%d)", m.Name, m.Type, m.Port)
 			jsonResponse(w, mappingSummary(&m))
@@ -3250,6 +3251,7 @@ func (s *AdminServer) apiMappings(w http.ResponseWriter, r *http.Request) {
 				util.LogModuleWarn("admin", "mapping delete callback failed: %v", err)
 			}
 		}
+		db.BumpRuntimeVersion("mappings")
 		util.LogModuleInfo("admin", "mapping deleted: %s", name)
 		jsonResponse(w, map[string]string{"status": "deleted"})
 	}
@@ -3270,17 +3272,29 @@ func (s *AdminServer) apiToggleMapping(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	m, err := db.GetMapping(name)
 	if err != nil || m == nil {
+		s.mu.Unlock()
 		httpError(w, "mapping not found", http.StatusNotFound)
 		return
 	}
+	oldCopy := *m
+	oldMapping := &oldCopy
 	m.Enabled = &body.Enabled
 	if err := db.PutMapping(m); err != nil {
+		s.mu.Unlock()
 		httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.mu.Unlock()
+	// 启停开关必须触发运行时回调：否则监听器不启停，改动不动态生效
+	// （2026-11-30 操作员实锤：PATCH 启停后监听器原样不动）。
+	if s.OnMappingUpdate != nil {
+		if err := s.OnMappingUpdate(oldMapping, m); err != nil {
+			util.LogModuleWarn("admin", "mapping toggle callback failed: %v", err)
+		}
+	}
+	db.BumpRuntimeVersion("mappings")
 	jsonResponse(w, mappingSummary(m))
 }
 

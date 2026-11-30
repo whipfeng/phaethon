@@ -489,9 +489,9 @@
             const targets = this.pickedTargets();
             if (targets.length === 0) { showToast('勾选缺失节点', 'error'); return; }
             const source = document.getElementById('batch-source').value.trim()
-                || (sel.pkg && this.inv.find(n => (n.packages || []).some(p => p.id === sel.pkg.id))?.node) || '';
+                || (this.inv.find(n => (n.packages || []).some(p => p.version === sel.pkg.version && p.platform === sel.pkg.platform && p.arch === sel.pkg.arch))?.node) || '';
             if (!source) { showToast('没有可用源节点', 'error'); return; }
-            await this.runBatch('./api/batch/pull', {id: sel.pkg.id, source: source, targets: targets});
+            await this.runBatch('./api/batch/pull', {version: sel.pkg.version, platform: sel.pkg.platform, arch: sel.pkg.arch, source: source, targets: targets});
         },
 
         async doActivate() {
@@ -501,7 +501,7 @@
             if (!wavesRaw) { showToast('需要波次（node1,node2 | node3）——注意目标节点须已持有该包（先批量拉取）', 'error'); return; }
             const waves = wavesRaw.split('|').map(w => w.split(',').map(x => x.trim()).filter(Boolean));
             if (waves.some(w => w.length === 0)) { showToast('波次格式错误', 'error'); return; }
-            await this.runBatch('./api/batch/activate', {id: sel.pkg.id, waves: waves});
+            await this.runBatch('./api/batch/activate', {version: sel.pkg.version, platform: sel.pkg.platform, arch: sel.pkg.arch, waves: waves});
         },
 
         async runBatch(url, body) {

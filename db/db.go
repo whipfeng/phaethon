@@ -16,34 +16,34 @@ var (
 
 	// Bucket 名称
 	// 配置类 bucket
-	BucketAdminConfig       = []byte("admin-config")        // 新：管理配置
-	BucketTUNConfig         = []byte("tun-config")          // 新：TUN 配置
-	BucketMeshConfig        = []byte("mesh-config")         // 新：Mesh 网络配置
-	BucketPortRangeConfig   = []byte("port-range-config")   // 新：端口范围配置
-	BucketProxies           = []byte("proxies")             // 代理配置
-	BucketProxyGroups       = []byte("proxy-groups")        // 代理组
-	BucketSubscriptions     = []byte("subscriptions")       // 订阅配置
-	BucketSubscriptionNodes = []byte("subscription-nodes")  // 订阅节点池
-	BucketRules             = []byte("rules")               // 规则列表
-	BucketMappings          = []byte("mappings")            // 映射配置
-	BucketResolvers         = []byte("resolvers")           // DNS 解析器
-	BucketReverseConfs      = []byte("reverse-configs")     // 反向连接配置
-	BucketBindings          = []byte("bindings")            // 反向连接端口绑定
-	BucketPackages          = []byte("packages")            // 套餐配置
-	BucketCertificates      = []byte("certificates")        // TLS 证书
-	BucketAPIKeys           = []byte("api-keys")            // API 密钥
-	BucketWebhooks          = []byte("webhooks")            // Webhook 配置
-	BucketLogs              = []byte("logs")                // 日志配置
+	BucketAdminConfig       = []byte("admin-config")       // 新：管理配置
+	BucketTUNConfig         = []byte("tun-config")         // 新：TUN 配置
+	BucketMeshConfig        = []byte("mesh-config")        // 新：Mesh 网络配置
+	BucketPortRangeConfig   = []byte("port-range-config")  // 新：端口范围配置
+	BucketProxies           = []byte("proxies")            // 代理配置
+	BucketProxyGroups       = []byte("proxy-groups")       // 代理组
+	BucketSubscriptions     = []byte("subscriptions")      // 订阅配置
+	BucketSubscriptionNodes = []byte("subscription-nodes") // 订阅节点池
+	BucketRules             = []byte("rules")              // 规则列表
+	BucketMappings          = []byte("mappings")           // 映射配置
+	BucketResolvers         = []byte("resolvers")          // DNS 解析器
+	BucketReverseConfs      = []byte("reverse-configs")    // 反向连接配置
+	BucketBindings          = []byte("bindings")           // 反向连接端口绑定
+	BucketPackages          = []byte("packages")           // 套餐配置
+	BucketCertificates      = []byte("certificates")       // TLS 证书
+	BucketAPIKeys           = []byte("api-keys")           // API 密钥
+	BucketWebhooks          = []byte("webhooks")           // Webhook 配置
+	BucketLogs              = []byte("logs")               // 日志配置
 
 	// 身份与状态 bucket
-	BucketRuntimeState      = []byte("runtime-state")       // 新：运行时状态
+	BucketRuntimeState = []byte("runtime-state") // 新：运行时状态
 
 	// 运行时状态 bucket（不触发版本通知）
-	BucketFakeIP            = []byte("fakeip")              // Fake-IP 映射
-	BucketAuditLog          = []byte("audit-log")           // 审计日志
+	BucketFakeIP   = []byte("fakeip")    // Fake-IP 映射
+	BucketAuditLog = []byte("audit-log") // 审计日志
 
 	// 版本号管理
-	BucketVersions          = []byte("versions")            // 统一版本号存储
+	BucketVersions = []byte("versions") // 统一版本号存储
 )
 
 // ErrNotFound 表示 key 不存在
@@ -77,11 +77,11 @@ func configBuckets() [][]byte {
 // Init 初始化数据库
 func Init(dbPath string) error {
 	var err error
-	
+
 	// 检查数据库是否存在
 	_, err = os.Stat(dbPath)
 	dbExists = !os.IsNotExist(err)
-	
+
 	// 打开数据库
 	globalDB, err = bolt.Open(dbPath, 0600, &bolt.Options{
 		Timeout: 1 * time.Second,
@@ -89,7 +89,7 @@ func Init(dbPath string) error {
 	if err != nil {
 		return fmt.Errorf("打开数据库失败: %w", err)
 	}
-	
+
 	// 创建所有 bucket
 	err = globalDB.Update(func(tx *bolt.Tx) error {
 		for _, bucket := range configBuckets() {
@@ -97,19 +97,19 @@ func Init(dbPath string) error {
 				return fmt.Errorf("创建 bucket %s 失败: %w", string(bucket), err)
 			}
 		}
-		for _, bucket := range [][]byte{BucketFakeIP, BucketPackages, BucketSubscriptionNodes, BucketRuntimeState, BucketVersions, BucketSSH, BucketSSHKeys} {
+		for _, bucket := range [][]byte{BucketFakeIP, BucketPackages, BucketSubscriptionNodes, BucketRuntimeState, BucketVersions, BucketSSH, BucketSSHKeys, BucketBatchJobs, BucketPeerTokens} {
 			if _, err := tx.CreateBucketIfNotExists(bucket); err != nil {
 				return fmt.Errorf("创建 bucket %s 失败: %w", string(bucket), err)
 			}
 		}
 		return nil
 	})
-	
+
 	if err != nil {
 		globalDB.Close()
 		return err
 	}
-	
+
 	return nil
 }
 
@@ -162,7 +162,7 @@ func Get(bucket, key []byte, dest interface{}) error {
 		if b == nil {
 			return fmt.Errorf("bucket %s 不存在", string(bucket))
 		}
-		
+
 		data := b.Get(key)
 		if data == nil {
 			return ErrNotFound
@@ -207,7 +207,7 @@ func ForEach(bucket []byte, fn func(k, v []byte) error) error {
 		if b == nil {
 			return fmt.Errorf("bucket %s 不存在", string(bucket))
 		}
-		
+
 		return b.ForEach(fn)
 	})
 }

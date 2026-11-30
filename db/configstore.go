@@ -189,6 +189,23 @@ func PutProxyGroup(g *config.ProxyGroup) error {
 }
 
 func GetProxyGroup(name string) (*config.ProxyGroup, error) {
+	// Route through ListProxyGroups so resolver callbacks (proxies, nested
+	// groups, subscription pools) are injected exactly like the list path.
+	// The raw single-get view has nil resolvers, and GetMembers() drops EVERY
+	// manual member when resolvers are nil — active-member selection and
+	// group health checks silently saw empty groups (2026-11-30: PUT
+	// /api/groups/{name}/active-member always returned "member not found in
+	// group"). Not-found falls through to the raw view to preserve the
+	// historical (nil, nil)/ErrNotFound semantics.
+	groups, err := ListProxyGroups()
+	if err != nil {
+		return nil, err
+	}
+	for _, g := range groups {
+		if g.Name == name {
+			return g, nil
+		}
+	}
 	return getView[config.ProxyGroup](BucketProxyGroups, []byte(name))
 }
 
@@ -363,8 +380,8 @@ func ListReverseConfigs() ([]*config.ReverseConfig, error) {
 // - "order" → []uint64 (规则 ID 有序列表)
 // - "rule:{id}" → string (规则内容)
 var (
-	KeyNextID    = []byte("next_id")
-	KeyOrder     = []byte("order")
+	KeyNextID     = []byte("next_id")
+	KeyOrder      = []byte("order")
 	RuleKeyPrefix = []byte("rule:")
 )
 
@@ -515,18 +532,18 @@ func InsertRuleWithID(rule string, afterID *uint64) (uint64, error) {
 			return err
 		}
 		newID = nextID
-		
+
 		// 2. 写入规则
 		if err := putRuleByIDTx(tx, newID, rule); err != nil {
 			return err
 		}
-		
+
 		// 3. 更新顺序列表
 		order, err := getOrderTx(tx)
 		if err != nil {
 			return err
 		}
-		
+
 		if afterID == nil {
 			// 追加到末尾
 			order = append(order, newID)
@@ -548,11 +565,11 @@ func InsertRuleWithID(rule string, afterID *uint64) (uint64, error) {
 			// 在 pos+1 位置插入
 			order = append(order[:pos+1], append([]uint64{newID}, order[pos+1:]...)...)
 		}
-		
+
 		if err := putOrderTx(tx, order); err != nil {
 			return err
 		}
-		
+
 		// 4. 递增 next_id
 		return putNextIDTx(tx, newID+1)
 	})
@@ -592,12 +609,12 @@ func DeleteRuleByID(id uint64) error {
 		if err != nil {
 			return err
 		}
-		
+
 		// 删除规则
 		if err := deleteRuleByIDTx(tx, id); err != nil {
 			return err
 		}
-		
+
 		// 从 order 列表中移除
 		order, err := getOrderTx(tx)
 		if err != nil {
@@ -709,5 +726,3 @@ func IsEmptyConfig() (bool, error) {
 	}
 	return empty, nil
 }
-
-

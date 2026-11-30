@@ -1175,7 +1175,9 @@ async function doSaveGroup() {
             body: JSON.stringify(payload)
         });
         if (!res.ok) throw new Error(await res.text());
-        await refreshGroups();
+        // 重新拉取代理+组并重渲染：refreshGroups 只更新数据不动 DOM，
+        // 组卡片的成员数/预览标签会停留在保存前的状态。
+        await fetchProxies();
         closeModal();
     } catch (err) {
         showToast('Error: ' + err.message, 'error');

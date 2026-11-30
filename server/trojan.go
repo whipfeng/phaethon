@@ -482,15 +482,14 @@ func normalizeSNI(s string) string {
 
 // StartTrojanSNI starts a Trojan server with SNI-based routing for multiple mappings on the same port
 func StartTrojanSNI(mappings []*config.Mapping, port int) (net.Listener, error) {
-	// Build SNI -> mapping/cert maps. Fallback order for an unmatched SNI:
-	// the mapping with an empty Sni, then a sole mapping on this port. With
-	// several SNI mappings and no default, the connection is rejected rather
-	// than silently routed to another mapping's password.
+	// Build SNI -> mapping/cert maps. Only a mapping with an empty Sni acts as
+	// the fallback for unmatched SNIs; non-empty SNI mappings must match.
+	// Without such a default the connection is rejected rather than silently
+	// routed to another mapping's password.
 	sniCerts := make(map[string]*tls.Certificate)
 	sniMappings := make(map[string]*config.Mapping)
 	var defaultCert *tls.Certificate
 	var defaultMapping *config.Mapping
-	solo := len(mappings) == 1
 
 	for _, m := range mappings {
 		cert, err := util.GenerateSelfSignedCertForHosts(m.Sni)
@@ -503,10 +502,6 @@ func StartTrojanSNI(mappings []*config.Mapping, port int) (net.Listener, error) 
 			}
 			sniCerts[key] = &cert
 			sniMappings[key] = m
-			if solo {
-				defaultCert = &cert
-				defaultMapping = m
-			}
 		} else {
 			defaultCert = &cert
 			defaultMapping = m

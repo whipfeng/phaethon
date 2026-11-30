@@ -55,10 +55,10 @@
 | 端点 | 方法 | 说明 |
 |---|---|---|
 | `/api/packages/network` | GET | 方案 A：聚合自身+全部可达邻居的包清单 → 持有者矩阵 |
-| `/api/packages/pull` | POST | 节点侧：`{source, id}` 自己从源拉包（mesh GET download → 验签 → 落 packages） |
-| `/api/packages/validate-activate` | POST | 节点侧：`{id}` 本地预检投票 `{ok, reason}`（P1） |
-| `/api/batch/pull` | POST | 发起节点：`{id, source, targets[]}` → Job（P1→P2 并行拉取） |
-| `/api/batch/activate` | POST | 发起节点：`{id, waves [][]string}` → Job（P1 投票→全 yes 自动 P2；有 no 进 blocked） |
+| `/api/packages/pull` | POST | 节点侧：`{source, version}` 自己从源拉取**本机平台**的工件（平台缺省本机；源侧 ID 经公开清单解析；验签落 packages） |
+| `/api/packages/validate-activate` | POST | 节点侧：`{version}` 本地预检投票 `{ok, reason, local_id}`（P1；平台缺省本机） |
+| `/api/batch/pull` | POST | 发起节点：`{version, source, targets[]}` → Job（**版本为中心**：每个目标拉取它自己平台的工件） |
+| `/api/batch/activate` | POST | 发起节点：`{version, waves [][]string}` → Job（P1 投票→全 yes 自动 P2；有 no 进 blocked；激活=每个目标激活它自己平台的同版本包） |
 | `/api/batch/{id}` | GET | Job 状态 |
 | `/api/batch/{id}/commit` | POST | blocked 时按子集 `{targets[]}` 放行 P2 |
 | `/api/batch/{id}/abort` | POST | blocked 时中止 |
@@ -96,6 +96,14 @@
 - 磁盘空间与并发信号量沿用 receive 防护；
 - 拒绝降级：预检发现目标版本 > 包版本时投 no（原因注明），不阻断强制路径——
   操作员可对子集强制（本期不做强制，记录为后续）。
+
+## 10.1 版本为中心的寻址（2026-11-30 操作员反馈修正）
+
+包 ID 是节点本地随机值，不可跨节点引用。批量操作的寻址键 = **版本**：
+操作员只选版本与目标节点，平台/架构由目标节点自报（缺省编译值）——每个目标
+拉取/激活**它自己平台**的同版本工件。清单矩阵按版本分组、平台细分为信息展示。
+若源节点缺少某目标平台的工件，该目标 P1 投 no（原因注明"源不含此平台"），
+操作员先补源再放行。
 
 ## 11. 节点间认证（2026-11-30 操作员拍板：per-node token 手动分发）
 

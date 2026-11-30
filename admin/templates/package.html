@@ -511,54 +511,59 @@
                 if (!res.ok) throw new Error('status ' + res.status);
                 const data = await res.json();
                 this.inv = data.nodes || [];
-                const pkgMap = {};
+                // 版本为中心：verMap[version] = {holders(持有任意平台工件), perPlatform: {platform/arch: holders}, missing}
+                const verMap = {};
+                const nodes = this.inv.map(n => n.node);
                 for (const n of this.inv) {
                     for (const p of (n.packages || [])) {
-                        const key = `${p.version} / ${p.platform}/${p.arch}`;
-                        if (!pkgMap[key]) pkgMap[key] = {version: p.version, platform: p.platform, arch: p.arch, holders: [], missing: []};
-                        pkgMap[key].holders.push(n.node);
+                        if (!verMap[p.version]) verMap[p.version] = {version: p.version, holders: [], perPlatform: {}};
+                        const v = verMap[p.version];
+                        if (!v.holders.includes(n.node)) v.holders.push(n.node);
+                        const pk = `${p.platform}/${p.arch}`;
+                        if (!v.perPlatform[pk]) v.perPlatform[pk] = [];
+                        if (!v.perPlatform[pk].includes(n.node)) v.perPlatform[pk].push(n.node);
                     }
                 }
-                const nodes = this.inv.map(n => n.node);
-                for (const key of Object.keys(pkgMap)) {
-                    pkgMap[key].missing = nodes.filter(n => !pkgMap[key].holders.includes(n));
+                for (const v of Object.values(verMap)) {
+                    v.missing = nodes.filter(n => !v.holders.includes(n));
                 }
-                this.pkgMap = pkgMap;
+                this.verMap = verMap;
+                this.versions = Object.keys(verMap).sort().reverse();
                 const el = document.getElementById('network-inventory');
-                el.innerHTML = Object.keys(pkgMap).map(key => {
-                    const p = pkgMap[key];
-                    const holders = p.holders.map(h => `<span class="tag">✓ ${h}</span>`).join(' ');
+                el.innerHTML = this.versions.length === 0 ? '<span class="text-muted">全网无包。</span>' : this.versions.map(ver => {
+                    const v = verMap[ver];
+                    const plats = Object.keys(v.perPlatform).map(pk =>
+                        `<div style="margin-left:0.75rem;"><span class="text-muted">${pk}:</span> ${v.perPlatform[pk].map(h => `<span class="tag">✓ ${h}</span>`).join(' ')}</div>`).join('');
                     return `<div style="margin-bottom:0.75rem; padding-bottom:0.5rem; border-bottom:1px solid var(--border-color, #ddd);">
-                        <strong>${key}</strong>
-                        <div style="margin-top:0.3rem;"><span class="text-muted">持有:</span> ${holders || '—'}</div>
-                        <div style="margin-top:0.3rem;"><span class="text-muted">缺失:</span> ${p.missing.map(m => `<span class="tag" style="${this.hasToken(m) ? '' : 'opacity:0.5;'}">${m}${this.hasToken(m) ? '' : ' ⚠未授权'}</span>`).join(' ') || '—'}</div>
+                        <strong>${ver}</strong>
+                        ${plats || ''}
+                        <div style="margin-top:0.3rem;"><span class="text-muted">缺失:</span> ${v.missing.map(m => `<span class="tag" style="${this.hasToken(m) ? '' : 'opacity:0.5;'}">${m}${this.hasToken(m) ? '' : ' ⚠未授权'}</span>`).join(' ') || '—'}</div>
                         <div style="margin-top:0.4rem;">
-                            <button class="btn btn-sm btn-outline" onclick="BatchOps.openPullModal('${key}')" ${p.missing.length === 0 ? 'disabled' : ''}>批量拉取缺失节点</button>
-                            <button class="btn btn-sm btn-danger" onclick="BatchOps.openActivateModal('${key}')" ${p.holders.length === 0 ? 'disabled' : ''}>批量激活此版本</button>
+                            <button class="btn btn-sm btn-outline" onclick="BatchOps.openPullModal('${ver}')" ${v.missing.length === 0 ? 'disabled' : ''}>批量拉取缺失节点</button>
+                            <button class="btn btn-sm btn-danger" onclick="BatchOps.openActivateModal('${ver}')" ${v.holders.length === 0 ? 'disabled' : ''}>批量激活此版本</button>
                         </div>
                     </div>`;
                 }).join('');
             } catch (e) { showToast('Error: ' + e.message, 'error'); }
         },
 
-        openPullModal(key) {
-            const p = this.pkgMap[key];
-            if (!p) return;
-            this.pullCtx = {key: key, pkg: p};
-            document.getElementById('pull-pkg-label').value = key;
-            const holders = p.holders;
-            document.getElementById('pull-source').innerHTML = holders.map(h => `<option value="${h}">${h}</option>`).join('');
-            document.getElementById('pull-targets').innerHTML = p.missing.map(m =>
+        openPullModal(version) {
+            const v = this.verMap[version];
+            if (!v) return;
+            this.pullCtx = {version: version};
+            document.getElementById('pull-pkg-label').value = version;
+            document.getElementById('pull-source').innerHTML = v.holders.map(h => `<option value="${h}">${h}</option>`).join('');
+            document.getElementById('pull-targets').innerHTML = v.missing.map(m =>
                 `<label style="display:block; margin:0.2rem 0;"><input type="checkbox" class="pull-target" value="${m}" ${this.hasToken(m) ? 'checked' : 'disabled'}> ${m}${this.hasToken(m) ? '' : '（未授权，先录入凭据）'}</label>`).join('');
             document.getElementById('batch-pull-modal').classList.remove('hidden');
         },
 
-        openActivateModal(key) {
-            const p = this.pkgMap[key];
-            if (!p) return;
-            document.getElementById('activate-pkg-label').value = key;
-            // 默认波次：全部持有者一个波（操作员可改为先边缘后核心的多波）
-            document.getElementById('activate-waves').value = p.holders.join(',');
+        openActivateModal(version) {
+            const v = this.verMap[version];
+            if (!v) return;
+            document.getElementById('activate-pkg-label').value = version;
+            // 默认波次：已持有该版本的节点一个波（它们拉取过才能激活）；操作员可改为先边缘后核心的多波
+            document.getElementById('activate-waves').value = v.holders.join(',');
             document.getElementById('batch-activate-modal').classList.remove('hidden');
         },
 
@@ -568,10 +573,10 @@
             if (!source || targets.length === 0) { showToast('选择源节点和目标', 'error'); return; }
             const unauth = targets.filter(t => !this.hasToken(t));
             if (unauth.length > 0) { showToast('未授权节点无法驱动: ' + unauth.join(', '), 'error'); return; }
-            const p = this.pullCtx.pkg;
+            const version = this.pullCtx.version;
             try {
                 const res = await fetchWithTimeout('./api/batch/pull', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({version: p.version, platform: p.platform, arch: p.arch, source: source, targets: targets})});
+                    body: JSON.stringify({version: version, source: source, targets: targets})});
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok) throw new Error(data.error || ('status ' + res.status));
                 closeBatchModal();
@@ -584,10 +589,10 @@
             const wavesRaw = document.getElementById('activate-waves').value.trim();
             const waves = wavesRaw.split('|').map(w => w.split(',').map(x => x.trim()).filter(Boolean)).filter(w => w.length > 0);
             if (waves.length === 0) { showToast('需要波次', 'error'); return; }
-            const p = this.pullCtx.pkg;
+            const version = this.pullCtx.version;
             try {
                 const res = await fetchWithTimeout('./api/batch/activate', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({version: p.version, platform: p.platform, arch: p.arch, waves: waves})});
+                    body: JSON.stringify({version: version, waves: waves})});
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok) throw new Error(data.error || ('status ' + res.status));
                 closeBatchModal();

@@ -123,9 +123,16 @@ func (s *AdminServer) apiPackagePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 包 ID 是各节点本地随机的，跨节点寻址统一用 (version, platform, arch)，
-	// 由本端在源节点的公开清单里解析出源侧 ID。
+	// 由本端在源节点的公开清单里解析出源侧 ID。平台/架构缺省为本机——
+	// 版本为中心的语义：每个目标拉取/激活它自己平台的工件。
+	if body.Platform == "" && s.GetPlatform != nil {
+		body.Platform = s.GetPlatform()
+	}
+	if body.Arch == "" && s.GetArch != nil {
+		body.Arch = s.GetArch()
+	}
 	if body.Source == "" || body.Version == "" || body.Platform == "" || body.Arch == "" {
-		httpError(w, "source, version, platform and arch required", http.StatusBadRequest)
+		httpError(w, "source and version required (platform/arch default to local)", http.StatusBadRequest)
 		return
 	}
 
@@ -299,12 +306,19 @@ func (s *AdminServer) apiPackageValidateActivate(w http.ResponseWriter, r *http.
 	}
 	var body struct {
 		Version  string `json:"version"`
-		Platform string `json:"platform"`
-		Arch     string `json:"arch"`
+		Platform string `json:"platform,omitempty"`
+		Arch     string `json:"arch,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		httpError(w, "decode fail", http.StatusBadRequest)
 		return
+	}
+	// 平台/架构缺省为本机（版本为中心：目标激活它自己平台的同版本包）
+	if body.Platform == "" && s.GetPlatform != nil {
+		body.Platform = s.GetPlatform()
+	}
+	if body.Arch == "" && s.GetArch != nil {
+		body.Arch = s.GetArch()
 	}
 	var meta *db.PackageMeta
 	for _, p := range s.listPackages() {
@@ -441,18 +455,16 @@ func (s *AdminServer) apiBatchPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Version  string   `json:"version"`
-		Platform string   `json:"platform"`
-		Arch     string   `json:"arch"`
-		Source   string   `json:"source"`
-		Targets  []string `json:"targets"`
+		Version string   `json:"version"`
+		Source  string   `json:"source"`
+		Targets []string `json:"targets"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		httpError(w, "decode fail", http.StatusBadRequest)
 		return
 	}
-	if body.Source == "" || body.Version == "" || body.Platform == "" || body.Arch == "" || len(body.Targets) == 0 {
-		httpError(w, "source, version, platform, arch and targets required", http.StatusBadRequest)
+	if body.Source == "" || body.Version == "" || len(body.Targets) == 0 {
+		httpError(w, "source, version and targets required", http.StatusBadRequest)
 		return
 	}
 
@@ -461,8 +473,6 @@ func (s *AdminServer) apiBatchPull(w http.ResponseWriter, r *http.Request) {
 		Type:      db.BatchTypePull,
 		PackageID: "",
 		Version:   body.Version,
-		Platform:  body.Platform,
-		Arch:      body.Arch,
 		Source:    body.Source,
 		Phase:     db.BatchPhasePreparing,
 		CreatedAt: time.Now(),
@@ -471,7 +481,7 @@ func (s *AdminServer) apiBatchPull(w http.ResponseWriter, r *http.Request) {
 		job.Targets = append(job.Targets, db.BatchTarget{Node: t, State: db.BatchTargetPending})
 	}
 	saveBatchJob(job)
-	util.LogModuleInfo("admin", "batch pull job %s: package=%s/%s/%s source=%s targets=%d", job.ID, body.Version, body.Platform, body.Arch, body.Source, len(body.Targets))
+	util.LogModuleInfo("admin", "batch pull job %s: package=%s source=%s targets=%d", job.ID, body.Version, body.Source, len(body.Targets))
 	go s.runPullJob(job.ID)
 	jsonResponse(w, map[string]interface{}{"id": job.ID, "phase": job.Phase, "targets": len(job.Targets)})
 }
@@ -493,7 +503,7 @@ func (s *AdminServer) runPullJob(jobID string) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			setBatchTarget(job, node, db.BatchTargetPulling, "")
-			if err := s.instructPull(node, job.Source, job.Version, job.Platform, job.Arch); err != nil {
+			if err := s.instructPull(node, job.Source, job.Version); err != nil {
 				setBatchTarget(job, node, db.BatchTargetFailed, err.Error())
 			} else {
 				setBatchTarget(job, node, db.BatchTargetPulled, "")
@@ -511,9 +521,9 @@ func (s *AdminServer) runPullJob(jobID string) {
 }
 
 // instructPull 通知目标节点自己从源拉包。
-func (s *AdminServer) instructPull(target, source, version, platform, arch string) error {
+func (s *AdminServer) instructPull(target, source, version string) error {
 	url := fmt.Sprintf("https://%s/api/packages/pull", mesh.NodeDomain(target))
-	payload, _ := json.Marshal(map[string]string{"source": source, "version": version, "platform": platform, "arch": arch})
+	payload, _ := json.Marshal(map[string]string{"source": source, "version": version})
 	ctx, cancel := context.WithTimeout(context.Background(), batchPullTimeout)
 	defer cancel()
 	req, _, err := s.authedRequest(ctx, http.MethodPost, url, strings.NewReader(string(payload)))
@@ -540,17 +550,15 @@ func (s *AdminServer) apiBatchActivate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Version  string     `json:"version"`
-		Platform string     `json:"platform"`
-		Arch     string     `json:"arch"`
-		Waves    [][]string `json:"waves"`
+		Version string     `json:"version"`
+		Waves   [][]string `json:"waves"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		httpError(w, "decode fail", http.StatusBadRequest)
 		return
 	}
-	if body.Version == "" || body.Platform == "" || body.Arch == "" || len(body.Waves) == 0 {
-		httpError(w, "version, platform, arch and waves required", http.StatusBadRequest)
+	if body.Version == "" || len(body.Waves) == 0 {
+		httpError(w, "version and waves required", http.StatusBadRequest)
 		return
 	}
 
@@ -559,8 +567,6 @@ func (s *AdminServer) apiBatchActivate(w http.ResponseWriter, r *http.Request) {
 		Type:      db.BatchTypeActivate,
 		PackageID: "",
 		Version:   body.Version,
-		Platform:  body.Platform,
-		Arch:      body.Arch,
 		Waves:     body.Waves,
 		Phase:     db.BatchPhasePreparing,
 		CreatedAt: time.Now(),
@@ -581,7 +587,7 @@ func (s *AdminServer) apiBatchActivate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	saveBatchJob(job)
-	util.LogModuleInfo("admin", "batch activate job %s: package=%s/%s/%s waves=%d targets=%d", job.ID, body.Version, body.Platform, body.Arch, len(body.Waves), len(job.Targets))
+	util.LogModuleInfo("admin", "batch activate job %s: package=%s waves=%d targets=%d", job.ID, body.Version, len(body.Waves), len(job.Targets))
 	go s.runActivateJob(job.ID)
 	jsonResponse(w, map[string]interface{}{"id": job.ID, "phase": job.Phase, "targets": len(job.Targets)})
 }
@@ -619,7 +625,7 @@ func (s *AdminServer) runActivateWaves(job *db.BatchJob, filter map[string]bool)
 			go func(node string) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				t := s.voteActivate(node, job.Version, job.Platform, job.Arch)
+				t := s.voteActivate(node, job.Version)
 				if t.LocalID != "" {
 					if tt := job.Target(node); tt != nil {
 						tt.LocalID = t.LocalID
@@ -728,10 +734,10 @@ func (s *AdminServer) runActivateWaves(job *db.BatchJob, filter map[string]bool)
 }
 
 // voteActivate 调目标节点的预检端点（P1 投票），并捕获目标本地包 ID。
-func (s *AdminServer) voteActivate(target, version, platform, arch string) db.BatchTarget {
+func (s *AdminServer) voteActivate(target, version string) db.BatchTarget {
 	t := db.BatchTarget{Node: target, State: db.BatchTargetPrepareNo, UpdatedAt: time.Now()}
 	url := fmt.Sprintf("https://%s/api/packages/validate-activate", mesh.NodeDomain(target))
-	payload, _ := json.Marshal(map[string]string{"version": version, "platform": platform, "arch": arch})
+	payload, _ := json.Marshal(map[string]string{"version": version})
 	ctx, cancel := context.WithTimeout(context.Background(), batchVoteTimeout)
 	defer cancel()
 	req, _, err := s.authedRequest(ctx, http.MethodPost, url, strings.NewReader(string(payload)))
@@ -970,7 +976,7 @@ func (s *AdminServer) runPullTargets(job *db.BatchJob, filter map[string]bool) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			setBatchTarget(job, t.Node, db.BatchTargetPulling, "")
-			if err := s.instructPull(t.Node, job.Source, job.Version, job.Platform, job.Arch); err != nil {
+			if err := s.instructPull(t.Node, job.Source, job.Version); err != nil {
 				setBatchTarget(job, t.Node, db.BatchTargetFailed, err.Error())
 			} else {
 				setBatchTarget(job, t.Node, db.BatchTargetPulled, "")

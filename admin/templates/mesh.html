@@ -108,6 +108,10 @@
                 </div>
                 <canvas id="mesh-topology-canvas" width="400" height="200" data-i18n-title="mesh.topologyHint"></canvas>
                 <div class="mesh-topo-tooltip hidden" id="mesh-topo-tooltip"></div>
+                <!-- 交互门禁：未选中图块时拦截拖动/滚轮，外层页面正常滚动；点击启用 -->
+                <div class="mesh-topo-gate" id="mesh-topo-gate">
+                    <span>点击图块启用拖动 / 缩放</span>
+                </div>
             </div>
             <table class="mesh-peer-table">
                 <thead><tr><th data-i18n="mesh.node">Node</th><th data-i18n="mesh.subnet">Subnet</th><th data-i18n="mesh.neighbors">Neighbors</th><th data-i18n="dash.listenerStatus">Status</th><th data-i18n="mesh.lastSeen">Last Seen</th><th data-i18n="mesh.admin">Admin</th></tr></thead>

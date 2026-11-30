@@ -767,6 +767,12 @@ func (s *AdminServer) voteActivate(target, version, platform, arch string) db.Ba
 
 // instructAndVerifyActivate 通知目标激活并轮询其 pin 至目标版本。
 func (s *AdminServer) instructAndVerifyActivate(target, pkgID, version string) error {
+	// 预查 pin：目标已在目标版本（如上轮轮询超时但实际升级成功）时直接视为
+	// 完成，避免重试时 P1 投 "already running" 造成困惑的 blocked 状态。
+	if cur, err := s.fetchTargetPin(target); err == nil && cur == version {
+		util.LogModuleInfo("admin", "batch activate %s: already at %s, skip activation", target, version)
+		return nil
+	}
 	url := fmt.Sprintf("https://%s/api/packages/%s/activate", mesh.NodeDomain(target), pkgID)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()

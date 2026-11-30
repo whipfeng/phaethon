@@ -3924,8 +3924,10 @@ func (s *AdminServer) apiGroups(w http.ResponseWriter, r *http.Request) {
 		// subscription-derived names reported by the runtime matcher before
 		// persisting. The built-in frontend only sends manually selected
 		// names, which never appear as FromSubscription, so it is unaffected.
-		g.ManualProxies = make([]string, 0, len(g.Proxies))
-		copy(g.ManualProxies, g.Proxies)
+		// make(0, len)+copy used to be make(0,len)+copy: a zero-length slice
+		// makes copy() a no-op, silently wiping every manual member on save
+		// (2026-11-30 QG incident: console group saves always lost members).
+		g.ManualProxies = append([]string(nil), g.Proxies...)
 		if matcher, merr := db.GetMatcher(); merr == nil && matcher != nil {
 			lookupName := g.Name
 			if existing != nil {

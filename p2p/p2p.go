@@ -111,21 +111,21 @@ const (
 // LookupProxyPeerRoute is injected by main to resolve a proxy name to its
 // peer's LinkNIC ID and subnet. Used by v2 route callbacks to bypass the
 // RouteSelector for proxy-selected mesh links.
-var LookupProxyPeerRoute func(proxyName string) (linkNICID tcpip.NICID, peerSubnet *net.IPNet, ok bool)
+var LookupProxyPeerRoute func(proxyName string) (linkNICID tcpip.NICID, peerSubnet *net.IPNet, legMTU uint16, ok bool)
 
 func init() {
-	LookupProxyPeerRoute = func(proxyName string) (tcpip.NICID, *net.IPNet, bool) {
+	LookupProxyPeerRoute = func(proxyName string) (tcpip.NICID, *net.IPNet, uint16, bool) {
 		mgr := GlobalP2PManager
 		if mgr == nil {
 			util.LogModuleError("p2p", "[V2-LOOKUP] GlobalP2PManager is nil for proxy=%s", proxyName)
-			return 0, nil, false
+			return 0, nil, 0, false
 		}
 		mgr.mu.Lock()
 		defer mgr.mu.Unlock()
 		peer, ok := mgr.proxyPeers[proxyName]
 		if !ok {
 			util.LogModuleDebug("p2p", "[V2-LOOKUP] no peer for proxy=%s", proxyName)
-			return 0, nil, false
+			return 0, nil, 0, false
 		}
 		// Use thread-safe GetLinkNIC() (fix race condition #2). A nil or closed
 		// link means the carrier is still dialing or its session just ended;
@@ -135,12 +135,12 @@ func init() {
 		if linkNIC == nil || linkNIC.IsClosed() {
 			util.LogModuleDebug("p2p", "[V2-LOOKUP] link not ready for proxy=%s peer.ID=%s status=%s closed=%v",
 				proxyName, peer.ID, peer.GetStatus(), linkNIC != nil)
-			return 0, nil, false
+			return 0, nil, 0, false
 		}
 		nicID := linkNIC.NICID()
 		subnet := linkNIC.PeerSubnet()
 		util.LogModuleInfo("p2p", "[V2-LOOKUP] proxy=%s peer.ID=%s linkNICID=%d subnet=%s status=%s", proxyName, peer.ID, nicID, subnet, peer.GetStatus())
-		return nicID, subnet, true
+		return nicID, subnet, linkNIC.LegMTU(), true
 	}
 }
 
@@ -382,6 +382,16 @@ func (s *peerSender) GetFriendlyName() string {
 		name = s.peer.ProxyName // proxy name fallback
 	}
 	return name
+}
+
+// GetLegMTU returns the underlay path MTU declared on this link's proxy
+// (0 = undeclared). Only the active side owns a proxy config; passive links
+// inherit no declaration and keep the 1400 overlay budget.
+func (s *peerSender) GetLegMTU() uint16 {
+	if s.peer == nil || s.peer.proxy == nil {
+		return 0
+	}
+	return uint16(s.peer.proxy.PathMTUValue())
 }
 
 // HasProxy returns true if this peer was created with a proxy config (active/outbound connection).
@@ -802,7 +812,7 @@ func (p *Peer) resetDataQueues() {
 // localCapabilities is the capability set this build advertises in hello and
 // gossip (D25). Optional features are enabled per peer from the intersection
 // of both sides' sets.
-var localCapabilities = []string{mesh.CapabilityStripe}
+var localCapabilities = []string{mesh.CapabilityStripe, mesh.CapabilityMTUBudget}
 
 func (p *Peer) recordCapabilities(list []string) {
 	if len(list) == 0 {
@@ -1830,8 +1840,10 @@ func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecr
 
 	// Passive-side UDP leg: always wrapped. It stays idle until the active
 	// peer's gossip advertises udp:true, so the active side's console switch
-	// alone decides whether a leg is attempted for this link.
-	wrapped := newUDPLegTransport(stripe, false, legSecret, nil)
+	// alone decides whether a leg is attempted for this link. The declared
+	// path MTU starts at 0 (no local proxy config); handleGossip inherits the
+	// active side's declaration once it arrives.
+	wrapped := newUDPLegTransport(stripe, false, legSecret, nil, 0)
 	peer.leg = wrapped
 	peer.transport = wrapped
 	m.mu.Lock()
@@ -2255,7 +2267,7 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 			if peerIP == nil {
 				util.LogModuleWarn("p2p", "[P2P] proxy %s: p2p_udp on but cannot resolve the peer IP", proxy.Name)
 			} else {
-				wrapped := newUDPLegTransport(base, true, p2pLegSecret(proxy), peerIP)
+				wrapped := newUDPLegTransport(base, true, p2pLegSecret(proxy), peerIP, uint16(proxy.PathMTUValue()))
 				peer.leg = wrapped
 				peer.transportMu.Lock()
 				peer.transport = wrapped
@@ -2623,6 +2635,18 @@ func (m *P2PManager) handleGossip(peer *Peer, payload []byte) {
 		peer.leg.onPeerGossip(info.UDP, info.UDPPort)
 	}
 
+	// Passive-side legs carry no local proxy config, so their declared budget
+	// is unknown when the leg is built. The active peer declares this very
+	// link's path MTU in its own LSA; a leg's underlay MTU is a property of the
+	// wire shared by both directions, so inherit it here. The route plane
+	// already clamps from the merged topology graph; this keeps the leg's
+	// oversize diagnostic honest for the reverse direction.
+	if peer.leg != nil {
+		if mtu := peerDeclaredLinkMTU(info, m.nodeId); mtu != 0 {
+			peer.leg.SetDeclaredMTU(mtu)
+		}
+	}
+
 	// LaneAck gating fields (§3.2): gossip is the periodic fallback channel
 	// for tx reports/gauge telemetry; want declarations arm our reporting.
 	if peer.stripe != nil && (info.Lack || info.WantTx || info.WantGauge || len(info.LaneRx) > 0 || info.Gauge > 0) {
@@ -2632,6 +2656,36 @@ func (m *P2PManager) handleGossip(peer *Peer, payload []byte) {
 		}
 		peer.stripe.onPeerLaneGossip(info.WantTx, info.WantGauge, rx, info.Gauge)
 	}
+}
+
+// peerDeclaredLinkMTU returns the origin's declared underlay path MTU for the
+// link from the gossip sender to localNodeID, read from the sender's own LSA
+// (hop 0). It takes the smallest nonzero declaration across that link's
+// entries. Returns 0 when the peer declared nothing for this link.
+func peerDeclaredLinkMTU(info mesh.GossipInfo, localNodeID string) uint16 {
+	if localNodeID == "" {
+		return 0
+	}
+	var mtu uint16
+	for _, cs := range info.ClaimedSubnets {
+		if cs.Hop != 0 {
+			continue
+		}
+		for _, n := range cs.Neighbors {
+			if n.NodeID != localNodeID {
+				continue
+			}
+			for _, l := range n.Links {
+				if l.LegMTU == 0 {
+					continue
+				}
+				if mtu == 0 || l.LegMTU < mtu {
+					mtu = l.LegMTU
+				}
+			}
+		}
+	}
+	return mtu
 }
 
 // establishPeerFromGossip performs the v8 connection establishment on the first

@@ -28,6 +28,10 @@ type SelectRouteResult struct {
 	// Filled for both branch 2 (mesh) and branch 3 (IPIP); consumed by
 	// Netstack.MeshEgressNode for display-only connlog labeling.
 	TargetNodeID string
+	// LegMTU is the minimum declared underlay path MTU along the chosen path
+	// (0 = unconstrained). Branch 2/3 turn it into the decision's inner
+	// budget; a direct route uses its single link's declaration.
+	LegMTU uint16
 }
 
 // SelectRouteFunc decides how to route a non-local destination.
@@ -161,6 +165,9 @@ func NewRouteSelector(cfg *RouteSelectorConfig) stack.RouteSelector {
 						// LinkNIC larger than the overlay MTU (branch 2 would
 						// otherwise fall back to the 1600 LinkNIC MTU).
 						MeshEgress: true,
+						// Per-path inner budget from the declared leg MTUs.
+						// 0 (undeclared path) leaves fork's global 1400 intact.
+						InnerMTU: InnerBudgetForPath(r.LegMTU),
 						// 环路-4: never cache forwarding decisions. NextHopLink is
 						// dynamic in both branches (Dijkstra best path), and the
 						// cache has no TTL — a cached stale NIC outlives route

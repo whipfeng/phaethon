@@ -122,6 +122,10 @@ type GossipLink struct {
 	// Carrier TCP retransmission rate (link-level, all inner protocols share
 	// it). Omitted by nodes without TCP_INFO; receivers fall back to loss/drop.
 	RetransRate float64 `json:"retransRate,omitempty"`
+	// LegMTU is the origin's declared underlay path MTU for this link's
+	// outbound direction (0/omitted = undeclared). Relayed verbatim; the
+	// origin is its only authority.
+	LegMTU uint16 `json:"legMtu,omitempty"`
 }
 
 // GossipNeighbor represents a direct neighbor with multiple links.
@@ -185,6 +189,10 @@ const (
 	// CapabilityStripe means the peer supports dynamic extra data lanes
 	// (StripeAttach / FrameLaneAck).
 	CapabilityStripe = "stripe"
+	// CapabilityMTUBudget means the peer understands GossipLink.LegMTU and
+	// per-path inner budgets. It is advertised for observability only: the
+	// field is self-describing, so a declaration is honoured regardless.
+	CapabilityMTUBudget = "mtu-budget"
 )
 
 // GossipInfo is the gossip payload exchanged between nodes.

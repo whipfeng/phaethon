@@ -86,6 +86,9 @@ type PeerSender interface {
 	GetFriendlyName() string // friendly name (proxy name, for display only)
 	HasProxy() bool          // true if this is an active (outbound) connection
 	GetLinkNIC() *LinkNIC    // direct LinkNIC held by this link (design §5.6)
+	// GetLegMTU returns the underlay path MTU declared for this link's
+	// outbound direction (0 = undeclared). Passive links always report 0.
+	GetLegMTU() uint16
 	// GossipFields returns this link's UDP leg negotiation fields (udp/udpPort)
 	// for gossip injection. Every gossip build path must inject them — a gossip
 	// without these fields reads as "not advertising" on the peer and tears
@@ -429,6 +432,16 @@ type MeshManager struct {
 	// node are forwarded straight to the Dijkstra next hop's P2P session
 	// instead of being injected into gVisor (which dominated relay CPU).
 	transitFastPath atomic.Uint64
+	// transitMTUBypass counts frames the fast path refused because they
+	// exceeded the next hop's declared leg budget. They fall back to netstack
+	// (plain inner) or are decapsulated and re-injected (IPIP outer) so the
+	// inner is fragmented within budget. Non-zero means the narrow-path
+	// fallback is doing work; it should stay 0 on fully wide paths.
+	transitMTUBypass atomic.Uint64
+	// transitIpipReframe counts over-budget IPIP outer frames that the gate
+	// decapsulated and re-injected as inner packets (the outer must never be
+	// IP-fragmented). A subset of transitMTUBypass.
+	transitIpipReframe atomic.Uint64
 
 	// Stall-monitor D counters: host-facing inbound frames (see stall_monitor.go).
 	stallDVIP  atomic.Uint64 // dst == local VIP (.1): returns of host-originated traffic
@@ -873,6 +886,14 @@ func (m *MeshManager) NextHopNodeID(targetNodeID string) string {
 // toward the target node per the Dijkstra best path. Returns ("", nil) when no
 // path is known.
 func (m *MeshManager) NextHopLink(targetNodeID string) (nextHopNodeID string, linkNIC *LinkNIC) {
+	nextHopNodeID, linkNIC, _ = m.nextHopLinkBudget(targetNodeID)
+	return nextHopNodeID, linkNIC
+}
+
+// nextHopLinkBudget is NextHopLink plus the path's minimum declared leg MTU
+// (0 = unconstrained). Callers that fill a route decision use this variant so
+// the first hop and its budget come from the same route-table snapshot.
+func (m *MeshManager) nextHopLinkBudget(targetNodeID string) (nextHopNodeID string, linkNIC *LinkNIC, pathMTU uint16) {
 	rt := m.getRouteTable()
 	if rt != nil {
 		if path, ok := rt.bestPaths[targetNodeID]; ok && path.NextHop != "" {
@@ -881,7 +902,7 @@ func (m *MeshManager) NextHopLink(targetNodeID string) (nextHopNodeID string, li
 			// absent so packets fail fast instead of entering a dead transport,
 			// then fall through to the live direct peer (reconnect case).
 			if path.LinkNIC != nil && !path.LinkNIC.IsClosed() {
-				return path.NextHop, path.LinkNIC
+				return path.NextHop, path.LinkNIC, path.PathMTU
 			}
 		}
 	}
@@ -892,10 +913,10 @@ func (m *MeshManager) NextHopLink(targetNodeID string) (nextHopNodeID string, li
 			continue
 		}
 		if nic := peer.Sender.GetLinkNIC(); nic != nil && !nic.IsClosed() {
-			return targetNodeID, nic
+			return targetNodeID, nic, nic.LegMTU()
 		}
 	}
-	return "", nil
+	return "", nil, 0
 }
 
 // ResolveNodeIDForIP finds the egress node for ip via the mesh route table
@@ -1334,7 +1355,7 @@ func (m *MeshManager) handleMeshFrame(fromNodeID string, linkNIC *LinkNIC, frame
 	// frame only needs TTL/checksum handling and a re-enqueue toward the next
 	// hop. Skipping gVisor removes the forwardUnicastPacket/FindRoute/
 	// RouteSelector cost that dominated a relay node's CPU profile.
-	if m.tryTransitFastPath(fromNodeID, dstIP, frame, releaseOnce) {
+	if m.tryTransitFastPath(fromNodeID, linkNIC, dstIP, frame, releaseOnce) {
 		return
 	}
 
@@ -1369,7 +1390,7 @@ func (m *MeshManager) handleMeshFrame(fromNodeID string, linkNIC *LinkNIC, frame
 // The relay CPU profile showed ~50% of a transit node's samples inside
 // forwardUnicastPacket/FindRoute/RouteSelector and PacketBuffer handling;
 // transit packets need none of that, only TTL/checksum and re-enqueue.
-func (m *MeshManager) tryTransitFastPath(fromNodeID string, dstIP net.IP, frame []byte, release func()) bool {
+func (m *MeshManager) tryTransitFastPath(fromNodeID string, linkNIC *LinkNIC, dstIP net.IP, frame []byte, release func()) bool {
 	if m.subnet == nil || len(frame) < 20 {
 		return false
 	}
@@ -1402,6 +1423,34 @@ func (m *MeshManager) tryTransitFastPath(fromNodeID string, dstIP net.IP, frame 
 	ihl := int(frame[0]&0x0f) * 4
 	if frame[8] <= 1 || ihl < 20 || ihl > len(frame) {
 		return false // let netstack emit ICMP / handle the odd header
+	}
+
+	// Per-path size gate (design §4.10.2): when the next hop's path declares a
+	// narrow underlay budget, a frame whose inner exceeds that budget would
+	// force the UDP leg to fragment the outer datagram — a PMTU blackhole on
+	// the office line. Plain inner packets fall back to netstack, which
+	// fragments them with the same RouteDecision.InnerMTU the source path
+	// uses. IPIP outer frames must never be fragmented, so they are
+	// decapsulated here and the inner is re-injected for identical treatment.
+	if bp.PathMTU != 0 {
+		innerLen := len(frame)
+		if frame[9] == 4 {
+			innerLen -= ihl // an IPIP outer wraps the real inner payload
+		}
+		if innerLen > int(InnerBudgetForPath(bp.PathMTU)) {
+			m.transitMTUBypass.Add(1)
+			if frame[9] == 4 && linkNIC != nil {
+				if inner, err := Decapsulate(frame); err == nil && len(inner) >= 20 {
+					innerCopy := make([]byte, len(inner))
+					copy(innerCopy, inner)
+					m.transitIpipReframe.Add(1)
+					release()
+					linkNIC.InjectInboundOwned(innerCopy, func() {})
+					return true
+				}
+			}
+			return false // plain inner: let netstack fragment it per InnerMTU
+		}
 	}
 
 	// peer.Send enqueues the slice asynchronously; the ingress buffer is
@@ -1465,15 +1514,17 @@ func (m *MeshManager) GetStatus() map[string]interface{} {
 	m.mu.RUnlock()
 
 	return map[string]interface{}{
-		"enabled":         true,
-		"nodeId":          m.nodeID,
-		"vip":             m.vip.String(),
-		"subnet":          m.subnetStr,
-		"domainSuffixes":  domainSuffixes,
-		"advertise":       advertise,
-		"routeCount":      routeCount,
-		"uturnCount":      atomic.LoadUint64(&m.uturnCount),
-		"transitFastPath": m.transitFastPath.Load(),
+		"enabled":            true,
+		"nodeId":             m.nodeID,
+		"vip":                m.vip.String(),
+		"subnet":             m.subnetStr,
+		"domainSuffixes":     domainSuffixes,
+		"advertise":          advertise,
+		"routeCount":         routeCount,
+		"uturnCount":         atomic.LoadUint64(&m.uturnCount),
+		"transitFastPath":    m.transitFastPath.Load(),
+		"transitMTUBypass":   m.transitMTUBypass.Load(),
+		"transitIpipReframe": m.transitIpipReframe.Load(),
 	}
 }
 
@@ -1485,9 +1536,11 @@ func (m *MeshManager) GetBestPaths() []map[string]interface{} {
 	paths := make([]map[string]interface{}, 0, len(rt.bestPaths))
 	for target, path := range rt.bestPaths {
 		entry := map[string]interface{}{
-			"target":  target,
-			"nextHop": path.NextHop,
-			"cost":    path.Cost,
+			"target":      target,
+			"nextHop":     path.NextHop,
+			"cost":        path.Cost,
+			"pathMTU":     path.PathMTU,
+			"innerBudget": InnerBudgetForPath(path.PathMTU),
 		}
 		if path.LinkNIC != nil {
 			entry["linkNIC"] = int(path.LinkNIC.nicID)
@@ -1560,6 +1613,7 @@ type FullTopologyLink struct {
 	LossRate     float64 `json:"lossRate"`               // ping loss rate (0.0-1.0)
 	RetransRate  float64 `json:"retransRate,omitempty"`  // carrier TCP retransmission rate (0.0-1.0)
 	Cost         float64 `json:"cost"`                   // path cost
+	LegMTU       uint16  `json:"legMtu,omitempty"`       // declared underlay path MTU (0 = undeclared)
 }
 
 // GetFullTopology returns the complete network topology including all known nodes and edges.
@@ -1659,6 +1713,7 @@ func (m *MeshManager) GetFullTopology() map[string]interface{} {
 				LossRate:     lossRate,
 				RetransRate:  retransRate,
 				Cost:         cost,
+				LegMTU:       p.Sender.GetLegMTU(),
 			}
 
 			if edge, exists := edgeSet[key]; exists {
@@ -1702,6 +1757,7 @@ func (m *MeshManager) GetFullTopology() map[string]interface{} {
 					LossRate:     gossipLink.LossRate,
 					RetransRate:  gossipLink.RetransRate,
 					Cost:         cost,
+					LegMTU:       gossipLink.LegMTU,
 				})
 			}
 
@@ -2759,6 +2815,7 @@ func (m *MeshManager) buildOwnLSA(allPeers []*PeerInfo, advertise, domainSuffixe
 			LocalSeq:     localSeq,
 			RemoteSeq:    peer.Sender.GetRemoteSeq(),
 			FriendlyName: peer.Sender.GetFriendlyName(), // empty for passive peers
+			LegMTU:       peer.Sender.GetLegMTU(),
 		}
 		if m.qualityTracker != nil {
 			quality := m.qualityTracker.Get(nodeID, localSeq)
@@ -3244,6 +3301,9 @@ type LinkQualityInfo struct {
 	LossRate  float64  // loss rate (0.0-1.0)
 	Jitter    float64  // jitter in milliseconds
 	Cost      float64  // link cost = SRTT / max(1-LossRate, 0.01) / confidence
+	// LegMTU is the declared underlay path MTU of this edge's direction
+	// (0 = undeclared/unconstrained).
+	LegMTU uint16
 }
 
 // TopologyGraph represents the global topology with link qualities.
@@ -3292,6 +3352,7 @@ func (m *MeshManager) buildTopologyGraph(allPeers []*PeerInfo, lsas []*NodeLSA) 
 			LinkNIC:   peer.Sender.GetLinkNIC(), // Direct link has LinkNIC (design §5.6)
 			LocalSeq:  localSeq,
 			RemoteSeq: remoteSeq,
+			LegMTU:    peer.Sender.GetLinkNIC().LegMTU(),
 		}
 		if m.qualityTracker != nil {
 			quality := m.qualityTracker.Get(neighborID, localSeq)
@@ -3343,6 +3404,7 @@ func (m *MeshManager) buildTopologyGraph(allPeers []*PeerInfo, lsas []*NodeLSA) 
 					RemoteSeq: gossipLink.RemoteSeq,
 					SRTT:      gossipLink.SRTT,
 					LossRate:  gossipLink.LossRate,
+					LegMTU:    gossipLink.LegMTU,
 					// Remote nodes already bake confidence into the values
 					// they gossip; LSA freshness covers staleness.
 					Cost: cost,
@@ -3356,6 +3418,10 @@ func (m *MeshManager) buildTopologyGraph(allPeers []*PeerInfo, lsas []*NodeLSA) 
 			}
 		}
 	}
+
+	// Collapse the two directional declarations of every node pair into one
+	// symmetric leg budget before routing reads the graph.
+	graph.normaliseUndirectedLegMTU()
 
 	// Diagnostic: log final graph state
 	if ForwardingTraceEnabled() {
@@ -3371,6 +3437,50 @@ func (m *MeshManager) buildTopologyGraph(allPeers []*PeerInfo, lsas []*NodeLSA) 
 	}
 
 	return graph
+}
+
+// normaliseUndirectedLegMTU merges each node pair's two directional leg
+// budgets into a single symmetric value and applies it to both directions.
+//
+// A leg's underlay path MTU is a physical property of the wire, so both
+// directions ride the same path and share the same budget. Operators normally
+// declare it on the active side only; the passive side's local peer then
+// reports 0. Taking the minimum of the two declarations (0 = undeclared, never
+// constrains) lets a transit node — and any third party whose path crosses the
+// pair — see the real constraint from first-order gossip alone, without either
+// side needing the other's config.
+func (g *TopologyGraph) normaliseUndirectedLegMTU() {
+	seen := make(map[[2]string]bool)
+	for from, neighbors := range g.Edges {
+		for to := range neighbors {
+			a, b := from, to
+			if a > b {
+				a, b = b, a
+			}
+			key := [2]string{a, b}
+			if seen[key] || a == b {
+				continue
+			}
+			seen[key] = true
+
+			merged := uint16(0)
+			for _, l := range g.Edges[a][b] {
+				merged = minPathMTU(merged, l.LegMTU)
+			}
+			for _, l := range g.Edges[b][a] {
+				merged = minPathMTU(merged, l.LegMTU)
+			}
+			if merged == 0 {
+				continue
+			}
+			for _, l := range g.Edges[a][b] {
+				l.LegMTU = merged
+			}
+			for _, l := range g.Edges[b][a] {
+				l.LegMTU = merged
+			}
+		}
+	}
 }
 
 // linkCost computes the per-link cost (design: link_quality_v2 §A2/§B):
@@ -3410,6 +3520,9 @@ type dijkstraResult struct {
 	LinkNIC *LinkNIC // LinkNIC for the first hop (direct link)
 	Cost    float64  // total path cost
 	Path    []string // full hop sequence from nextHop to target (for hysteresis re-evaluation)
+	// PathMTU is the minimum declared leg MTU along the path (0 = every edge
+	// is undeclared, i.e. unconstrained).
+	PathMTU uint16
 }
 
 // dijkstra computes shortest paths from source to all other nodes.
@@ -3420,6 +3533,7 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 		nextHop string
 		linkNIC *LinkNIC // LinkNIC for the first hop (direct link)
 		path    []string // hop sequence from source's neighbor to this node
+		pathMTU uint16   // min declared leg MTU along path (0 = unconstrained)
 		visited bool
 	}
 
@@ -3469,14 +3583,17 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 				var nextHop string
 				var linkNIC *LinkNIC
 				var path []string
+				var pathMTU uint16
 				if minNode == source {
 					nextHop = toNode           // direct neighbor
 					linkNIC = bestLink.LinkNIC // direct link has LinkNIC
 					path = []string{toNode}
+					pathMTU = bestLink.LegMTU
 				} else {
 					nextHop = nodes[minNode].nextHop // inherit next hop
 					linkNIC = nodes[minNode].linkNIC // inherit first hop's LinkNIC
 					path = append(append([]string{}, nodes[minNode].path...), toNode)
+					pathMTU = minPathMTU(nodes[minNode].pathMTU, bestLink.LegMTU)
 				}
 
 				// Update if better cost, or same cost with lexicographically smaller nextHop (deterministic tie-breaking)
@@ -3485,6 +3602,7 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 					nodes[toNode].nextHop = nextHop
 					nodes[toNode].linkNIC = linkNIC
 					nodes[toNode].path = path
+					nodes[toNode].pathMTU = pathMTU
 				}
 			}
 		}
@@ -3499,11 +3617,50 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 				LinkNIC: info.linkNIC,
 				Cost:    info.cost,
 				Path:    info.path,
+				PathMTU: info.pathMTU,
 			}
 		}
 	}
 
 	return result
+}
+
+// minPathMTU combines two leg budgets where 0 means "undeclared", i.e. no
+// constraint. An undeclared edge never narrows a path.
+func minPathMTU(a, b uint16) uint16 {
+	if a == 0 {
+		return b
+	}
+	if b == 0 || a < b {
+		return a
+	}
+	return b
+}
+
+// pathMinMTU re-derives the minimum declared leg MTU of a stored hop sequence
+// against the current graph, choosing the same per-hop link as pathCost.
+// Returns 0 when every edge is undeclared.
+func pathMinMTU(source string, graph *TopologyGraph, path []string) uint16 {
+	if len(path) == 0 {
+		return 0
+	}
+	var mtu uint16
+	from := source
+	for _, to := range path {
+		links := graph.Edges[from][to]
+		if len(links) == 0 {
+			return 0
+		}
+		best := links[0]
+		for _, l := range links[1:] {
+			if l.Cost < best.Cost || (l.Cost == best.Cost && l.LocalSeq < best.LocalSeq) {
+				best = l
+			}
+		}
+		mtu = minPathMTU(mtu, best.LegMTU)
+		from = to
+	}
+	return mtu
 }
 
 // pathCost re-evaluates a stored hop sequence against the current graph,
@@ -3563,6 +3720,9 @@ func (m *MeshManager) applyHysteresis(graph *TopologyGraph, bestPaths map[string
 		if newPath.Cost >= incumbent*(1-routeHysteresis) {
 			oldPath.Cost = incumbent
 			oldPath.LinkNIC = nic
+			// The retained path may have narrowed inside the hysteresis window;
+			// re-derive its budget from the current graph just like its cost.
+			oldPath.PathMTU = pathMinMTU(m.nodeID, graph, oldPath.Path)
 			bestPaths[target] = oldPath
 		}
 	}

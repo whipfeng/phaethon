@@ -384,7 +384,6 @@ type meshAwareDialer struct {
 	underlying Dialer
 }
 
-
 func (d *meshAwareDialer) Dial(dstAddr string, dstPort int) (net.Conn, error) {
 	// v2 data path: domain vs IP handling differs
 	// - Domain: resolve locally, then dial via peer's network (no IPIP)
@@ -400,7 +399,7 @@ func (d *meshAwareDialer) Dial(dstAddr string, dstPort int) (net.Conn, error) {
 		return nil, fmt.Errorf("v2 dial: V2RouteLookup not initialized for proxy=%s", d.proxy.Name)
 	}
 
-	_, peerSubnet, ok := mesh.V2RouteLookup(d.proxy.Name)
+	_, peerSubnet, _, ok := mesh.V2RouteLookup(d.proxy.Name)
 	if !ok || peerSubnet == nil {
 		return nil, fmt.Errorf("v2 dial: peer LinkNIC not ready for proxy=%s", d.proxy.Name)
 	}

@@ -71,9 +71,17 @@ type udpLegTransport struct {
 	stateNotify   func()
 
 	legDrops uint64 // atomic: inbound/outbound datagram drops
-	// legOversize counts frames that exceed the 1500-byte path budget and will
-	// be IP-fragmented. Should stay 0 while the 1400 overlay MTU holds.
+	// legOversize counts frames that exceed this leg's datagram budget and
+	// will be IP-fragmented by the outer path. Should stay 0 once the route
+	// layer clamps inner packets to the declared budget.
 	legOversize uint64 // atomic
+
+	// declaredMTU is the underlay path MTU declared for this link (0 =
+	// undeclared, keep the 1500-byte assumption). The active side sets it from
+	// its proxy config at construction; the passive side inherits it from the
+	// peer's gossip (see SetDeclaredMTU). It only sizes the oversize
+	// diagnostic; it never truncates or reroutes.
+	declaredMTU atomic.Uint32
 
 	// legCrypto seals/opens every leg datagram with the credential of the
 	// proxy link this leg belongs to (h_tunnel/trojan password, or socks5
@@ -103,7 +111,7 @@ type legRecvResult struct {
 // configured UDP range and replies to the source address of the peer's first
 // datagram. legSecret is the credential of the proxy link carrying this
 // session (the proxy's own password; empty keeps datagrams plaintext).
-func newUDPLegTransport(base frame.FrameTransport, active bool, legSecret string, peerIP net.IP) *udpLegTransport {
+func newUDPLegTransport(base frame.FrameTransport, active bool, legSecret string, peerIP net.IP, declaredMTU uint16) *udpLegTransport {
 	t := &udpLegTransport{
 		base:   base,
 		fsm:    newUDPLegFSM(active, true, udpLegTimings{}),
@@ -114,6 +122,7 @@ func newUDPLegTransport(base frame.FrameTransport, active bool, legSecret string
 		legCh:  make(chan legRecvResult, 256),
 		closed: make(chan struct{}),
 	}
+	t.declaredMTU.Store(uint32(declaredMTU))
 	t.setLegCrypto(legSecret)
 	go t.baseReadLoop()
 	go t.tickLoop()
@@ -250,18 +259,54 @@ func (t *udpLegTransport) SendBatch(frames []frame.Frame) error {
 	return nil
 }
 
+// maxDgramBudget is the largest sealed datagram this leg may emit: a declared
+// underlay path MTU M leaves M-28 for the UDP payload (outer IP 20 + UDP 8).
+// Undeclared keeps the 1500-byte assumption. This is a diagnostic bound only.
+func (t *udpLegTransport) maxDgramBudget() int {
+	m := uint16(t.declaredMTU.Load())
+	if m == 0 {
+		return legFragmentLimit
+	}
+	b := int(m) - 28
+	if b < 576 {
+		b = 576
+	}
+	return b
+}
+
+// SetDeclaredMTU lowers the diagnostic budget to a newly learned declaration.
+// The passive side has no local proxy config, so it learns the link's declared
+// underlay MTU from the peer's gossip; the active side already set its own
+// value at construction. Taking the smaller of the two (0 = unknown, never
+// constrains) matches the undirected-link rule: a leg's underlay MTU is shared
+// by both directions, and the conservative bound is the tighter one.
+func (t *udpLegTransport) SetDeclaredMTU(m uint16) {
+	if m == 0 {
+		return
+	}
+	for {
+		cur := t.declaredMTU.Load()
+		if cur != 0 && uint32(m) >= cur {
+			return
+		}
+		if t.declaredMTU.CompareAndSwap(cur, uint32(m)) {
+			return
+		}
+	}
+}
+
 // writeLeg fire-and-forgets one frame datagram. Errors are drops by contract
 // and must never surface as session write errors (the TCP leg is the session).
 func (t *udpLegTransport) writeLeg(frameType byte, payload []byte) error {
 	dgram := t.cryptoSeal(frame.EncodeDatagram(frameType, payload))
-	if len(dgram) > legFragmentLimit {
-		// Bug indicator: the 1400-byte overlay MTU (tun.OverlayMTU) should cap
-		// frames at ~1423B. Do not switch carriers by frame size — that splits
-		// one ordered flow across UDP/TCP. Send it and let IP reassemble.
+	if limit := t.maxDgramBudget(); len(dgram) > limit {
+		// Bug indicator: the route layer should keep every frame inside the
+		// declared leg budget. Do not switch carriers by frame size — that
+		// splits one ordered flow across UDP/TCP. Send it and let IP reassemble.
 		n := atomic.AddUint64(&t.legOversize, 1)
 		if n == 1 || n%1000 == 0 {
-			util.LogModuleWarn("p2p", "[UDP-LEG] frame %dB exceeds %dB path budget (count=%d) — inner MTU invariant broken, IP will fragment",
-				len(dgram), legFragmentLimit, n)
+			util.LogModuleWarn("p2p", "[UDP-LEG] frame %dB exceeds %dB path budget (declaredMTU=%d, count=%d) — inner MTU invariant broken, IP will fragment",
+				len(dgram), limit, t.declaredMTU.Load(), n)
 		}
 	}
 	if t.active {

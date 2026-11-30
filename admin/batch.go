@@ -361,11 +361,17 @@ func (s *AdminServer) apiPackagesNetwork(w http.ResponseWriter, r *http.Request)
 	if s.peerLister != nil && s.meshHTTPClient != nil {
 		var wg sync.WaitGroup
 		var mu sync.Mutex
+		seenPeer := map[string]bool{}
 		for _, peer := range s.peerLister() {
+			if seenPeer[peer.NodeID] {
+				continue
+			}
+			seenPeer[peer.NodeID] = true
 			wg.Add(1)
 			go func(nodeID string) {
 				defer wg.Done()
 				entry := nodeInventory{Node: nodeID}
+				var pkgs []*db.PackageMeta
 				url := fmt.Sprintf("https://%s/api/packages", mesh.NodeDomain(nodeID))
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
@@ -383,12 +389,19 @@ func (s *AdminServer) apiPackagesNetwork(w http.ResponseWriter, r *http.Request)
 				} else {
 					defer resp.Body.Close()
 					if resp.StatusCode == http.StatusOK {
-						var pkgs []*db.PackageMeta
-						if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&pkgs); err == nil {
+						// 兼容两种返回形态：v132+ 为 {"packages":[...]}，数组形态为兜底
+						var wrapped struct {
+							Packages []*db.PackageMeta `json:"packages"`
+						}
+						raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+						if rerr == nil && json.Unmarshal(raw, &wrapped) == nil && wrapped.Packages != nil {
+							entry.Reachable = true
+							entry.Packages = wrapped.Packages
+						} else if rerr == nil && json.Unmarshal(raw, &pkgs) == nil && pkgs != nil {
 							entry.Reachable = true
 							entry.Packages = pkgs
 						} else {
-							entry.Error = "decode: " + err.Error()
+							entry.Error = "decode packages list failed"
 						}
 					} else {
 						entry.Error = fmt.Sprintf("status %d", resp.StatusCode)

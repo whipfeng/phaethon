@@ -808,7 +808,7 @@ func main() {
 	}
 	defer releaseInstanceLock()
 
-	dbPath := resolveArtifactPath(dataDir, appDBFile, legacyDBFile)
+	dbPath := filepath.Join(dataDir, util.AppFileBase()+".db")
 
 	// Open database
 	if err := db.Init(dbPath); err != nil {
@@ -835,7 +835,7 @@ func main() {
 	db.InitVersionNotifier()
 
 	// Setup rotating log file (10MB max) before init so first-run actions are persisted
-	logPath := resolveArtifactPath(filepath.Join(dataDir, "logs"), appLogFile, legacyLogFile)
+	logPath := filepath.Join(dataDir, "logs", util.AppFileBase()+".log")
 	_ = os.MkdirAll(filepath.Join(dataDir, "logs"), 0755)
 	if err := util.SetupLogFile(logPath, 1024); err != nil {
 		util.LogModuleError("system", "setup log file failed, logging to stderr only: %v", err)
@@ -1194,7 +1194,7 @@ func prepareFirstRun(workDir string) error {
 	}
 	defer release()
 
-	dbPath := resolveArtifactPath(dir, appDBFile, legacyDBFile)
+	dbPath := filepath.Join(dir, util.AppFileBase()+".db")
 	if err := db.Init(dbPath); err != nil {
 		return fmt.Errorf("初始化数据库失败: %w", err)
 	}
@@ -1228,32 +1228,6 @@ func prepareFirstRun(workDir string) error {
 	}
 	util.LogModuleWarn("main", "默认初始化完成：Admin 监听 0.0.0.0:39999，认证已强制开启；初始凭据见 data/state/initial-admin-password，首次登录后请立即修改")
 	return nil
-}
-
-// Neutral on-disk artifact names. Sensitive deployments rename the binary and
-// these files, so nothing on disk carries the product name. Legacy phaethon-
-// named files are used in place when present: auto-renaming would strand a
-// rollback to a pre-rename binary with a missing DB (first-run wizard).
-const (
-	appDBFile             = "app.db"
-	appLogFile            = "app.log"
-	appWatchdogLogFile    = "app-watchdog.log"
-	legacyDBFile          = "phaethon.db"
-	legacyLogFile         = "phaethon.log"
-	legacyWatchdogLogFile = "phaethon-watchdog.log"
-)
-
-// resolveArtifactPath picks the on-disk path for a data/log artifact: the
-// neutral name when it exists, else the legacy name when it exists (used in
-// place), else the neutral name for creation.
-func resolveArtifactPath(dir, newName, legacyName string) string {
-	if _, err := os.Stat(filepath.Join(dir, newName)); err == nil {
-		return filepath.Join(dir, newName)
-	}
-	if _, err := os.Stat(filepath.Join(dir, legacyName)); err == nil {
-		return filepath.Join(dir, legacyName)
-	}
-	return filepath.Join(dir, newName)
 }
 
 // runWatchdogMode is the watchdog entry point. Its job is deliberately small:
@@ -1295,7 +1269,7 @@ func runWatchdogMode() {
 	}
 	logsDir := filepath.Join(workDir, "data", "logs")
 	_ = os.MkdirAll(logsDir, 0755)
-	watchdogLogPath := resolveArtifactPath(logsDir, appWatchdogLogFile, legacyWatchdogLogFile)
+	watchdogLogPath := filepath.Join(logsDir, util.AppFileBase()+"-watchdog.log")
 	if err := util.SetupLogFile(watchdogLogPath, 1024); err != nil {
 		fmt.Fprintf(os.Stderr, "watchdog: setup log file failed, logging to stderr only: %v\n", err)
 	} else {

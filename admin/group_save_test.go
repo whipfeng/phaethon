@@ -47,6 +47,16 @@ func TestGroupSaveKeepsManualMembers(t *testing.T) {
 	if len(g.ManualProxies) != 1 || g.ManualProxies[0] != "proxy-a" {
 		t.Fatalf("ManualProxies after save = %v, want [proxy-a] (save wiped members)", g.ManualProxies)
 	}
+
+	// active-member 选择（2026-11-30 第二个症状：GetProxyGroup 无 resolver 时
+	// GetMembers 恒空，任何成员都报 "member not found in group"）
+	req2 := httptest.NewRequest(http.MethodPost, "/api/groups/Company/active-member",
+		strings.NewReader(`{"name":"proxy-a","source":"manual"}`))
+	rec2 := httptest.NewRecorder()
+	s.apiGroupActions(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("active-member status = %d, body=%s", rec2.Code, rec2.Body.String())
+	}
 }
 
 func boolPtr(b bool) *bool { return &b }

@@ -112,6 +112,10 @@
                 <input type="text" id="activate-pkg-label" readonly>
             </div>
             <div class="form-group">
+                <label>各平台工件覆盖（目标激活的是它自己平台的同版本包；某平台无工件时其目标预检会投 no）</label>
+                <div id="activate-coverage" style="font-size:0.9rem;"></div>
+            </div>
+            <div class="form-group">
                 <label>波次（先边缘后核心；每波一个重启批次，竖线分隔）</label>
                 <input type="text" id="activate-waves" placeholder="desk-b,desk-c | jf,edge-c | qg">
                 <small class="form-help" style="display:block;margin-top:0.35rem;color:var(--text-secondary);">P1 预检有否决票时整批暂停待裁决；波内并行、波间串行。</small>
@@ -534,12 +538,18 @@
                     const v = verMap[ver];
                     const plats = Object.keys(v.perPlatform).map(pk =>
                         `<div style="margin-left:0.75rem;"><span class="text-muted">${pk}:</span> ${v.perPlatform[pk].map(h => `<span class="tag">✓ ${h}</span>`).join(' ')}</div>`).join('');
+                    // 缺失节点分两组展示：已授权（可拉取）与未授权（合并一行，不占位）
+                    const pullable = v.missing.filter(m => this.hasToken(m));
+                    const unauth = v.missing.filter(m => !this.hasToken(m));
+                    const pullLine = pullable.length ? pullable.map(m => `<span class="tag">○ ${m}</span>`).join(' ') : '—';
+                    const unauthLine = unauth.length ? `<div style="margin-left:0.75rem;"><span class="text-muted">⚠ 未授权（先录入凭据）:</span> <span class="text-muted">${unauth.join('、')}</span></div>` : '';
                     return `<div style="margin-bottom:0.75rem; padding-bottom:0.5rem; border-bottom:1px solid var(--border-color, #ddd);">
                         <strong>${ver}</strong>
                         ${plats || ''}
-                        <div style="margin-top:0.3rem;"><span class="text-muted">缺失:</span> ${v.missing.map(m => `<span class="tag" style="${this.hasToken(m) ? '' : 'opacity:0.5;'}">${m}${this.hasToken(m) ? '' : ' ⚠未授权'}</span>`).join(' ') || '—'}</div>
+                        <div style="margin-top:0.3rem;"><span class="text-muted">缺失(可拉取):</span> ${pullLine}</div>
+                        ${unauthLine}
                         <div style="margin-top:0.4rem;">
-                            <button class="btn btn-sm btn-outline" onclick="BatchOps.openPullModal('${ver}')" ${v.missing.length === 0 ? 'disabled' : ''}>批量拉取缺失节点</button>
+                            <button class="btn btn-sm btn-outline" onclick="BatchOps.openPullModal('${ver}')" ${pullable.length === 0 ? 'disabled' : ''}>批量拉取缺失节点</button>
                             <button class="btn btn-sm btn-danger" onclick="BatchOps.openActivateModal('${ver}')" ${v.holders.length === 0 ? 'disabled' : ''}>批量激活此版本</button>
                         </div>
                     </div>`;
@@ -553,8 +563,12 @@
             this.pullCtx = {version: version};
             document.getElementById('pull-pkg-label').value = version;
             document.getElementById('pull-source').innerHTML = v.holders.map(h => `<option value="${h}">${h}</option>`).join('');
-            document.getElementById('pull-targets').innerHTML = v.missing.map(m =>
-                `<label style="display:block; margin:0.2rem 0;"><input type="checkbox" class="pull-target" value="${m}" ${this.hasToken(m) ? 'checked' : 'disabled'}> ${m}${this.hasToken(m) ? '' : '（未授权，先录入凭据）'}</label>`).join('');
+            const pullable = v.missing.filter(m => this.hasToken(m));
+            const unauth = v.missing.filter(m => !this.hasToken(m));
+            document.getElementById('pull-targets').innerHTML =
+                (pullable.length ? pullable.map(m =>
+                    `<label style="display:block; margin:0.2rem 0;"><input type="checkbox" class="pull-target" value="${m}" checked> ${m}</label>`).join('') : '<span class="text-muted">无可拉取目标。</span>')
+                + (unauth.length ? `<div class="text-muted" style="margin-top:0.4rem;">未授权（不参与）: ${unauth.join('、')}</div>` : '');
             document.getElementById('batch-pull-modal').classList.remove('hidden');
         },
 
@@ -562,7 +576,12 @@
             const v = this.verMap[version];
             if (!v) return;
             document.getElementById('activate-pkg-label').value = version;
-            // 默认波次：已持有该版本的节点一个波（它们拉取过才能激活）；操作员可改为先边缘后核心的多波
+            // 平台覆盖提示：目标激活的是它自己平台的同版本包——
+            // 某平台无工件时，该平台的目标预检会投 no（先补拉/补源）
+            const cover = Object.keys(v.perPlatform).map(pk =>
+                `<div><span class="text-muted">${pk}:</span> ${v.perPlatform[pk].map(h => h).join('、')}</div>`).join('');
+            document.getElementById('activate-coverage').innerHTML = cover || '<span class="text-muted">无持有记录。</span>';
+            // 默认波次：已持有该版本的节点一个波；操作员可改为先边缘后核心的多波
             document.getElementById('activate-waves').value = v.holders.join(',');
             document.getElementById('batch-activate-modal').classList.remove('hidden');
         },

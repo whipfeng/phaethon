@@ -255,8 +255,9 @@ func (n *Netstack) SetMeshManager(meshMgr *MeshManager) {
 
 // V2RouteLookup resolves a proxy name to its peer's LinkNIC ID and subnet.
 // Injected by main at startup to avoid mesh→p2p circular import.
-// Returns (linkNICID, peerSubnet, true) on success, (0, nil, false) if not found.
-var V2RouteLookup func(proxyName string) (linkNICID tcpip.NICID, peerSubnet *net.IPNet, ok bool)
+// Returns (linkNICID, peerSubnet, legMTU, true) on success, (0, nil, 0, false)
+// if not found.
+var V2RouteLookup func(proxyName string) (linkNICID tcpip.NICID, peerSubnet *net.IPNet, legMTU uint16, ok bool)
 
 // CreateV2RouteFunc creates a per-endpoint route callback for v2 proxy connections.
 // The returned function produces a stack.RouteDecision matching the existing
@@ -279,7 +280,7 @@ func CreateV2RouteFunc(proxyName string) func() stack.RouteDecision {
 		if V2RouteLookup == nil {
 			return fail("[V2-ROUTE] V2RouteLookup not initialized for proxy=%s", proxyName)
 		}
-		linkNICID, peerSubnet, ok := V2RouteLookup(proxyName)
+		linkNICID, peerSubnet, legMTU, ok := V2RouteLookup(proxyName)
 		if !ok || peerSubnet == nil {
 			return fail("[V2-ROUTE] lookup failed for proxy=%s ok=%v peerSubnet=%v", proxyName, ok, peerSubnet)
 		}
@@ -287,11 +288,12 @@ func CreateV2RouteFunc(proxyName string) func() stack.RouteDecision {
 			return fail("[V2-ROUTE] invalid linkNICID=0 for proxy=%s", proxyName)
 		}
 		eip := CalculateEIP(peerSubnet)
-		util.LogModuleInfo("netstack", "[V2-ROUTE] proxy=%s linkNICID=%d peerSubnet=%s eip=%s", proxyName, linkNICID, peerSubnet, eip)
+		util.LogModuleInfo("netstack", "[V2-ROUTE] proxy=%s linkNICID=%d peerSubnet=%s eip=%s legMTU=%d", proxyName, linkNICID, peerSubnet, eip, legMTU)
 		return stack.RouteDecision{
 			EgressNIC: linkNICID,
 			EgressEIP: tcpip.AddrFrom4Slice(eip),
 			NeedIPIP:  true,
+			InnerMTU:  InnerBudgetForPath(legMTU),
 			Cacheable: true,
 		}
 	}
@@ -308,6 +310,9 @@ func (n *Netstack) CreateLinkNIC(sender PeerSender, nodeID string, peerSubnet *n
 
 	nicID := tcpip.NICID(n.linkNextNICID.Add(1))
 	linkNIC := NewLinkNIC(nicID, sender, nodeID, peerSubnet)
+	if sender != nil {
+		linkNIC.SetLegMTU(sender.GetLegMTU())
+	}
 
 	if err := n.ns.CreateNIC(nicID, linkNIC); err != nil {
 		return nil, fmt.Errorf("failed to create NIC %d: %v", nicID, err)
@@ -488,13 +493,13 @@ func (n *Netstack) selectRouteFunc(meshMgr *MeshManager) SelectRouteFunc {
 					util.LogModuleDebug("route", "[SELECT-ROUTE] dst=%s branch=local_mesh prefix=%s target=%s (local node)", dst, route.Prefix, targetNodeID)
 					return SelectRouteResult{LocalStack: true, TargetNodeID: targetNodeID}, true
 				}
-				nextHopID, linkNIC := meshMgr.NextHopLink(targetNodeID)
+				nextHopID, linkNIC, pathMTU := meshMgr.nextHopLinkBudget(targetNodeID)
 				if nextHopID == "" || linkNIC == nil || linkNIC.nicID == 0 {
 					util.LogModuleDebug("route", "[SELECT-ROUTE] dst=%s prefix=%s target=%s no_nexthop_link", dst, route.Prefix, targetNodeID)
 					continue
 				}
-				util.LogModuleDebug("route", "[SELECT-ROUTE] dst=%s branch=mesh prefix=%s target=%s nextHop=%s linkNIC=%d", dst, route.Prefix, targetNodeID, nextHopID, linkNIC.nicID)
-				return SelectRouteResult{LinkNIC: linkNIC.nicID, TargetNodeID: targetNodeID}, true
+				util.LogModuleDebug("route", "[SELECT-ROUTE] dst=%s branch=mesh prefix=%s target=%s nextHop=%s linkNIC=%d pathMTU=%d", dst, route.Prefix, targetNodeID, nextHopID, linkNIC.nicID, pathMTU)
+				return SelectRouteResult{LinkNIC: linkNIC.nicID, TargetNodeID: targetNodeID, LegMTU: pathMTU}, true
 			}
 
 			// Branch 3: non-mesh advertised prefix → IPIP to egress EIP over
@@ -514,7 +519,7 @@ func (n *Netstack) selectRouteFunc(meshMgr *MeshManager) SelectRouteFunc {
 
 			// The frame-level decap at the peer matches on outer dst == its
 			// local EIP (design §2.4). Use Dijkstra result directly (LinkNIC).
-			nextHopID, linkNIC := meshMgr.NextHopLink(targetNodeID)
+			nextHopID, linkNIC, pathMTU := meshMgr.nextHopLinkBudget(targetNodeID)
 			if nextHopID == "" || linkNIC == nil || linkNIC.nicID == 0 {
 				util.LogModuleDebug("route", "[SELECT-ROUTE] dst=%s prefix=%s target=%s no_nexthop_link_ipip", dst, route.Prefix, targetNodeID)
 				continue
@@ -524,12 +529,13 @@ func (n *Netstack) selectRouteFunc(meshMgr *MeshManager) SelectRouteFunc {
 				util.LogModuleDebug("route", "[SELECT-ROUTE] dst=%s prefix=%s target=%s no_eip", dst, route.Prefix, targetNodeID)
 				continue
 			}
-			util.LogModuleDebug("route", "[SELECT-ROUTE] dst=%s branch=ipip prefix=%s target=%s nextHop=%s linkNIC=%d egressEIP=%s", dst, route.Prefix, targetNodeID, nextHopID, linkNIC.nicID, targetEIP)
+			util.LogModuleDebug("route", "[SELECT-ROUTE] dst=%s branch=ipip prefix=%s target=%s nextHop=%s linkNIC=%d egressEIP=%s pathMTU=%d", dst, route.Prefix, targetNodeID, nextHopID, linkNIC.nicID, targetEIP, pathMTU)
 			return SelectRouteResult{
 				LinkNIC:      linkNIC.nicID,
 				EgressEIP:    targetEIP,
 				NeedIPIP:     true,
 				TargetNodeID: targetNodeID,
+				LegMTU:       pathMTU,
 			}, true
 		}
 		util.LogModuleDebug("route", "[SELECT-ROUTE] dst=%s no_match", dst)
@@ -802,6 +808,26 @@ func (n *Netstack) Stop() error {
 // source of truth for the TUN adapter MTU (tun.OverlayMTU) and the IPIP route
 // MTU, so the stack derives MSS and fragments oversize packets natively.
 const InnerMTU = 1400
+
+// legWireOverhead is the worst-case overhead between an inner IP packet and
+// the underlay path: frame 3B + AEAD 40B + outer IP/UDP 28B + IPIP 20B. The
+// IPIP term is included unconditionally so a path that mixes mesh and IPIP
+// traffic never under-budgets.
+const legWireOverhead = 91
+
+// InnerBudgetForPath converts an underlay path MTU into the overlay inner
+// packet budget. Undeclared (0) or wide (>=1492) paths keep InnerMTU, so their
+// behaviour is bit-identical to today.
+func InnerBudgetForPath(m uint16) uint32 {
+	if m == 0 || m >= 1492 {
+		return InnerMTU
+	}
+	b := int(m) - legWireOverhead
+	if b < 576 {
+		b = 576
+	}
+	return uint32(b)
+}
 
 func (n *Netstack) initStack() error {
 	// NIC 1: TUN adapter (channel endpoint). Link MTU 1600 is kept for IPIP

@@ -54,6 +54,7 @@ func (*mockPeerSender) GetLocalSeq() uint16     { return 0 }
 func (*mockPeerSender) GetRemoteSeq() uint16    { return 0 }
 func (*mockPeerSender) GetFriendlyName() string { return "" }
 func (*mockPeerSender) GetLinkNIC() *LinkNIC    { return nil }
+func (*mockPeerSender) GetLegMTU() uint16       { return 0 }
 func (*mockPeerSender) HasProxy() bool          { return false }
 
 func TestHTunnelEndpointWritePackets(t *testing.T) {

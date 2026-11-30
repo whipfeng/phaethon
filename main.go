@@ -267,7 +267,7 @@ func run(prev *activeResources) (*activeResources, error) {
 	util.LogModuleInfo("system", "P2PManager initialized (version=%s, platform=%s/%s)", Version, Platform, Arch)
 
 	// Inject v2 route lookup: mesh → p2p bridge to avoid circular import
-	mesh.V2RouteLookup = func(proxyName string) (tcpip.NICID, *net.IPNet, bool) {
+	mesh.V2RouteLookup = func(proxyName string) (tcpip.NICID, *net.IPNet, uint16, bool) {
 		return p2p.LookupProxyPeerRoute(proxyName)
 	}
 

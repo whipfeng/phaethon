@@ -25,6 +25,11 @@ type LinkNIC struct {
 	peerNodeID string     // Target node ID (for logging only)
 	peerSubnet *net.IPNet // Peer's subnet for routing
 	mtu        uint32
+	// legMTU is the operator-declared underlay path MTU of this link's
+	// outbound direction (0 = undeclared), captured at creation. LegMTU()
+	// prefers the live sender value so an admin path-mtu change takes effect
+	// on the next recompute without recreating the link.
+	legMTU uint16
 
 	// dispMu guards dispatcher: RemoveNIC calls Attach(nil) concurrently
 	// with inbound delivery.
@@ -154,6 +159,21 @@ func (l *LinkNIC) PeerSubnet() *net.IPNet {
 // SetMTU implements stack.NetworkLinkEndpoint.SetMTU.
 func (l *LinkNIC) SetMTU(mtu uint32) {
 	l.mtu = mtu
+}
+
+// SetLegMTU records the declared underlay path MTU for this link (0 = none).
+func (l *LinkNIC) SetLegMTU(m uint16) {
+	l.legMTU = m
+}
+
+// LegMTU returns the declared underlay path MTU for this link (0 = undeclared).
+// When a sender is attached its live proxy config wins, so clearing or editing
+// path-mtu at runtime is reflected without a link teardown.
+func (l *LinkNIC) LegMTU() uint16 {
+	if l.sender != nil {
+		return l.sender.GetLegMTU()
+	}
+	return l.legMTU
 }
 
 // Capabilities implements stack.LinkEndpoint.Capabilities.

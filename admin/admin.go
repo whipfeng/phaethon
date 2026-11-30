@@ -2842,10 +2842,11 @@ func (s *AdminServer) apiUpdateProxyOptions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var body struct {
-		UDP    *bool `json:"udp"`
-		P2P    *bool `json:"p2p"`
-		P2PUDP *bool `json:"p2p-udp"`
-		V2     *bool `json:"v2"`
+		UDP     *bool `json:"udp"`
+		P2P     *bool `json:"p2p"`
+		P2PUDP  *bool `json:"p2p-udp"`
+		V2      *bool `json:"v2"`
+		PathMTU *int  `json:"path-mtu"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		httpError(w, "decode fail", http.StatusBadRequest)
@@ -2870,6 +2871,18 @@ func (s *AdminServer) apiUpdateProxyOptions(w http.ResponseWriter, r *http.Reque
 	}
 	if body.V2 != nil {
 		p.V2 = *body.V2
+	}
+	if body.PathMTU != nil {
+		if *body.PathMTU != 0 && (*body.PathMTU < 576 || *body.PathMTU > 1500) {
+			httpError(w, "path-mtu must be 0 (undeclared) or within [576,1500]", http.StatusBadRequest)
+			return
+		}
+		if *body.PathMTU == 0 {
+			p.PathMTU = nil
+		} else {
+			v := *body.PathMTU
+			p.PathMTU = &v
+		}
 	}
 	if err := db.PutProxy(p); err != nil {
 		httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
@@ -6356,6 +6369,7 @@ func proxySummary(p *config.Proxy) map[string]interface{} {
 		// parent switch is off and there is a single source of truth.
 		"p2p-udp":                p.IsP2PUDPSet(),
 		"v2":                     p.V2,
+		"path-mtu":               p.PathMTUValue(),
 		"carrier":                dialer.HTCarrierLabel(p),
 		"via":                    p.ViaProxy,
 		"skip-cert-verify":       p.SkipCertVerify,

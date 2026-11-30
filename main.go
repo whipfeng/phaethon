@@ -808,7 +808,7 @@ func main() {
 	}
 	defer releaseInstanceLock()
 
-	dbPath := filepath.Join(dataDir, "phaethon.db")
+	dbPath := filepath.Join(dataDir, appFileBase()+".db")
 
 	// Open database
 	if err := db.Init(dbPath); err != nil {
@@ -835,7 +835,7 @@ func main() {
 	db.InitVersionNotifier()
 
 	// Setup rotating log file (10MB max) before init so first-run actions are persisted
-	logPath := filepath.Join(dataDir, "logs", "phaethon.log")
+	logPath := filepath.Join(dataDir, "logs", appFileBase()+".log")
 	_ = os.MkdirAll(filepath.Join(dataDir, "logs"), 0755)
 	if err := util.SetupLogFile(logPath, 1024); err != nil {
 		util.LogModuleError("system", "setup log file failed, logging to stderr only: %v", err)
@@ -1194,7 +1194,7 @@ func prepareFirstRun(workDir string) error {
 	}
 	defer release()
 
-	dbPath := filepath.Join(dir, "phaethon.db")
+	dbPath := filepath.Join(dir, appFileBase()+".db")
 	if err := db.Init(dbPath); err != nil {
 		return fmt.Errorf("初始化数据库失败: %w", err)
 	}
@@ -1228,6 +1228,18 @@ func prepareFirstRun(workDir string) error {
 	}
 	util.LogModuleWarn("main", "默认初始化完成：Admin 监听 0.0.0.0:39999，认证已强制开启；初始凭据见 data/state/initial-admin-password，首次登录后请立即修改")
 	return nil
+}
+
+// appFileBase returns the running binary's base name without the .exe suffix.
+// DB and log filenames derive from it, so a deployment can rename the binary
+// (e.g. sensitive environments) without code changes. Falls back to the
+// historical name when the executable path cannot be determined.
+func appFileBase() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "phaethon"
+	}
+	return strings.TrimSuffix(filepath.Base(exe), ".exe")
 }
 
 // runWatchdogMode is the watchdog entry point. Its job is deliberately small:
@@ -1272,7 +1284,7 @@ func runWatchdogMode() {
 	}
 	logsDir := filepath.Join(workDir, "data", "logs")
 	_ = os.MkdirAll(logsDir, 0755)
-	watchdogLogPath := filepath.Join(logsDir, "phaethon-watchdog.log")
+	watchdogLogPath := filepath.Join(logsDir, appFileBase()+"-watchdog.log")
 	if err := util.SetupLogFile(watchdogLogPath, 1024); err != nil {
 		fmt.Fprintf(os.Stderr, "watchdog: setup log file failed, logging to stderr only: %v\n", err)
 	} else {

@@ -465,6 +465,7 @@ func (s *AdminServer) apiBatchPull(w http.ResponseWriter, r *http.Request) {
 		Arch:      body.Arch,
 		Source:    body.Source,
 		Phase:     db.BatchPhasePreparing,
+		CreatedAt: time.Now(),
 	}
 	for _, t := range body.Targets {
 		job.Targets = append(job.Targets, db.BatchTarget{Node: t, State: db.BatchTargetPending})
@@ -562,6 +563,7 @@ func (s *AdminServer) apiBatchActivate(w http.ResponseWriter, r *http.Request) {
 		Arch:      body.Arch,
 		Waves:     body.Waves,
 		Phase:     db.BatchPhasePreparing,
+		CreatedAt: time.Now(),
 	}
 	seen := map[string]bool{}
 	for wi, wave := range body.Waves {

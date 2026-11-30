@@ -670,7 +670,7 @@ func (s *AdminServer) apiPackageReceive(w http.ResponseWriter, r *http.Request) 
 
 	info := &db.PackageMeta{
 		ID:             id,
-		Filename:       fmt.Sprintf("phaethon-%s.pkg", meta.Version),
+		Filename:       fmt.Sprintf("%s-%s.pkg", util.AppFileBase(), meta.Version),
 		Size:           size,
 		UploadedAt:     time.Now(),
 		SignatureValid: true,

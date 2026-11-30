@@ -808,7 +808,7 @@ func main() {
 	}
 	defer releaseInstanceLock()
 
-	dbPath := filepath.Join(dataDir, appFileBase()+".db")
+	dbPath := resolveArtifactPath(dataDir, appDBFile, legacyDBFile)
 
 	// Open database
 	if err := db.Init(dbPath); err != nil {
@@ -835,7 +835,7 @@ func main() {
 	db.InitVersionNotifier()
 
 	// Setup rotating log file (10MB max) before init so first-run actions are persisted
-	logPath := filepath.Join(dataDir, "logs", appFileBase()+".log")
+	logPath := resolveArtifactPath(filepath.Join(dataDir, "logs"), appLogFile, legacyLogFile)
 	_ = os.MkdirAll(filepath.Join(dataDir, "logs"), 0755)
 	if err := util.SetupLogFile(logPath, 1024); err != nil {
 		util.LogModuleError("system", "setup log file failed, logging to stderr only: %v", err)
@@ -1194,7 +1194,7 @@ func prepareFirstRun(workDir string) error {
 	}
 	defer release()
 
-	dbPath := filepath.Join(dir, appFileBase()+".db")
+	dbPath := resolveArtifactPath(dir, appDBFile, legacyDBFile)
 	if err := db.Init(dbPath); err != nil {
 		return fmt.Errorf("初始化数据库失败: %w", err)
 	}
@@ -1230,16 +1230,30 @@ func prepareFirstRun(workDir string) error {
 	return nil
 }
 
-// appFileBase returns the running binary's base name without the .exe suffix.
-// DB and log filenames derive from it, so a deployment can rename the binary
-// (e.g. sensitive environments) without code changes. Falls back to the
-// historical name when the executable path cannot be determined.
-func appFileBase() string {
-	exe, err := os.Executable()
-	if err != nil {
-		return "phaethon"
+// Neutral on-disk artifact names. Sensitive deployments rename the binary and
+// these files, so nothing on disk carries the product name. Legacy phaethon-
+// named files are used in place when present: auto-renaming would strand a
+// rollback to a pre-rename binary with a missing DB (first-run wizard).
+const (
+	appDBFile              = "app.db"
+	appLogFile             = "app.log"
+	appWatchdogLogFile     = "app-watchdog.log"
+	legacyDBFile           = "phaethon.db"
+	legacyLogFile          = "phaethon.log"
+	legacyWatchdogLogFile  = "phaethon-watchdog.log"
+)
+
+// resolveArtifactPath picks the on-disk path for a data/log artifact: the
+// neutral name when it exists, else the legacy name when it exists (used in
+// place), else the neutral name for creation.
+func resolveArtifactPath(dir, newName, legacyName string) string {
+	if _, err := os.Stat(filepath.Join(dir, newName)); err == nil {
+		return filepath.Join(dir, newName)
 	}
-	return strings.TrimSuffix(filepath.Base(exe), ".exe")
+	if _, err := os.Stat(filepath.Join(dir, legacyName)); err == nil {
+		return filepath.Join(dir, legacyName)
+	}
+	return filepath.Join(dir, newName)
 }
 
 // runWatchdogMode is the watchdog entry point. Its job is deliberately small:
@@ -1284,7 +1298,7 @@ func runWatchdogMode() {
 	}
 	logsDir := filepath.Join(workDir, "data", "logs")
 	_ = os.MkdirAll(logsDir, 0755)
-	watchdogLogPath := filepath.Join(logsDir, appFileBase()+"-watchdog.log")
+	watchdogLogPath := resolveArtifactPath(logsDir, appWatchdogLogFile, legacyWatchdogLogFile)
 	if err := util.SetupLogFile(watchdogLogPath, 1024); err != nil {
 		fmt.Fprintf(os.Stderr, "watchdog: setup log file failed, logging to stderr only: %v\n", err)
 	} else {

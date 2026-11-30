@@ -19,6 +19,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"phaethon/config"
+	"phaethon/db"
 	"phaethon/dialer"
 	"phaethon/mesh"
 	"phaethon/util"
@@ -388,7 +389,17 @@ func (s *peerSender) GetFriendlyName() string {
 // (0 = undeclared). Only the active side owns a proxy config; passive links
 // inherit no declaration and keep the 1400 overlay budget.
 func (s *peerSender) GetLegMTU() uint16 {
-	if s.peer == nil || s.peer.proxy == nil {
+	if s.peer == nil {
+		return 0
+	}
+	// 优先读实时配置：path-mtu 的运行时生效不依赖会话重建
+	// （peer.proxy 是建 peer 时的快照，PATCH path-mtu 后快照不会更新）。
+	if s.peer.ProxyName != "" {
+		if p, err := db.GetProxy(s.peer.ProxyName); err == nil && p != nil {
+			return uint16(p.PathMTUValue())
+		}
+	}
+	if s.peer.proxy == nil {
 		return 0
 	}
 	return uint16(s.peer.proxy.PathMTUValue())

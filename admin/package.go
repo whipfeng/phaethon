@@ -695,6 +695,7 @@ func (s *AdminServer) apiPackageReceive(w http.ResponseWriter, r *http.Request) 
 
 	// Received packages stay pending: no automatic upgrade and no automatic
 	// forwarding. An administrator decides whether to activate or distribute.
+	db.BumpRuntimeVersion("packages")
 	w.WriteHeader(http.StatusOK)
 }
 

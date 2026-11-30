@@ -382,6 +382,7 @@
     // ===== 批量包操作（拉式分发：节点自主拉取，激活本地显式） =====
     const BatchOps = {
         inv: null,
+        currentJobId: null,
 
         async loadTokens() {
             try {
@@ -510,6 +511,7 @@
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok) throw new Error(data.error || ('status ' + res.status));
                 showToast('Job 已创建: ' + data.id, 'success');
+                this.currentJobId = data.id;
                 this.pollJob(data.id);
             } catch (e) { showToast('Error: ' + e.message, 'error'); }
         },
@@ -539,14 +541,14 @@
             try {
                 const res = await fetchWithTimeout(`./api/batch/${encodeURIComponent(jobId)}/commit`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({targets: targets})});
                 if (!res.ok) throw new Error(await res.text());
-                this.pollJob(jobId);
+                this.currentJobId = jobId;
             } catch (e) { showToast('Error: ' + e.message, 'error'); }
         },
 
         async abortJob(jobId) {
             try {
                 await fetchWithTimeout(`./api/batch/${encodeURIComponent(jobId)}/abort`, {method: 'POST'});
-                this.pollJob(jobId);
+                this.currentJobId = jobId;
             } catch (e) { showToast('Error: ' + e.message, 'error'); }
         },
 
@@ -558,12 +560,34 @@
             try {
                 const res = await fetchWithTimeout(`./api/batch/${encodeURIComponent(jobId)}/retry`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({targets: targets})});
                 if (!res.ok) throw new Error(await res.text());
-                this.pollJob(jobId);
+                this.currentJobId = jobId;
             } catch (e) { showToast('Error: ' + e.message, 'error'); }
         },
 
         init() {
             this.loadTokens();
+            // 批量 Job 进度走控制台统一的版本号通知体系（SSE 推送 batch topic，
+            // 断线时 app.js 自动回退轮询 /api/versions）——替代私有轮询循环。
+            if (typeof onPageBusinessVersion === 'function') {
+                onPageBusinessVersion('batch', () => {
+                    if (this.currentJobId) this.refreshJobOnce(this.currentJobId);
+                }, 'batch-jobs');
+            }
+        },
+
+        async refreshJobOnce(jobId) {
+            try {
+                const res = await fetchWithTimeout('./api/batch/' + encodeURIComponent(jobId));
+                if (!res.ok) return;
+                const job = await res.json();
+                const rows = (job.targets || []).map(t => `<tr><td>${t.node}</td><td>${t.state}</td><td>${t.reason || ''}</td></tr>`).join('');
+                const actions = job.phase === 'blocked'
+                    ? `<button class="btn btn-sm btn-primary" onclick="BatchOps.commitBlocked('${job.id}')">按子集继续</button> <button class="btn btn-sm btn-outline" onclick="BatchOps.abortJob('${job.id}')">中止</button>`
+                    : ((job.phase === 'partial') ? `<button class="btn btn-sm btn-outline" onclick="BatchOps.retryFailed('${job.id}')">重试失败节点</button>` : '');
+                const el = document.getElementById('batch-job-progress');
+                if (el) el.innerHTML = `<p>Job ${job.id} — 阶段: <strong>${job.phase}</strong></p>
+                    <table><thead><tr><th>节点</th><th>状态</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table>${actions}`;
+            } catch (e) { /* 下一轮版本变化再试 */ }
         },
     };
     window.BatchOps = BatchOps;

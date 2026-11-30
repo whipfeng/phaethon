@@ -71,16 +71,18 @@ func (s *AdminServer) authedRequest(ctx context.Context, method, url string, bod
 	return req, node, nil
 }
 
-// saveBatchJob 落库（持锁）。
+// saveBatchJob 落库（持锁）并 bump batch topic。
 func saveBatchJob(job *db.BatchJob) {
 	batchJobsMu.Lock()
 	defer batchJobsMu.Unlock()
 	if err := db.PutBatchJob(job); err != nil {
 		util.LogModuleError("admin", "batch job %s save failed: %v", job.ID, err)
 	}
+	db.BumpRuntimeVersion("batch")
 }
 
-// setBatchTarget 带锁更新目标子状态并落库。
+// setBatchTarget 带锁更新目标子状态并落库，同时 bump batch topic
+// （控制台经 SSE 收到版本变化后重拉 Job 进度）。
 func setBatchTarget(job *db.BatchJob, node, state, reason string) {
 	batchJobsMu.Lock()
 	defer batchJobsMu.Unlock()
@@ -88,6 +90,7 @@ func setBatchTarget(job *db.BatchJob, node, state, reason string) {
 	if err := db.PutBatchJob(job); err != nil {
 		util.LogModuleError("admin", "batch job %s target %s save failed: %v", job.ID, node, err)
 	}
+	db.BumpRuntimeVersion("batch")
 }
 
 func loadBatchJob(id string) (*db.BatchJob, error) {
@@ -242,6 +245,8 @@ func (s *AdminServer) pullPackageFromPeer(source, version, platform, arch string
 		return "", nil, err
 	}
 	s.applyRetention(meta.Platform, meta.Arch, "")
+	// 通知本机控制台包列表已变化（PackagePage 订阅 packages topic）
+	db.BumpRuntimeVersion("packages")
 	return id, meta, nil
 }
 
@@ -622,6 +627,7 @@ func (s *AdminServer) runActivateWaves(job *db.BatchJob, filter map[string]bool)
 			if err := db.PutBatchJob(job); err != nil {
 				util.LogModuleError("admin", "batch job %s save failed: %v", job.ID, err)
 			}
+			db.BumpRuntimeVersion("batch")
 			batchJobsMu.Unlock()
 			util.LogModuleWarn("admin", "batch activate %s blocked at wave %d: %s",
 				job.ID, w+1, strings.Join(noVotes, "; "))
@@ -673,6 +679,7 @@ func (s *AdminServer) runActivateWaves(job *db.BatchJob, filter map[string]bool)
 			if err := db.PutBatchJob(job); err != nil {
 				util.LogModuleError("admin", "batch job %s save failed: %v", job.ID, err)
 			}
+			db.BumpRuntimeVersion("batch")
 			batchJobsMu.Unlock()
 			util.LogModuleWarn("admin", "batch activate %s wave %d partial: %s",
 				job.ID, w+1, strings.Join(failures, "; "))

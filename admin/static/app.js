@@ -2860,6 +2860,26 @@ function drawMeshTopology(localNodeId, peers, directPeers, fullTopology) {
             meshTopoRelayout();
         });
 
+        // 交互门禁：未点击图块前覆盖层拦截 mousedown/wheel/touch，
+        // 外层页面滚动不受干扰；点击覆盖层启用交互，点击图块外失活。
+        const topoGate = document.getElementById('mesh-topo-gate');
+        const topoViewEl = document.getElementById('mesh-topology-view');
+        if (topoGate && topoViewEl && !topoGate._gateHandlersAttached) {
+            topoGate._gateHandlersAttached = true;
+            topoGate.addEventListener('click', function(e) {
+                e.stopPropagation();
+                topoGate.classList.add('hidden');
+                _topologyState.interactive = true;
+            });
+            document.addEventListener('mousedown', function(e) {
+                if (!_topologyState.interactive) return;
+                if (!topoViewEl.contains(e.target)) {
+                    _topologyState.interactive = false;
+                    topoGate.classList.remove('hidden');
+                }
+            });
+        }
+
         // Touch: same semantics as the mouse (drag a node, drag empty space to
         // pan, tap a node to open its console).
         canvas.addEventListener('touchstart', function(e) {

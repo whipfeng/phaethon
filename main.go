@@ -2514,6 +2514,9 @@ func wireAdminCallbacks(resources *activeResources) {
 			return result
 		})
 
+		// 本机 node id：网络包清单的 self 标签
+		adminSrv.SetSelfNodeID(resources.meshMgr.GetNodeID())
+
 		// Set mesh dial function and DNS resolver
 		adminSrv.SetMeshDialFn(
 			func(network, addr string) (net.Conn, error) {

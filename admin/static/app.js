@@ -2855,9 +2855,10 @@ function drawMeshTopology(localNodeId, peers, directPeers, fullTopology) {
             meshTopoZoomAt(factor, e.clientX - rect.left, e.clientY - rect.top);
         }, { passive: false });
 
-        // Double-click to reset layout
+        // Double-click to re-lock: 回到覆盖层门禁态（操作员拍板，取代原重排布局）
         canvas.addEventListener('dblclick', function() {
-            meshTopoRelayout();
+            const g = document.getElementById('mesh-topo-gate');
+            if (g) g.classList.remove('hidden');
         });
 
         // Touch: same semantics as the mouse (drag a node, drag empty space to
@@ -4634,18 +4635,10 @@ document.addEventListener('keydown', (e) => {
     if (window._topoGateWired) return;
     window._topoGateWired = true;
     const gateEl = () => document.getElementById('mesh-topo-gate');
-    const viewEl = () => document.getElementById('mesh-topology-view');
-    const isActive = () => { const g = gateEl(); return !!(g && g.classList.contains('hidden')); };
-    const outside = (e) => { const v = viewEl(); return !v || !v.contains(e.target); };
-    const lock = () => { const g = gateEl(); if (g) g.classList.remove('hidden'); };
-    // 点击门禁覆盖层 → 启用交互
+    // 点击门禁覆盖层 → 启用交互。重新上锁 = 图块上双击（canvas dblclick）。
     document.addEventListener('click', function(e) {
         const g = gateEl();
         if (!g || g.classList.contains('hidden')) return;
         if (g.contains(e.target)) g.classList.add('hidden');
     }, true);
-    // 激活状态下：图块外的 mousedown / wheel / touchstart → 重新上锁
-    document.addEventListener('mousedown', function(e) { if (isActive() && outside(e)) lock(); }, true);
-    document.addEventListener('wheel', function(e) { if (isActive() && outside(e)) lock(); }, true);
-    document.addEventListener('touchstart', function(e) { if (isActive() && outside(e)) lock(); }, true);
 })();

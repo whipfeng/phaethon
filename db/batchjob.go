@@ -56,15 +56,18 @@ type BatchTarget struct {
 	Node      string    `json:"node"`
 	State     string    `json:"state"`
 	Reason    string    `json:"reason,omitempty"`
+	LocalID   string    `json:"local_id,omitempty"` // 该节点本地包 ID（节点各自随机，不可跨节点引用）
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // BatchJob 一次批量拉取/激活的完整状态。
 type BatchJob struct {
 	ID        string        `json:"id"`
-	Type      string        `json:"type"` // pull | activate
-	PackageID string        `json:"package_id"`
-	Version   string        `json:"version"`
+	Type      string        `json:"type"`                 // pull | activate
+	PackageID string        `json:"package_id,omitempty"` // 协调器本地参考（可空）
+	Version   string        `json:"version"`              // 包版本（跨节点一致的寻址键）
+	Platform  string        `json:"platform,omitempty"`
+	Arch      string        `json:"arch,omitempty"`
 	Source    string        `json:"source,omitempty"` // 拉取源节点
 	Waves     [][]string    `json:"waves,omitempty"`  // 激活波次（每波一批目标）
 	WaveIndex int           `json:"wave_index"`       // 当前进行到的波（断点续跑）

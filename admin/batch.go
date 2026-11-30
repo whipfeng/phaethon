@@ -110,25 +110,25 @@ func (s *AdminServer) apiPackagePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Source string `json:"source"`
-		ID     string `json:"id"`
+		Source   string `json:"source"`
+		Version  string `json:"version"`
+		Platform string `json:"platform"`
+		Arch     string `json:"arch"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		httpError(w, "decode fail", http.StatusBadRequest)
 		return
 	}
-	if body.Source == "" || body.ID == "" {
-		httpError(w, "source and id required", http.StatusBadRequest)
-		return
-	}
-	if !validPkgID(body.ID) {
-		httpError(w, "invalid id", http.StatusBadRequest)
+	// 包 ID 是各节点本地随机的，跨节点寻址统一用 (version, platform, arch)，
+	// 由本端在源节点的公开清单里解析出源侧 ID。
+	if body.Source == "" || body.Version == "" || body.Platform == "" || body.Arch == "" {
+		httpError(w, "source, version, platform and arch required", http.StatusBadRequest)
 		return
 	}
 
-	id, meta, err := s.pullPackageFromPeer(body.Source, body.ID)
+	id, meta, err := s.pullPackageFromPeer(body.Source, body.Version, body.Platform, body.Arch)
 	if err != nil {
-		util.LogModuleWarn("admin", "pull %s from %s failed: %v", body.ID, body.Source, err)
+		util.LogModuleWarn("admin", "pull %s/%s/%s from %s failed: %v", body.Version, body.Platform, body.Arch, body.Source, err)
 		httpError(w, "pull failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -147,14 +147,27 @@ func validPkgID(id string) bool {
 	return err == nil
 }
 
-// pullPackageFromPeer 从源节点下载升级包，验签后落 data/packages。
-func (s *AdminServer) pullPackageFromPeer(source, pkgID string) (string, *signing.PackageMeta, error) {
+// pullPackageFromPeer 从源节点下载升级包（源侧 ID 由公开清单解析），验签后落 data/packages。
+func (s *AdminServer) pullPackageFromPeer(source, version, platform, arch string) (string, *signing.PackageMeta, error) {
+	pkgID, err := s.resolvePeerPackageID(source, version, platform, arch)
+	if err != nil {
+		return "", nil, err
+	}
 	url := fmt.Sprintf("https://%s/api/packages/%s/download", mesh.NodeDomain(source), pkgID)
 	ctx, cancel := context.WithTimeout(context.Background(), batchPullTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", nil, err
+	}
+	if err := checkFreeSpace(0); err != nil {
+		return "", nil, err
+	}
+	select {
+	case packageUploadSem <- struct{}{}:
+		defer func() { <-packageUploadSem }()
+	default:
+		return "", nil, fmt.Errorf("too many concurrent package transfers")
 	}
 	resp, err := s.meshHTTPClient.Do(req)
 	if err != nil {
@@ -232,7 +245,37 @@ func (s *AdminServer) pullPackageFromPeer(source, pkgID string) (string, *signin
 	return id, meta, nil
 }
 
-// apiPackageValidateActivate handles POST /api/packages/validate-activate {id} —
+// resolvePeerPackageID 在源节点的公开清单里解析 (platform, arch, version) 对应的源侧本地 ID。
+// 包 ID 是各节点本地随机生成的，跨节点寻址必须经此解析。
+func (s *AdminServer) resolvePeerPackageID(source, version, platform, arch string) (string, error) {
+	url := fmt.Sprintf("https://%s/api/packages", mesh.NodeDomain(source))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := s.meshHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("source list status %d", resp.StatusCode)
+	}
+	var pkgs []*db.PackageMeta
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&pkgs); err != nil {
+		return "", err
+	}
+	for _, p := range pkgs {
+		if p.Version == version && p.Platform == platform && p.Arch == arch {
+			return p.ID, nil
+		}
+	}
+	return "", fmt.Errorf("source %s does not hold %s (%s/%s)", source, version, platform, arch)
+}
+
+// apiPackageValidateActivate handles POST /api/packages/validate-activate {version, platform, arch} —
 // P1 预检投票：本节点能否激活该包。
 func (s *AdminServer) apiPackageValidateActivate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -240,20 +283,28 @@ func (s *AdminServer) apiPackageValidateActivate(w http.ResponseWriter, r *http.
 		return
 	}
 	var body struct {
-		ID string `json:"id"`
+		Version  string `json:"version"`
+		Platform string `json:"platform"`
+		Arch     string `json:"arch"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		httpError(w, "decode fail", http.StatusBadRequest)
 		return
 	}
-	if !validPkgID(body.ID) {
-		httpError(w, "invalid id", http.StatusBadRequest)
+	var meta *db.PackageMeta
+	for _, p := range s.listPackages() {
+		if p.Version == body.Version && p.Platform == body.Platform && p.Arch == body.Arch {
+			meta = p
+			break
+		}
+	}
+	if meta == nil {
+		jsonResponse(w, map[string]interface{}{"ok": false, "reason": "package missing (not pulled yet)"})
 		return
 	}
-	pkgPath := filepath.Join(packagesDir, body.ID+".pkg")
-	meta, err := signing.VerifyPkgMeta(pkgPath, signing.PublicKey)
-	if err != nil {
-		jsonResponse(w, map[string]interface{}{"ok": false, "reason": "package missing or verify failed"})
+	pkgPath := filepath.Join(packagesDir, meta.ID+".pkg")
+	if _, err := signing.VerifyPkgMeta(pkgPath, signing.PublicKey); err != nil {
+		jsonResponse(w, map[string]interface{}{"ok": false, "reason": "package verify failed"})
 		return
 	}
 	localPlatform, localArch, localVersion := "", "", ""
@@ -281,7 +332,8 @@ func (s *AdminServer) apiPackageValidateActivate(w http.ResponseWriter, r *http.
 			"reason": fmt.Sprintf("already running %s", localVersion)})
 		return
 	}
-	jsonResponse(w, map[string]interface{}{"ok": true, "reason": "ready", "version": meta.Version})
+	jsonResponse(w, map[string]interface{}{"ok": true, "reason": "ready", "version": meta.Version,
+		"local_id": meta.ID})
 }
 
 // apiPackagesNetwork handles GET /api/packages/network —
@@ -361,27 +413,28 @@ func (s *AdminServer) apiBatchPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ID      string   `json:"id"`
-		Source  string   `json:"source"`
-		Targets []string `json:"targets"`
+		Version  string   `json:"version"`
+		Platform string   `json:"platform"`
+		Arch     string   `json:"arch"`
+		Source   string   `json:"source"`
+		Targets  []string `json:"targets"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		httpError(w, "decode fail", http.StatusBadRequest)
 		return
 	}
-	if body.ID == "" || body.Source == "" || len(body.Targets) == 0 {
-		httpError(w, "id, source and targets required", http.StatusBadRequest)
-		return
-	}
-	if !validPkgID(body.ID) {
-		httpError(w, "invalid id", http.StatusBadRequest)
+	if body.Source == "" || body.Version == "" || body.Platform == "" || body.Arch == "" || len(body.Targets) == 0 {
+		httpError(w, "source, version, platform, arch and targets required", http.StatusBadRequest)
 		return
 	}
 
 	job := &db.BatchJob{
 		ID:        db.NewBatchJobID(),
 		Type:      db.BatchTypePull,
-		PackageID: body.ID,
+		PackageID: "",
+		Version:   body.Version,
+		Platform:  body.Platform,
+		Arch:      body.Arch,
 		Source:    body.Source,
 		Phase:     db.BatchPhasePreparing,
 	}
@@ -389,7 +442,7 @@ func (s *AdminServer) apiBatchPull(w http.ResponseWriter, r *http.Request) {
 		job.Targets = append(job.Targets, db.BatchTarget{Node: t, State: db.BatchTargetPending})
 	}
 	saveBatchJob(job)
-	util.LogModuleInfo("admin", "batch pull job %s: package=%s source=%s targets=%d", job.ID, body.ID, body.Source, len(body.Targets))
+	util.LogModuleInfo("admin", "batch pull job %s: package=%s/%s/%s source=%s targets=%d", job.ID, body.Version, body.Platform, body.Arch, body.Source, len(body.Targets))
 	go s.runPullJob(job.ID)
 	jsonResponse(w, map[string]interface{}{"id": job.ID, "phase": job.Phase, "targets": len(job.Targets)})
 }
@@ -411,7 +464,7 @@ func (s *AdminServer) runPullJob(jobID string) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			setBatchTarget(job, node, db.BatchTargetPulling, "")
-			if err := s.instructPull(node, job.Source, job.PackageID); err != nil {
+			if err := s.instructPull(node, job.Source, job.Version, job.Platform, job.Arch); err != nil {
 				setBatchTarget(job, node, db.BatchTargetFailed, err.Error())
 			} else {
 				setBatchTarget(job, node, db.BatchTargetPulled, "")
@@ -429,16 +482,15 @@ func (s *AdminServer) runPullJob(jobID string) {
 }
 
 // instructPull 通知目标节点自己从源拉包。
-func (s *AdminServer) instructPull(target, source, pkgID string) error {
+func (s *AdminServer) instructPull(target, source, version, platform, arch string) error {
 	url := fmt.Sprintf("https://%s/api/packages/pull", mesh.NodeDomain(target))
-	payload, _ := json.Marshal(map[string]string{"source": source, "id": pkgID})
+	payload, _ := json.Marshal(map[string]string{"source": source, "version": version, "platform": platform, "arch": arch})
 	ctx, cancel := context.WithTimeout(context.Background(), batchPullTimeout)
 	defer cancel()
-	req, node, err := s.authedRequest(ctx, http.MethodPost, url, strings.NewReader(string(payload)))
+	req, _, err := s.authedRequest(ctx, http.MethodPost, url, strings.NewReader(string(payload)))
 	if err != nil {
 		return err
 	}
-	_ = node
 	resp, err := s.meshHTTPClient.Do(req)
 	if err != nil {
 		return err
@@ -459,31 +511,27 @@ func (s *AdminServer) apiBatchActivate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ID    string     `json:"id"`
-		Waves [][]string `json:"waves"`
+		Version  string     `json:"version"`
+		Platform string     `json:"platform"`
+		Arch     string     `json:"arch"`
+		Waves    [][]string `json:"waves"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		httpError(w, "decode fail", http.StatusBadRequest)
 		return
 	}
-	if !validPkgID(body.ID) || len(body.Waves) == 0 {
-		httpError(w, "id and waves required", http.StatusBadRequest)
+	if body.Version == "" || body.Platform == "" || body.Arch == "" || len(body.Waves) == 0 {
+		httpError(w, "version, platform, arch and waves required", http.StatusBadRequest)
 		return
-	}
-
-	var version string
-	for _, p := range s.listPackages() {
-		if p.ID == body.ID {
-			version = p.Version
-			break
-		}
 	}
 
 	job := &db.BatchJob{
 		ID:        db.NewBatchJobID(),
 		Type:      db.BatchTypeActivate,
-		PackageID: body.ID,
-		Version:   version,
+		PackageID: "",
+		Version:   body.Version,
+		Platform:  body.Platform,
+		Arch:      body.Arch,
 		Waves:     body.Waves,
 		Phase:     db.BatchPhasePreparing,
 	}
@@ -503,7 +551,7 @@ func (s *AdminServer) apiBatchActivate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	saveBatchJob(job)
-	util.LogModuleInfo("admin", "batch activate job %s: package=%s waves=%d targets=%d", job.ID, body.ID, len(body.Waves), len(job.Targets))
+	util.LogModuleInfo("admin", "batch activate job %s: package=%s/%s/%s waves=%d targets=%d", job.ID, body.Version, body.Platform, body.Arch, len(body.Waves), len(job.Targets))
 	go s.runActivateJob(job.ID)
 	jsonResponse(w, map[string]interface{}{"id": job.ID, "phase": job.Phase, "targets": len(job.Targets)})
 }
@@ -541,7 +589,12 @@ func (s *AdminServer) runActivateWaves(job *db.BatchJob, filter map[string]bool)
 			go func(node string) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				t := s.voteActivate(node, job.PackageID)
+				t := s.voteActivate(node, job.Version, job.Platform, job.Arch)
+				if t.LocalID != "" {
+					if tt := job.Target(node); tt != nil {
+						tt.LocalID = t.LocalID
+					}
+				}
 				mu.Lock()
 				votes[node] = &t
 				mu.Unlock()
@@ -587,8 +640,20 @@ func (s *AdminServer) runActivateWaves(job *db.BatchJob, filter map[string]bool)
 			go func(node string) {
 				defer wg.Done()
 				defer func() { <-sem }()
+				tt := job.Target(node)
+				localID := ""
+				if tt != nil {
+					localID = tt.LocalID
+				}
+				if localID == "" {
+					setBatchTarget(job, node, db.BatchTargetFailed, "no local package id (P1 vote missing)")
+					failMu.Lock()
+					failures = append(failures, fmt.Sprintf("%s: no local package id", node))
+					failMu.Unlock()
+					return
+				}
 				setBatchTarget(job, node, db.BatchTargetActivating, "")
-				if err := s.instructAndVerifyActivate(node, job.PackageID, job.Version); err != nil {
+				if err := s.instructAndVerifyActivate(node, localID, job.Version); err != nil {
 					setBatchTarget(job, node, db.BatchTargetFailed, err.Error())
 					failMu.Lock()
 					failures = append(failures, fmt.Sprintf("%s: %s", node, err.Error()))
@@ -630,11 +695,11 @@ func (s *AdminServer) runActivateWaves(job *db.BatchJob, filter map[string]bool)
 	util.LogModuleInfo("admin", "batch activate job %s finished: %s", job.ID, job.Phase)
 }
 
-// voteActivate 调目标节点的预检端点（P1 投票）。
-func (s *AdminServer) voteActivate(target, pkgID string) db.BatchTarget {
+// voteActivate 调目标节点的预检端点（P1 投票），并捕获目标本地包 ID。
+func (s *AdminServer) voteActivate(target, version, platform, arch string) db.BatchTarget {
 	t := db.BatchTarget{Node: target, State: db.BatchTargetPrepareNo, UpdatedAt: time.Now()}
 	url := fmt.Sprintf("https://%s/api/packages/validate-activate", mesh.NodeDomain(target))
-	payload, _ := json.Marshal(map[string]string{"id": pkgID})
+	payload, _ := json.Marshal(map[string]string{"version": version, "platform": platform, "arch": arch})
 	ctx, cancel := context.WithTimeout(context.Background(), batchVoteTimeout)
 	defer cancel()
 	req, _, err := s.authedRequest(ctx, http.MethodPost, url, strings.NewReader(string(payload)))
@@ -649,8 +714,10 @@ func (s *AdminServer) voteActivate(target, pkgID string) db.BatchTarget {
 	}
 	defer resp.Body.Close()
 	var vr struct {
-		OK     bool   `json:"ok"`
-		Reason string `json:"reason"`
+		OK      bool   `json:"ok"`
+		Reason  string `json:"reason"`
+		Version string `json:"version"`
+		LocalID string `json:"local_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&vr); err != nil {
 		t.Reason = "decode vote: " + err.Error()
@@ -659,6 +726,7 @@ func (s *AdminServer) voteActivate(target, pkgID string) db.BatchTarget {
 	if vr.OK {
 		t.State = db.BatchTargetPrepareOK
 		t.Reason = ""
+		t.LocalID = vr.LocalID
 	} else {
 		t.Reason = vr.Reason
 	}
@@ -864,7 +932,7 @@ func (s *AdminServer) runPullTargets(job *db.BatchJob, filter map[string]bool) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			setBatchTarget(job, t.Node, db.BatchTargetPulling, "")
-			if err := s.instructPull(t.Node, job.Source, job.PackageID); err != nil {
+			if err := s.instructPull(t.Node, job.Source, job.Version, job.Platform, job.Arch); err != nil {
 				setBatchTarget(job, t.Node, db.BatchTargetFailed, err.Error())
 			} else {
 				setBatchTarget(job, t.Node, db.BatchTargetPulled, "")

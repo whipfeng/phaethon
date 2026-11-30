@@ -36,6 +36,8 @@ writes=230 busy=3ms maxWrite=0s rate=129.2KB/s
 
 ## 修复
 
+> 已作废（2026-12-01）：本节设计从未生效。`enableSmallPriority` 恒为 false，`drrLoop` 从不写入 `smallCh`，`smallReserve/smallBypass` 与 `isSmallInteractiveData` 全是死代码，已随 `947e84b` 整条删除。真正解决问题的是后续的 DRR quantum、`drrOutput` 深度与载体窗口调优（见第十二～二十四轮）。
+
 新增 `smallCh` 小数据优先队列：
 
 1. `isSmallInteractiveData` 识别 SSH（端口 22）的**小数据**帧（≤512B、非纯 ACK）；IPIP 按内层包判断。
@@ -81,7 +83,7 @@ writes=230 busy=3ms maxWrite=0s rate=129.2KB/s
 2. **单批上限 16KB**：避免一次 `SendBatch` 形成 ~90KB 的突发。
 3. **同步载体关闭 peer 级 credit 门控**：直连 TCP 已设置 `TCP_NOTSENT_LOWAT`，有真实内核背压，交给 DRR + 传输阻塞；异步 h_tunnel POST 仍保留 credit。
 4. **自适应 `TCP_NOTSENT_LOWAT` = 2×BDP**，夹在 16KB~512KB：慢链路小窗口限制交互时延，快链路大窗口不压吞吐；由 `stripeTransport` 控制器每 200ms 调整。
-5. **`smallCh` 保留但默认关闭**（`enableSmallPriority=false`），只作对照。
+5. **`smallCh` 已整条删除**（`947e84b`，2026-12-01）：核实其从未被写入，`enableSmallPriority=false` 下不构成任何对照价值。
 
 实现只增加固定队列/单 transport 字段，没有 per-flow map，不引入生命周期清理问题。
 

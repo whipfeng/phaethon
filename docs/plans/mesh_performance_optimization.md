@@ -62,7 +62,9 @@
 **影响范围**：
 - `mesh/mesh.go`: `recomputeRoutes` 重构
 
-### 优化 3：优先级队列
+### 优化 3：优先级队列（已否决，2026-12-01）
+
+> 按包大小分级不是主流 qdisc 做法（`fq_codel`/CAKE 按流哈希与 tin 分层，不看包大小）。现行实现为 control → DNS → data 三路 + 流哈希 DRR + 全局字节预算，见 `mesh-datapath-perf-design.md` §4；本节方案不再实施。
 
 **现状**：
 - 每个 Peer 一个 `writeCh`（数据帧）和一个 `controlCh`（控制帧）

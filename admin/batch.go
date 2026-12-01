@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -709,11 +710,12 @@ func (s *AdminServer) instructAndVerifyActivate(target, version string) error {
 	payload, _ := json.Marshal(map[string]string{"version": version})
 	vctx, vcancel := context.WithTimeout(context.Background(), batchVoteTimeout)
 	defer vcancel()
-	vreq, err := http.NewRequestWithContext(vctx, http.MethodPost, vurl, strings.NewReader(string(payload)))
+	// validate 与 pin/pull 同源认证：目标强制 token 时裸请求会被 401 拒绝，
+	// 且 {"error":...} 解码后 ok=false、reason 为空，故障被吞成 "target rejected: "。
+	vreq, _, err := s.authedRequest(vctx, http.MethodPost, vurl, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
-	vreq.Header.Set("Content-Type", "application/json")
 	vresp, err := s.meshHTTPClient.Do(vreq)
 	if err != nil {
 		return err

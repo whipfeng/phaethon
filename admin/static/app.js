@@ -4652,20 +4652,6 @@ document.addEventListener('keydown', (e) => {
     }
 });
 
-    // ===== 底部导航滚动自动收起/出现（移动端） =====
-    let _bottomNavLastY = 0;
-    window.addEventListener('scroll', function() {
-        const nav = document.getElementById('bottom-nav');
-        if (!nav) return;
-        const y = window.scrollY;
-        if (y > _bottomNavLastY + 8 && y > 80) {
-            nav.classList.add('nav-hidden');    // 下滑：收起
-        } else if (y < _bottomNavLastY - 8) {
-            nav.classList.remove('nav-hidden'); // 上滑：出现
-        }
-        _bottomNavLastY = y;
-    }, { passive: true });
-
     // ===== 拓扑图交互门禁（委托式 capture，元素重建免疫） =====
 // 未点击图块时覆盖层拦截 wheel/mousedown/touch，外层页面正常滚动；
 // 点击覆盖层启用交互；激活状态下点击/滚轮/触摸图块外即重新上锁。

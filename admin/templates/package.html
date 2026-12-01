@@ -690,9 +690,7 @@
 
         renderJob(job) {
             const rows = (job.targets || []).map(t => `<tr><td>${t.node}</td><td>${t.state}</td><td>${t.reason || ''}</td></tr>`).join('');
-            const actions = job.phase === 'blocked'
-                ? `<button class="btn btn-sm btn-primary" onclick="BatchOps.commitBlocked('${job.id}')">按子集继续</button> <button class="btn btn-sm btn-outline" onclick="BatchOps.abortJob('${job.id}')">中止</button>`
-                : ((job.phase === 'partial') ? `<button class="btn btn-sm btn-outline" onclick="BatchOps.retryFailed('${job.id}')">重试失败节点</button>` : '');
+            const actions = (job.phase === 'partial') ? `<button class="btn btn-sm btn-outline" onclick="BatchOps.retryFailed('${job.id}')">重试失败节点</button>` : '';
             const el = document.getElementById('batch-job-progress');
             if (el) el.innerHTML = `<p>Job ${job.id} — 阶段: <strong>${job.phase}</strong></p>
                 <table><thead><tr><th>节点</th><th>状态</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table>${actions}`;
@@ -735,7 +733,7 @@
 
         async retryFailed(jobId) {
             const targets = Array.from(document.querySelectorAll('#batch-job-progress tbody tr'))
-                .filter(tr => tr.cells[1].textContent === 'failed' || tr.cells[1].textContent === 'prepare-no')
+                .filter(tr => tr.cells[1].textContent === 'failed')
                 .map(tr => tr.cells[0].textContent);
             if (targets.length === 0) { showToast('无可重试节点', 'error'); return; }
             try {

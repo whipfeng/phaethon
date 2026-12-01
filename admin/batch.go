@@ -597,7 +597,9 @@ func (s *AdminServer) apiBatchActivate(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, map[string]interface{}{"id": job.ID, "phase": job.Phase, "targets": len(job.Targets)})
 }
 
-// runActivateJob 驱动激活 Job：从 job.WaveIndex 起逐波 P1→P2。
+// runActivateJob 驱动激活 Job：从 job.WaveIndex 起逐波执行。
+// 无独立预检门禁阶段：版本寻址拉取成功即证明对应平台包已就位，预检内联在
+// 每个目标的前置步骤里，失败按目标隔离、可单独重试。
 func (s *AdminServer) runActivateJob(jobID string) {
 	job, err := loadBatchJob(jobID)
 	if err != nil || job == nil {
@@ -608,7 +610,7 @@ func (s *AdminServer) runActivateJob(jobID string) {
 }
 
 // runActivateWaves 执行波次循环。filter 非 nil 时只驱动其中的目标
-// （blocked 后按子集放行 / partial 后重试），其余目标保持现状态。
+// （partial 后重试），其余目标保持现状态。
 func (s *AdminServer) runActivateWaves(job *db.BatchJob, filter map[string]bool) {
 	selected := func(node string) bool {
 		return filter == nil || filter[node]
@@ -616,61 +618,8 @@ func (s *AdminServer) runActivateWaves(job *db.BatchJob, filter map[string]bool)
 	for w := job.WaveIndex; w < len(job.Waves); w++ {
 		wave := job.Waves[w]
 
-		// P1：预检投票（严格门禁）
-		var mu sync.Mutex
-		votes := map[string]*db.BatchTarget{}
 		sem := make(chan struct{}, batchTargetConcurrency)
 		var wg sync.WaitGroup
-		for _, node := range wave {
-			if !selected(node) {
-				continue
-			}
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(node string) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				t := s.voteActivate(node, job.Version)
-				if t.LocalID != "" {
-					if tt := job.Target(node); tt != nil {
-						tt.LocalID = t.LocalID
-					}
-				}
-				mu.Lock()
-				votes[node] = &t
-				mu.Unlock()
-				setBatchTarget(job, node, t.State, t.Reason)
-			}(node)
-		}
-		wg.Wait()
-
-		var noVotes []string
-		mu.Lock()
-		for _, node := range wave {
-			if !selected(node) {
-				continue
-			}
-			if v, ok := votes[node]; ok && v.State == db.BatchTargetPrepareNo {
-				noVotes = append(noVotes, fmt.Sprintf("%s: %s", node, v.Reason))
-			}
-		}
-		mu.Unlock()
-		if len(noVotes) > 0 {
-			// P1 门禁：有 no 票，一个未开始；Job 挂起待操作员裁决。
-			batchJobsMu.Lock()
-			job.Phase = db.BatchPhaseBlocked
-			job.WaveIndex = w
-			if err := db.PutBatchJob(job); err != nil {
-				util.LogModuleError("admin", "batch job %s save failed: %v", job.ID, err)
-			}
-			db.BumpRuntimeVersion("batch")
-			batchJobsMu.Unlock()
-			util.LogModuleWarn("admin", "batch activate %s blocked at wave %d: %s",
-				job.ID, w+1, strings.Join(noVotes, "; "))
-			return
-		}
-
-		// P2：波内并行激活 + 逐目标收敛验证
 		var failMu sync.Mutex
 		var failures []string
 		for _, node := range wave {
@@ -682,20 +631,8 @@ func (s *AdminServer) runActivateWaves(job *db.BatchJob, filter map[string]bool)
 			go func(node string) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				tt := job.Target(node)
-				localID := ""
-				if tt != nil {
-					localID = tt.LocalID
-				}
-				if localID == "" {
-					setBatchTarget(job, node, db.BatchTargetFailed, "no local package id (P1 vote missing)")
-					failMu.Lock()
-					failures = append(failures, fmt.Sprintf("%s: no local package id", node))
-					failMu.Unlock()
-					return
-				}
 				setBatchTarget(job, node, db.BatchTargetActivating, "")
-				if err := s.instructAndVerifyActivate(node, localID, job.Version); err != nil {
+				if err := s.instructAndVerifyActivate(node, job.Version); err != nil {
 					setBatchTarget(job, node, db.BatchTargetFailed, err.Error())
 					failMu.Lock()
 					failures = append(failures, fmt.Sprintf("%s: %s", node, err.Error()))
@@ -738,56 +675,43 @@ func (s *AdminServer) runActivateWaves(job *db.BatchJob, filter map[string]bool)
 	util.LogModuleInfo("admin", "batch activate job %s finished: %s", job.ID, job.Phase)
 }
 
-// voteActivate 调目标节点的预检端点（P1 投票），并捕获目标本地包 ID。
-func (s *AdminServer) voteActivate(target, version string) db.BatchTarget {
-	t := db.BatchTarget{Node: target, State: db.BatchTargetPrepareNo, UpdatedAt: time.Now()}
-	url := fmt.Sprintf("https://%s/api/packages/validate-activate", mesh.NodeDomain(target))
-	payload, _ := json.Marshal(map[string]string{"version": version})
-	ctx, cancel := context.WithTimeout(context.Background(), batchVoteTimeout)
-	defer cancel()
-	req, _, err := s.authedRequest(ctx, http.MethodPost, url, strings.NewReader(string(payload)))
-	if err != nil {
-		t.Reason = err.Error()
-		return t
-	}
-	resp, err := s.meshHTTPClient.Do(req)
-	if err != nil {
-		t.Reason = err.Error()
-		return t
-	}
-	defer resp.Body.Close()
-	var vr struct {
-		OK      bool   `json:"ok"`
-		Reason  string `json:"reason"`
-		Version string `json:"version"`
-		LocalID string `json:"local_id"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&vr); err != nil {
-		t.Reason = "decode vote: " + err.Error()
-		return t
-	}
-	if vr.OK {
-		t.State = db.BatchTargetPrepareOK
-		t.Reason = ""
-		t.LocalID = vr.LocalID
-	} else {
-		t.Reason = vr.Reason
-	}
-	return t
-}
-
-// instructAndVerifyActivate 通知目标激活并轮询其 pin 至目标版本。
-func (s *AdminServer) instructAndVerifyActivate(target, pkgID, version string) error {
-	// 预查 pin：目标已在目标版本（如上轮轮询超时但实际升级成功）时直接视为
-	// 完成，避免重试时 P1 投 "already running" 造成困惑的 blocked 状态。
+// instructAndVerifyActivate 通知目标激活指定版本并轮询其 pin 至目标版本。
+// 目标侧流程：预查 pin（已在目标版本=上轮超时但实际成功，直接完成）→
+// 校验本地包（按版本+本机平台解析 local_id）→ 激活 → pin 收敛。
+func (s *AdminServer) instructAndVerifyActivate(target, version string) error {
 	if cur, err := s.fetchTargetPin(target); err == nil && cur == version {
 		util.LogModuleInfo("admin", "batch activate %s: already at %s, skip activation", target, version)
 		return nil
 	}
-	url := fmt.Sprintf("https://%s/api/packages/%s/activate", mesh.NodeDomain(target), pkgID)
+	vurl := fmt.Sprintf("https://%s/api/packages/validate-activate", mesh.NodeDomain(target))
+	payload, _ := json.Marshal(map[string]string{"version": version})
+	vctx, vcancel := context.WithTimeout(context.Background(), batchVoteTimeout)
+	defer vcancel()
+	vreq, err := http.NewRequestWithContext(vctx, http.MethodPost, vurl, strings.NewReader(string(payload)))
+	if err != nil {
+		return err
+	}
+	vreq.Header.Set("Content-Type", "application/json")
+	vresp, err := s.meshHTTPClient.Do(vreq)
+	if err != nil {
+		return err
+	}
+	defer vresp.Body.Close()
+	var vr struct {
+		OK      bool   `json:"ok"`
+		Reason  string `json:"reason"`
+		LocalID string `json:"local_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(vresp.Body, 4096)).Decode(&vr); err != nil {
+		return err
+	}
+	if !vr.OK || vr.LocalID == "" {
+		return fmt.Errorf("target rejected: %s", vr.Reason)
+	}
+	url := fmt.Sprintf("https://%s/api/packages/%s/activate", mesh.NodeDomain(target), vr.LocalID)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	req, _, err := s.authedRequest(ctx, http.MethodPost, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
 	if err != nil {
 		return err
 	}
@@ -841,7 +765,7 @@ func (s *AdminServer) fetchTargetPin(target string) (string, error) {
 	return pr.Current, nil
 }
 
-// apiBatchItem handles /api/batch/{id}[/commit|/abort|/retry].
+// apiBatchItem handles /api/batch/{id}[/retry].
 func (s *AdminServer) apiBatchItem(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/api/batch/")
 	parts := strings.Split(path, "/")
@@ -877,57 +801,15 @@ func (s *AdminServer) apiBatchItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch parts[1] {
-	case "commit":
-		if r.Method != http.MethodPost || job.Phase != db.BatchPhaseBlocked {
-			httpError(w, "commit requires blocked phase", http.StatusConflict)
-			return
-		}
-		filter := map[string]bool{}
-		batchJobsMu.Lock()
-		for _, t := range body.Targets {
-			if tt := job.Target(t); tt != nil {
-				if tt.State == db.BatchTargetPrepareNo {
-					tt.State = db.BatchTargetPrepareOK
-					tt.Reason = "operator override"
-				}
-				filter[t] = true
-			}
-		}
-		job.Phase = db.BatchPhaseCommitted
-		if err := db.PutBatchJob(job); err != nil {
-			batchJobsMu.Unlock()
-			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		batchJobsMu.Unlock()
-		go s.runActivateWaves(job, filter)
-		jsonResponse(w, map[string]interface{}{"id": job.ID, "phase": job.Phase})
-
-	case "abort":
-		if r.Method != http.MethodPost || job.Phase != db.BatchPhaseBlocked {
-			httpError(w, "abort requires blocked phase", http.StatusConflict)
-			return
-		}
-		batchJobsMu.Lock()
-		job.Phase = db.BatchPhaseAborted
-		err := db.PutBatchJob(job)
-		batchJobsMu.Unlock()
-		if err != nil {
-			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		util.LogModuleInfo("admin", "batch job %s aborted by operator", job.ID)
-		jsonResponse(w, map[string]interface{}{"id": job.ID, "phase": job.Phase})
-
 	case "retry":
-		if r.Method != http.MethodPost || (job.Phase != db.BatchPhasePartial && job.Phase != db.BatchPhaseAborted) {
+		if r.Method != http.MethodPost || job.Phase != db.BatchPhasePartial {
 			httpError(w, "retry requires partial phase", http.StatusConflict)
 			return
 		}
 		filter := map[string]bool{}
 		batchJobsMu.Lock()
 		for _, t := range body.Targets {
-			if tt := job.Target(t); tt != nil && (tt.State == db.BatchTargetFailed || tt.State == db.BatchTargetPrepareNo) {
+			if tt := job.Target(t); tt != nil && tt.State == db.BatchTargetFailed {
 				tt.State = db.BatchTargetPending
 				tt.Reason = ""
 				filter[t] = true
@@ -950,7 +832,7 @@ func (s *AdminServer) apiBatchItem(w http.ResponseWriter, r *http.Request) {
 			jsonResponse(w, map[string]interface{}{"id": job.ID, "phase": job.Phase})
 			return
 		}
-		job.Phase = db.BatchPhaseCommitted
+		job.Phase = db.BatchPhasePreparing
 		job.WaveIndex = 0 // 重试目标可能分布在不同波，重走波循环（filter 控制实际驱动）
 		err := db.PutBatchJob(job)
 		batchJobsMu.Unlock()
@@ -1000,7 +882,7 @@ func (s *AdminServer) runPullTargets(job *db.BatchJob, filter map[string]bool) {
 // batchFinalPhase 依目标状态归纳 Job 终态。
 func batchFinalPhase(job *db.BatchJob) string {
 	for _, t := range job.Targets {
-		if t.State == db.BatchTargetFailed || t.State == db.BatchTargetPrepareNo {
+		if t.State == db.BatchTargetFailed {
 			return db.BatchPhasePartial
 		}
 	}

@@ -31,19 +31,14 @@ const (
 
 // 批量 Job 阶段。
 const (
-	BatchPhasePreparing = "preparing" // P1 预检进行中
-	BatchPhaseBlocked   = "blocked"   // P1 有 no 票，待操作员裁决（commit/abort）
-	BatchPhaseCommitted = "committed" // P2 进行中
+	BatchPhasePreparing = "preparing" // 执行中
 	BatchPhaseDone      = "done"      // 全部目标成功
 	BatchPhasePartial   = "partial"   // 部分失败（可 retry 子集）
-	BatchPhaseAborted   = "aborted"   // 操作员中止
 )
 
 // 目标节点子状态。
 const (
 	BatchTargetPending    = "pending"
-	BatchTargetPrepareOK  = "prepare-ok"
-	BatchTargetPrepareNo  = "prepare-no"
 	BatchTargetPulling    = "pulling"
 	BatchTargetPulled     = "pulled"
 	BatchTargetActivating = "activating"

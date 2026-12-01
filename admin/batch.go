@@ -380,6 +380,8 @@ func (s *AdminServer) apiPackagesNetwork(w http.ResponseWriter, r *http.Request)
 	type nodeInventory struct {
 		Node      string            `json:"node"`
 		Reachable bool              `json:"reachable"`
+		Platform  string            `json:"platform,omitempty"`
+		Arch      string            `json:"arch,omitempty"`
 		Packages  []*db.PackageMeta `json:"packages,omitempty"`
 		Error     string            `json:"error,omitempty"`
 	}
@@ -404,9 +406,10 @@ func (s *AdminServer) apiPackagesNetwork(w http.ResponseWriter, r *http.Request)
 				url := fmt.Sprintf("https://%s/api/packages", mesh.NodeDomain(nodeID))
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-				if err != nil {
-					entry.Error = err.Error()
+				// 清单与 pin 都取：清单为工件列表，pin 自报运行平台/架构
+				req, _, terr := s.authedRequest(ctx, http.MethodGet, url, nil)
+				if terr != nil {
+					entry.Error = terr.Error()
 					mu.Lock()
 					nodes = append(nodes, entry)
 					mu.Unlock()
@@ -434,6 +437,25 @@ func (s *AdminServer) apiPackagesNetwork(w http.ResponseWriter, r *http.Request)
 						}
 					} else {
 						entry.Error = fmt.Sprintf("status %d", resp.StatusCode)
+					}
+					// pin 自报运行平台/架构（v165+ 提供；老节点无此字段则留空）
+					purl := fmt.Sprintf("https://%s/api/packages/pin", mesh.NodeDomain(nodeID))
+					pctx, pcancel := context.WithTimeout(context.Background(), 8*time.Second)
+					defer pcancel()
+					preq, _, perr := s.authedRequest(pctx, http.MethodGet, purl, nil)
+					if perr == nil {
+						presp, perr := s.meshHTTPClient.Do(preq)
+						if perr == nil {
+							var pr struct {
+								Platform string `json:"platform"`
+								Arch     string `json:"arch"`
+							}
+							if json.NewDecoder(io.LimitReader(presp.Body, 4096)).Decode(&pr) == nil {
+								entry.Platform = pr.Platform
+								entry.Arch = pr.Arch
+							}
+							presp.Body.Close()
+						}
 					}
 				}
 				mu.Lock()

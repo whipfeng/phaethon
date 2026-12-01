@@ -2915,22 +2915,46 @@ function drawMeshTopology(localNodeId, peers, directPeers, fullTopology) {
         }, { passive: false });
 
         canvas.addEventListener('touchend', function(e) {
+            const touch = e.changedTouches[0];
             if (_topologyState.dragging && _topologyState.dragStartPos) {
-                const touch = e.changedTouches[0];
                 const dx = touch.clientX - _topologyState.dragStartPos.x;
                 const dy = touch.clientY - _topologyState.dragStartPos.y;
                 const moved = dx * dx + dy * dy;
                 if (moved < 25) {
                     const nodeId = _topologyState.dragging;
                     const localId = _topologyState.localNodeId;
-                    if (nodeId && nodeId !== localId) {
+                    const now = Date.now();
+                    if (now - (_topologyState.lastTapAt || 0) < 300 && nodeId && nodeId !== localId) {
                         window.open('https://' + nodeId + '.phn/', '_blank');
                     }
+                    // 触摸设备浏览器不合成 dblclick（touch preventDefault 所致）：
+                    // 手动检测双击轻点——两次轻点间隔 <300ms 且无拖动位移 → 重新上锁
+                    if (now - (_topologyState.lastTapAt || 0) < 300) {
+                        const gate = document.getElementById('mesh-topo-gate');
+                        if (gate) gate.classList.remove('hidden');
+                        _topologyState.lastTapAt = 0;
+                    } else {
+                        _topologyState.lastTapAt = now;
+                    }
+                } else {
+                    _topologyState.lastTapAt = 0;
                 }
+            } else if (_topologyState.panning && !_topologyState.panning.moved) {
+                // 空白区轻点（非拖动）同样计入双击检测
+                const now = Date.now();
+                if (now - (_topologyState.lastTapAt || 0) < 300) {
+                    const gate = document.getElementById('mesh-topo-gate');
+                    if (gate) gate.classList.remove('hidden');
+                    _topologyState.lastTapAt = 0;
+                } else {
+                    _topologyState.lastTapAt = now;
+                }
+                _topologyState.panning = null;
+            } else {
+                _topologyState.dragging = null;
+                _topologyState.dragStartPos = null;
+                _topologyState.panning = null;
             }
-            _topologyState.dragging = null;
-            _topologyState.dragStartPos = null;
-            _topologyState.panning = null;
         });
 
         // Resize observer for responsive canvas

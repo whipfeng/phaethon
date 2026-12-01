@@ -205,7 +205,7 @@ func startEngine(meshMgr *mesh.MeshManager, adminHandler *admin.AdminServer) (*t
 			TUNConfig:        tunConfig,
 			IsMeshIP:         ns.IsMeshIP,
 			ResolveForDirect: engine.ResolveForDirect,
-			LocalConsoleAddr: mesh.ConsoleAddrForSubnet(meshMgr.GetNetwork()),
+			LocalConsoleAddr: mesh.ConsoleAddrForSubnet(meshMgr.GetNodeSubnet()),
 		})
 
 		// Set up forwarder callbacks directly on netstack

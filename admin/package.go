@@ -193,6 +193,8 @@ func (s *AdminServer) apiPackagePin(w http.ResponseWriter, r *http.Request) {
 			"status":    st.Status,
 			"lastError": st.LastError,
 			"updatedAt": st.UpdatedAt,
+			"platform":  s.GetPlatform(),
+			"arch":      s.GetArch(),
 		})
 	case http.MethodDelete, http.MethodPost:
 		if upgrade.ReadStatus().Status == upgrade.StatusApplying {

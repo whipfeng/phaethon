@@ -1704,6 +1704,15 @@ func runWatchdogMode() {
 			if stopping.Load() {
 				continue
 			}
+			// Diagnostic (§3.7): rate-limited poll heartbeat. A handoff child
+			// that stops consuming upgrade-request must be distinguishable
+			// between "loop not ticking" and "request unreadable".
+			if now := time.Now().UnixNano(); now-lastPollLogNano.Load() > int64(30*time.Second) {
+				if lastPollLogNano.CompareAndSwap(lastPollLogNano.Load(), now) {
+					upgradeLog("poll tick: handoffMode=%t handoffReadySent=%t workerReady=%t",
+						handoffMode, handoffReadySent, cp != nil && cp.ready.Load())
+				}
+			}
 			// The handoff request is owned by the old watchdog until this
 			// process has published ready. Processing it here would clear the
 			// request before the old watchdog can confirm the handoff.

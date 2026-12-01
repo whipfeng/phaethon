@@ -30,7 +30,7 @@ func main() {
 			Name:     "htunnel-32457",
 			Type:     "h_tunnel",
 			Port:     32457,
-			Password: "REDACTED",
+			Password: "REDACTED-ROTATE-ME",
 		},
 		{
 			Name: "socks5-test",

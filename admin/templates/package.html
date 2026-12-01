@@ -30,18 +30,49 @@
     <div id="package-groups-container"></div>
     <div id="package-list-empty" class="text-muted"></div>
 
-    <!-- 批量包操作：网络清单 / 节点凭据 / 批量拉取与激活（编辑一律走弹框） -->
+    <!-- 批量包操作：网络清单 / 节点凭据 / 批量拉取与激活 -->
     <div class="card" id="batch-ops-card">
         <h3 data-collapse><span class="collapse-icon" style="transform:rotate(90deg);">▶</span> 批量包操作（全网）</h3>
         <div style="padding:0.5rem 0;">
             <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap; margin-bottom:0.75rem;">
                 <button class="btn btn-sm btn-outline" onclick="BatchOps.openTokenModal()">节点凭据管理</button>
-                <button class="btn btn-sm btn-primary" onclick="BatchOps.loadInventory()">加载全网包清单</button>
+                <button class="btn btn-sm btn-primary" onclick="BatchOps.loadInventory()">刷新全网包清单</button>
                 <span class="text-muted" id="peer-tokens-status"></span>
             </div>
             <p class="text-muted" style="font-size:0.85rem; margin-bottom:0.75rem;">语义：录入某节点的 token = 该节点管理员授权本节点操作它；mesh 连通不构成授权。凭据一次配置长期有效。</p>
-            <div id="network-inventory"></div>
+            <div style="display:flex; gap:0.5rem; margin-bottom:0.5rem;">
+                <button id="tab-pull" class="btn btn-sm btn-primary" onclick="BatchOps.switchBatchTab('pull')">批量拉取</button>
+                <button id="tab-activate" class="btn btn-sm btn-outline" onclick="BatchOps.switchBatchTab('activate')">批量激活</button>
+            </div>
+            <div id="pull-inventory"></div>
+            <div id="activate-inventory" style="display:none;"></div>
             <div id="batch-job-progress" style="margin-top:0.75rem;"></div>
+        </div>
+    </div>
+
+    <!-- 节点凭据管理弹框 -->
+    <div id="batch-token-modal" class="modal hidden">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3>节点凭据管理</h3>
+                <button onclick="closeBatchModal()" class="close-btn">×</button>
+            </div>
+            <div class="form-group">
+                <label>已授权节点（token 掩码）</label>
+                <div id="peer-tokens-list"></div>
+            </div>
+            <div class="form-group">
+                <label>录入新凭据</label>
+                <div class="form-row">
+                    <input type="text" id="peer-token-node" placeholder="nodeId（如 jf）" style="width:10rem;">
+                    <input type="text" id="peer-token-value" placeholder="该节点控制台生成的 API 密钥明文" style="flex:1;">
+                </div>
+                <small class="form-help" style="display:block;margin-top:0.35rem;color:var(--text-secondary);">在目标节点控制台的 API 密钥页生成，明文仅显示一次。</small>
+            </div>
+            <div style="text-align:right;">
+                <button class="btn btn-sm btn-outline" onclick="closeBatchModal()">关闭</button>
+                <button class="btn btn-sm btn-primary" onclick="BatchOps.addToken()">录入凭据</button>
+            </div>
         </div>
     </div>
 
@@ -453,12 +484,15 @@
 
     window.PackagePage = PackagePage;
 
-    // ===== 批量包操作（拉式分发：节点自主拉取，激活本地显式；编辑一律弹框） =====
+    // ===== 批量包操作：版本 → 平台架构 → 节点勾选 → 统一批量按钮 =====
     const BatchOps = {
         inv: null,
         tokens: [],
+        verMap: {},
+        versions: [],
+        pullSel: {},
+        actSel: {},
         currentJobId: null,
-        pullCtx: null,
 
         openTokenModal() {
             this.loadTokens();
@@ -505,9 +539,7 @@
             } catch (e) { showToast('Error: ' + e.message, 'error'); }
         },
 
-        hasToken(node) {
-            return this.tokens.some(x => x.node === node);
-        },
+        hasToken(node) { return this.tokens.some(x => x.node === node); },
 
         async loadInventory() {
             try {
@@ -515,106 +547,142 @@
                 if (!res.ok) throw new Error('status ' + res.status);
                 const data = await res.json();
                 this.inv = data.nodes || [];
-                // 版本为中心：verMap[version] = {holders(持有任意平台工件), perPlatform: {platform/arch: holders}, missing}
+                // verMap[version] = { perPlatform: {'linux/amd64': {holders:[], nonHolders:[]}}, holders(任意平台), missing(无任何平台工件) }
                 const verMap = {};
                 const nodes = this.inv.map(n => n.node);
                 for (const n of this.inv) {
                     for (const p of (n.packages || [])) {
-                        if (!verMap[p.version]) verMap[p.version] = {version: p.version, holders: [], perPlatform: {}};
-                        const v = verMap[p.version];
-                        if (!v.holders.includes(n.node)) v.holders.push(n.node);
+                        if (!verMap[p.version]) verMap[p.version] = { platforms: {} };
                         const pk = `${p.platform}/${p.arch}`;
-                        if (!v.perPlatform[pk]) v.perPlatform[pk] = [];
-                        if (!v.perPlatform[pk].includes(n.node)) v.perPlatform[pk].push(n.node);
+                        if (!verMap[p.version].platforms[pk]) verMap[p.version].platforms[pk] = { holders: [], nonHolders: [] };
                     }
                 }
-                for (const v of Object.values(verMap)) {
-                    v.missing = nodes.filter(n => !v.holders.includes(n));
+                for (const n of nodes) {
+                    for (const ver of Object.keys(verMap)) {
+                        let matched = false;
+                        for (const pk of Object.keys(verMap[ver].platforms)) {
+                            const holders = this.inv.find(x => x.node === n)?.packages || [];
+                            const has = holders.some(p => p.version === ver && `${p.platform}/${p.arch}` === pk);
+                            if (has) { verMap[ver].platforms[pk].holders.push(n); matched = true; }
+                        }
+                        if (!matched) {
+                            // 该节点不持有此版本的任何平台工件 → 挂到与它平台匹配的组（有 token 才可勾选拉取）
+                            const nPkgs = this.inv.find(x => x.node === n)?.packages || [];
+                            const nPlat = nPkgs.length ? nPkgs[0].platform + '/' + nPkgs[0].arch : null;
+                            let target = nPlat && verMap[ver].platforms[nPlat] ? nPlat : Object.keys(verMap[ver].platforms)[0];
+                            if (target) verMap[ver].platforms[target].nonHolders.push(n);
+                        }
+                    }
                 }
                 this.verMap = verMap;
                 this.versions = Object.keys(verMap).sort().reverse();
-                const el = document.getElementById('network-inventory');
-                el.innerHTML = this.versions.length === 0 ? '<span class="text-muted">全网无包。</span>' : this.versions.map(ver => {
-                    const v = verMap[ver];
-                    const plats = Object.keys(v.perPlatform).map(pk =>
-                        `<div style="margin-left:0.75rem;"><span class="text-muted">${pk}:</span> ${v.perPlatform[pk].map(h => `<span class="tag">✓ ${h}</span>`).join(' ')}</div>`).join('');
-                    // 缺失节点分两组展示：已授权（可拉取）与未授权（合并一行，不占位）
-                    const pullable = v.missing.filter(m => this.hasToken(m));
-                    const unauth = v.missing.filter(m => !this.hasToken(m));
-                    const pullLine = pullable.length ? pullable.map(m => `<span class="tag">○ ${m}</span>`).join(' ') : '—';
-                    const unauthLine = unauth.length ? `<div style="margin-left:0.75rem;"><span class="text-muted">⚠ 未授权（先录入凭据）:</span> <span class="text-muted">${unauth.join('、')}</span></div>` : '';
-                    return `<div style="margin-bottom:0.75rem; padding-bottom:0.5rem; border-bottom:1px solid var(--border-color, #ddd);">
-                        <strong>${ver}</strong>
-                        ${plats || ''}
-                        <div style="margin-top:0.3rem;"><span class="text-muted">缺失(可拉取):</span> ${pullLine}</div>
-                        ${unauthLine}
-                        <div style="margin-top:0.4rem;">
-                            <button class="btn btn-sm btn-outline" onclick="BatchOps.openPullModal('${ver}')" ${pullable.length === 0 ? 'disabled' : ''}>批量拉取缺失节点</button>
-                            <button class="btn btn-sm btn-danger" onclick="BatchOps.openActivateModal('${ver}')" ${v.holders.length === 0 ? 'disabled' : ''}>批量激活此版本</button>
-                        </div>
-                    </div>`;
-                }).join('');
+                this.pullSel = {}; this.actSel = {};
+                this.renderPullTab();
+                this.renderActivateTab();
             } catch (e) { showToast('Error: ' + e.message, 'error'); }
         },
 
-        openPullModal(version) {
-            const v = this.verMap[version];
-            if (!v) return;
-            this.pullCtx = {version: version};
-            document.getElementById('pull-pkg-label').value = version;
-            document.getElementById('pull-source').innerHTML = v.holders.map(h => `<option value="${h}">${h}</option>`).join('');
-            const pullable = v.missing.filter(m => this.hasToken(m));
-            const unauth = v.missing.filter(m => !this.hasToken(m));
-            document.getElementById('pull-targets').innerHTML =
-                (pullable.length ? pullable.map(m =>
-                    `<label style="display:block; margin:0.2rem 0;"><input type="checkbox" class="pull-target" value="${m}" checked> ${m}</label>`).join('') : '<span class="text-muted">无可拉取目标。</span>')
-                + (unauth.length ? `<div class="text-muted" style="margin-top:0.4rem;">未授权（不参与）: ${unauth.join('、')}</div>` : '');
-            document.getElementById('batch-pull-modal').classList.remove('hidden');
+        renderPullTab() {
+            const el = document.getElementById('pull-inventory');
+            el.innerHTML = this.versions.length === 0 ? '<span class="text-muted">全网无包。</span>' : this.versions.map(ver => {
+                const v = this.verMap[ver];
+                const groups = Object.keys(v.platforms).map(pk => {
+                    const g = v.platforms[pk];
+                    const holders = g.holders.map(h => `<span class="tag">✓ ${h}</span>`).join(' ');
+                    const non = g.nonHolders.map(m => {
+                        const dis = this.hasToken(m) ? '' : 'disabled';
+                        const chk = this.pullSel[ver] && this.pullSel[ver].includes(m) ? 'checked' : '';
+                        return `<label style="display:inline-block; margin:0.15rem 0.5rem 0.15rem 0;"><input type="checkbox" class="pull-sel" data-ver="${ver}" data-node="${m}" ${chk} ${dis}> ${m}${dis ? '（未授权）' : ''}</label>`;
+                    }).join('');
+                    return `<div style="margin-left:0.75rem;"><span class="text-muted">${pk}:</span> ${holders || '—'}<br>缺失: ${non || '—'}</div>`;
+                }).join('');
+                const cnt = (this.pullSel[ver] || []).length;
+                return `<div style="margin-bottom:0.75rem; padding-bottom:0.5rem; border-bottom:1px solid var(--border-color, #ddd);">
+                    <strong>${ver}</strong>${groups}
+                    <div style="margin-top:0.4rem;">
+                        <button class="btn btn-sm btn-primary" onclick="BatchOps.doBatchPull('${ver}')" ${cnt === 0 ? 'disabled' : ''}>批量拉取选中（${cnt}）</button>
+                    </div>
+                </div>`;
+            }).join('');
         },
 
-        openActivateModal(version) {
-            const v = this.verMap[version];
-            if (!v) return;
-            document.getElementById('activate-pkg-label').value = version;
-            // 平台覆盖提示：目标激活的是它自己平台的同版本包——
-            // 某平台无工件时，该平台的目标预检会投 no（先补拉/补源）
-            const cover = Object.keys(v.perPlatform).map(pk =>
-                `<div><span class="text-muted">${pk}:</span> ${v.perPlatform[pk].map(h => h).join('、')}</div>`).join('');
-            document.getElementById('activate-coverage').innerHTML = cover || '<span class="text-muted">无持有记录。</span>';
-            // 默认波次：已持有该版本的节点一个波；操作员可改为先边缘后核心的多波
-            document.getElementById('activate-waves').value = v.holders.join(',');
-            document.getElementById('batch-activate-modal').classList.remove('hidden');
+        renderActivateTab() {
+            const el = document.getElementById('activate-inventory');
+            el.innerHTML = this.versions.length === 0 ? '<span class="text-muted">全网无包。</span>' : this.versions.map(ver => {
+                const v = this.verMap[ver];
+                const groups = Object.keys(v.platforms).map(pk => {
+                    const holders = v.platforms[pk].holders;
+                    if (holders.length === 0) return `<div style="margin-left:0.75rem;"><span class="text-muted">${pk}: 无持有节点（先批量拉取）</span></div>`;
+                    const boxes = holders.map(h => {
+                        const chk = this.actSel[ver] && this.actSel[ver].includes(h) ? 'checked' : '';
+                        return `<label style="display:inline-block; margin:0.15rem 0.5rem 0.15rem 0;"><input type="checkbox" class="act-sel" data-ver="${ver}" data-node="${h}" ${chk}> ${h}</label>`;
+                    }).join('');
+                    return `<div style="margin-left:0.75rem;"><span class="text-muted">${pk}:</span> ${boxes}</div>`;
+                }).join('');
+                const cnt = (this.actSel[ver] || []).length;
+                return `<div style="margin-bottom:0.75rem; padding-bottom:0.5rem; border-bottom:1px solid var(--border-color, #ddd);">
+                    <strong>${ver}</strong>${groups}
+                    <div style="margin-top:0.4rem;">
+                        <button class="btn btn-sm btn-danger" onclick="BatchOps.doBatchActivate('${ver}')" ${cnt === 0 ? 'disabled' : ''}>批量激活选中（${cnt}）</button>
+                        <span class="text-muted" style="font-size:0.85rem;">默认单波执行；多波格式：node1,node2 | node3</span>
+                        <input type="text" id="act-waves-${ver}" placeholder="留空=单波" style="width:12rem; margin-left:0.5rem;">
+                    </div>
+                </div>`;
+            }).join('');
         },
 
-        async savePull() {
-            const source = document.getElementById('pull-source').value;
-            const targets = Array.from(document.querySelectorAll('#pull-targets .pull-target:checked')).map(x => x.value);
-            if (!source || targets.length === 0) { showToast('选择源节点和目标', 'error'); return; }
+        toggleSel(kind, ver, node) {
+            const store = kind === 'pull' ? this.pullSel : this.actSel;
+            if (!store[ver]) store[ver] = [];
+            const i = store[ver].indexOf(node);
+            if (i >= 0) store[ver].splice(i, 1); else store[ver].push(node);
+            if (kind === 'pull') this.renderPullTab(); else this.renderActivateTab();
+        },
+
+        bindSelChecks() {
+            document.getElementById('pull-inventory').addEventListener('change', (e) => {
+                if (e.target.classList.contains('pull-sel')) this.toggleSel('pull', e.target.dataset.ver, e.target.dataset.node);
+            });
+            document.getElementById('activate-inventory').addEventListener('change', (e) => {
+                if (e.target.classList.contains('act-sel')) this.toggleSel('act', e.target.dataset.ver, e.target.dataset.node);
+            });
+        },
+
+        switchBatchTab(tab) {
+            document.getElementById('pull-inventory').style.display = tab === 'pull' ? 'block' : 'none';
+            document.getElementById('activate-inventory').style.display = tab === 'activate' ? 'block' : 'none';
+            document.getElementById('tab-pull').classList.toggle('active', tab === 'pull');
+            document.getElementById('tab-activate').classList.toggle('active', tab === 'activate');
+        },
+
+        async doBatchPull(ver) {
+            const targets = this.pullSel[ver] || [];
+            if (targets.length === 0) { showToast('未勾选目标', 'error'); return; }
             const unauth = targets.filter(t => !this.hasToken(t));
             if (unauth.length > 0) { showToast('未授权节点无法驱动: ' + unauth.join(', '), 'error'); return; }
-            const version = this.pullCtx.version;
             try {
                 const res = await fetchWithTimeout('./api/batch/pull', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({version: version, source: source, targets: targets})});
+                    body: JSON.stringify({version: ver, source: 'mb', targets: targets})});
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok) throw new Error(data.error || ('status ' + res.status));
-                closeBatchModal();
                 showToast('批量拉取 Job 已创建: ' + data.id, 'success');
                 this.watchJob(data.id);
             } catch (e) { showToast('Error: ' + e.message, 'error'); }
         },
 
-        async saveActivate() {
-            const wavesRaw = document.getElementById('activate-waves').value.trim();
-            const waves = wavesRaw.split('|').map(w => w.split(',').map(x => x.trim()).filter(Boolean)).filter(w => w.length > 0);
-            if (waves.length === 0) { showToast('需要波次', 'error'); return; }
-            const version = this.pullCtx.version;
+        async doBatchActivate(ver) {
+            const targets = this.actSel[ver] || [];
+            if (targets.length === 0) { showToast('未勾选目标', 'error'); return; }
+            const wavesRaw = (document.getElementById('act-waves-' + ver)?.value || '').trim();
+            let waves = [targets];
+            if (wavesRaw) {
+                waves = wavesRaw.split('|').map(w => w.split(',').map(x => x.trim()).filter(Boolean)).filter(w => w.length);
+            }
             try {
                 const res = await fetchWithTimeout('./api/batch/activate', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({version: version, waves: waves})});
+                    body: JSON.stringify({version: ver, waves: waves})});
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok) throw new Error(data.error || ('status ' + res.status));
-                closeBatchModal();
                 showToast('批量激活 Job 已创建: ' + data.id, 'success');
                 this.watchJob(data.id);
             } catch (e) { showToast('Error: ' + e.message, 'error'); }
@@ -631,8 +699,6 @@
         },
 
         watchJob(jobId) {
-            // 版本号通知体系驱动：batch topic 变化（SSE 推送）触发重拉 Job 进度；
-            // SSE 断线时 app.js 自带回退轮询 /api/versions。
             this.currentJobId = jobId;
             if (typeof onPageBusinessVersion === 'function') {
                 onPageBusinessVersion('batch', () => {
@@ -681,8 +747,7 @@
 
         init() {
             this.loadTokens();
-            // Job 进度走控制台统一的版本号通知体系（SSE 推送 batch topic）；
-            // 当前 watched job 的进度在版本变化时自动刷新。
+            this.bindSelChecks();
             if (typeof onPageBusinessVersion === 'function') {
                 onPageBusinessVersion('batch', () => {
                     if (this.currentJobId) this.refreshJobOnce(this.currentJobId);

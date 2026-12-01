@@ -76,11 +76,11 @@ type udpLegTransport struct {
 	// layer clamps inner packets to the declared budget.
 	legOversize uint64 // atomic
 
-	// declaredMTU is the underlay path MTU declared for this link (0 =
-	// undeclared, keep the 1500-byte assumption). The active side sets it from
-	// its proxy config at construction; the passive side inherits it from the
-	// peer's gossip (see SetDeclaredMTU). It only sizes the oversize
-	// diagnostic; it never truncates or reroutes.
+	// declaredMTU is the underlay path MTU currently declared for this link
+	// (0 = undeclared, keep the 1500-byte assumption). It is a live snapshot,
+	// not a sticky minimum: it sizes both the oversize diagnostic and the
+	// probe ceiling, and follows the authoritative source (active: local proxy
+	// config via declSource; passive: peer gossip via SetPeerDeclaredMTU).
 	declaredMTU atomic.Uint32
 
 	// prober runs this leg's DPLPMTUD state machine (design §12). Confirmed
@@ -93,6 +93,13 @@ type udpLegTransport struct {
 	// ends must speak the capability). Nil disables probing — the safe
 	// mixed-run default, since an older peer would just drop probe frames.
 	probeGate func() bool
+
+	// declSource is the active side's live declaration getter (its own proxy
+	// config), polled once per tick so a runtime path-mtu edit moves the probe
+	// ceiling without a reconnect. Nil on the passive side, which instead
+	// mirrors the peer's gossip through SetPeerDeclaredMTU.
+	declSrcMu sync.Mutex
+	declSource func() uint16
 
 	// legCrypto seals/opens every leg datagram with the credential of the
 	// proxy link this leg belongs to (h_tunnel/trojan password, or socks5
@@ -286,30 +293,46 @@ func (t *udpLegTransport) maxDgramBudget() int {
 	return b
 }
 
-// SetDeclaredMTU lowers the diagnostic budget to a newly learned declaration.
-// The passive side has no local proxy config, so it learns the link's declared
-// underlay MTU from the peer's gossip; the active side already set its own
-// value at construction. Taking the smaller of the two (0 = unknown, never
-// constrains) matches the undirected-link rule: a leg's underlay MTU is shared
-// by both directions, and the conservative bound is the tighter one.
+// SetDeclaredMTU records the current declared underlay path MTU for this leg
+// (0 = undeclared) and moves the probe ceiling to match. It is a live
+// snapshot, not a sticky minimum: raising, lowering and clearing all take
+// effect, so an operator edit or a peer withdrawing its declaration is
+// honoured without a leg rebuild. Safety against an over-large value comes
+// from the probe-confirmed value, which never exceeds what the path carries.
 func (t *udpLegTransport) SetDeclaredMTU(m uint16) {
-	if m == 0 {
+	t.declaredMTU.Store(uint32(m))
+	t.proberMu.Lock()
+	if t.prober != nil {
+		t.prober.SetCeiling(m)
+	}
+	t.proberMu.Unlock()
+}
+
+// SetPeerDeclaredMTU mirrors a peer-advertised declaration onto this leg. Only
+// the passive side learns the path MTU from gossip; the active side's own
+// config is authoritative (see SetDeclaredMTUSource) and must not be clamped
+// by a peer that declares nothing. A zero value clears a previously inherited
+// declaration.
+func (t *udpLegTransport) SetPeerDeclaredMTU(m uint16) {
+	if t.active {
 		return
 	}
-	for {
-		cur := t.declaredMTU.Load()
-		if cur != 0 && uint32(m) >= cur {
-			return
-		}
-		if t.declaredMTU.CompareAndSwap(cur, uint32(m)) {
-			t.proberMu.Lock()
-			if t.prober != nil {
-				t.prober.SetCeiling(m)
-			}
-			t.proberMu.Unlock()
-			return
-		}
-	}
+	t.SetDeclaredMTU(m)
+}
+
+// SetDeclaredMTUSource installs the active side's live declaration getter,
+// polled once per tick. The closure reads the current proxy config so a
+// runtime path-mtu change is reflected in the probe ceiling immediately.
+func (t *udpLegTransport) SetDeclaredMTUSource(fn func() uint16) {
+	t.declSrcMu.Lock()
+	t.declSource = fn
+	t.declSrcMu.Unlock()
+}
+
+func (t *udpLegTransport) currentDeclSource() func() uint16 {
+	t.declSrcMu.Lock()
+	defer t.declSrcMu.Unlock()
+	return t.declSource
 }
 
 // ConfirmedPMTU returns the DPLPMTUD-confirmed path MTU for this leg, or 0
@@ -346,6 +369,11 @@ func (t *udpLegTransport) cryptoOverhead() int {
 // probe the machine asks for. Probes only ride an established UDP channel;
 // otherwise the prober's confirmed value would describe the TCP carrier.
 func (t *udpLegTransport) tickProber(now time.Time) {
+	// Active side: follow the live proxy declaration so a runtime edit moves
+	// the ceiling without a reconnect. (Takes proberMu internally.)
+	if src := t.currentDeclSource(); src != nil {
+		t.SetDeclaredMTU(src())
+	}
 	t.proberMu.Lock()
 	if t.prober == nil {
 		t.proberMu.Unlock()

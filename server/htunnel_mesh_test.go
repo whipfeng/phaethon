@@ -45,7 +45,13 @@ func (h *meshTestHandler) HandleProbe(sender mesh.PeerSender, data []byte) {}
 func (h *meshTestHandler) HandleProbeReply(sender mesh.PeerSender, data []byte) {}
 
 func (h *meshTestHandler) CreateLinkNIC(sender mesh.PeerSender, nodeID, subnet string) *mesh.LinkNIC {
-	return nil
+	// d76ca03a 起注册以 LinkNIC 就绪为准：桩必须返回可用 NIC，否则建链失败
+	// （LinkNIC unavailable）且 RegisterPeer 不会被调用。
+	_, ipNet, err := net.ParseCIDR(subnet)
+	if err != nil {
+		return nil
+	}
+	return mesh.NewLinkNIC(77, sender, nodeID, ipNet)
 }
 
 func (h *meshTestHandler) DeleteLinkNIC(linkNIC *mesh.LinkNIC) {}

@@ -1579,55 +1579,12 @@ func hashFlowWithSalt(salt uint32, data []byte) int {
 	return int(flowHash32(salt, data) % 256)
 }
 
-// flowHash32 is the full 32-bit Jenkins one-at-a-time flow hash;
-// hashFlowWithSalt masks it to 8 bits for DRR queue indexing, the stripe
-// wrapper keeps the full width for rendezvous scoring (design §六). IPIP is
-// hashed by its inner packet so tunneled flows spread like native ones.
+// flowHash32 is the full-width flow hash shared by DRR queue indexing, the
+// stripe transport's rendezvous scoring (design §六), and lane fair queueing.
+// It delegates to frame.FlowHash so fragment-bearing packets key on their
+// IP-ID and stay ordered with the inbound-worker pinning path.
 func flowHash32(salt uint32, data []byte) uint32 {
-	data = frame.InnerPacket(data)
-	if len(data) < 20 {
-		return 0
-	}
-
-	// Check IPv4
-	if data[0]>>4 != 4 {
-		return 0
-	}
-
-	protocol := data[9]
-	ihl := int(data[0]&0x0F) * 4
-	if ihl < 20 {
-		ihl = 20
-	}
-
-	// Jenkins one-at-a-time hash with salt
-	h := salt
-
-	// Base hash: srcIP + dstIP + protocol
-	for i := 12; i < 20; i++ {
-		h += uint32(data[i])
-		h += h << 10
-		h ^= h >> 6
-	}
-	h += uint32(protocol)
-	h += h << 10
-	h ^= h >> 6
-
-	// Add ports only for TCP (6) and UDP (17)
-	if (protocol == 6 || protocol == 17) && len(data) >= ihl+4 {
-		for i := ihl; i < ihl+4; i++ {
-			h += uint32(data[i])
-			h += h << 10
-			h ^= h >> 6
-		}
-	}
-
-	// Final mixing
-	h += h << 3
-	h ^= h >> 11
-	h += h << 15
-
-	return h
+	return frame.FlowHash(salt, data)
 }
 
 // channelPriorityName returns the priority name for logging

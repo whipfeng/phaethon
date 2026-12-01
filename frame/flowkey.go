@@ -22,18 +22,17 @@ func InnerPacket(pkt []byte) []byte {
 	return pkt[ihl:]
 }
 
-// FlowKey returns a 32-bit key identifying the inner flow of an IPv4
-// FrameMeshPacket payload: 5-tuple (srcIP, dstIP, protocol, srcPort, dstPort)
-// hashed with Jenkins one-at-a-time; IPIP is keyed by its inner packet.
-// Non-IPv4 or truncated payloads share key 0. Used to pin a flow to one
-// mesh inbound worker; collisions only couple unrelated flows onto one
-// queue, never break per-flow ordering.
-func FlowKey(payload []byte) uint32 {
+// FlowHash returns a 32-bit Jenkins one-at-a-time hash of an IPv4 packet's
+// flow identity, seeded with salt. Non-fragmented TCP/UDP packets hash the
+// 5-tuple (srcIP, dstIP, protocol, srcPort, dstPort). Fragment-bearing
+// packets (MF set or a non-zero fragment offset) hash (srcIP, dstIP,
+// protocol, IP-ID) instead: only the first fragment carries an L4 header, so
+// the 5-tuple would scatter the remaining fragments across different queues
+// and reorder the datagram. IPIP is keyed by its inner packet. Non-IPv4 or
+// truncated payloads return 0 regardless of salt.
+func FlowHash(salt uint32, payload []byte) uint32 {
 	payload = InnerPacket(payload)
-	if len(payload) < 20 {
-		return 0
-	}
-	if payload[0]>>4 != 4 {
+	if len(payload) < 20 || payload[0]>>4 != 4 {
 		return 0
 	}
 
@@ -43,7 +42,8 @@ func FlowKey(payload []byte) uint32 {
 		ihl = 20
 	}
 
-	var h uint32
+	h := salt
+	// srcIP + dstIP
 	for i := 12; i < 20; i++ {
 		h += uint32(payload[i])
 		h += h << 10
@@ -53,7 +53,16 @@ func FlowKey(payload []byte) uint32 {
 	h += h << 10
 	h ^= h >> 6
 
-	if (protocol == 6 || protocol == 17) && len(payload) >= ihl+4 {
+	if payload[6]&0x20 != 0 || (uint16(payload[6]&0x1F)<<8|uint16(payload[7])) != 0 {
+		// Fragmented: key on the IP-ID so every fragment of one datagram
+		// shares a hash even though later fragments carry no L4 header.
+		h += uint32(payload[4])
+		h += h << 10
+		h ^= h >> 6
+		h += uint32(payload[5])
+		h += h << 10
+		h ^= h >> 6
+	} else if (protocol == 6 || protocol == 17) && len(payload) >= ihl+4 {
 		for i := ihl; i < ihl+4; i++ {
 			h += uint32(payload[i])
 			h += h << 10
@@ -65,4 +74,11 @@ func FlowKey(payload []byte) uint32 {
 	h ^= h >> 11
 	h += h << 15
 	return h
+}
+
+// FlowKey is FlowHash with a zero salt: the 32-bit key pinning a flow to one
+// mesh inbound worker. Collisions only couple unrelated flows onto one queue,
+// never break per-flow ordering.
+func FlowKey(payload []byte) uint32 {
+	return FlowHash(0, payload)
 }

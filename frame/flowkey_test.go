@@ -77,3 +77,35 @@ func TestFlowKey_IPIPUsesInnerFlow(t *testing.T) {
 		t.Fatal("IPIP key should equal native inner key")
 	}
 }
+
+// Fragments of one datagram share an IP-ID but only the first carries the L4
+// header. They must hash to the same key so a single datagram's fragments stay
+// on one queue (no reordering); distinct datagrams must not collapse.
+func TestFlowHash_FragmentsShareKey(t *testing.T) {
+	src := [4]byte{172, 30, 0, 2}
+	dst := [4]byte{10, 0, 0, 1}
+
+	first := ipv4(17, src, dst, []byte{0x9c, 0x40, 0x00, 0x35, 0x00, 0x08, 0, 0, 1, 2, 3, 4})
+	first[4], first[5] = 0x12, 0x34
+	first[6] = 0x20 // MF, offset 0
+
+	second := ipv4(17, src, dst, []byte{5, 6, 7, 8})
+	second[4], second[5] = 0x12, 0x34
+	second[7] = 0x01 // non-zero fragment offset, no L4 header
+
+	if FlowHash(0, first) != FlowHash(0, second) {
+		t.Fatal("fragments of one datagram must share a flow key")
+	}
+	if FlowKey(first) != FlowHash(0, first) {
+		t.Fatal("FlowKey must equal FlowHash with zero salt")
+	}
+	if FlowHash(0, ipip(first)) != FlowHash(0, first) {
+		t.Fatal("IPIP-wrapped fragment key diverged from its inner key")
+	}
+
+	other := append([]byte(nil), first...)
+	other[5] = 0x35 // different IP-ID
+	if FlowHash(0, first) == FlowHash(0, other) {
+		t.Fatal("distinct IP-IDs collapsed onto one key")
+	}
+}

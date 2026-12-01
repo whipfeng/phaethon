@@ -830,15 +830,14 @@ func InnerBudgetForPath(m uint16) uint32 {
 }
 
 func (n *Netstack) initStack() error {
-	// NIC 1: TUN adapter (channel endpoint). Link MTU 1600 is kept for IPIP
-	// outer-header headroom (inner 1400 + 20B outer). End-to-end size handling
-	// is enforced by the fork: IPIP routes carry InnerMTU as their route MTU
-	// (so MSS is derived natively and oversize packets are fragmented before
-	// encapsulation), plus the 1400-byte TUN adapter MTU (tun.OverlayMTU), so
-	// in-stack and OS endpoints never emit inner packets larger than 1400 —
-	// the budget that keeps a mesh frame unfragmented on a 1500-byte UDP leg
-	// path.
-	linkEP := channel.New(8192, 1600, "")
+	// NIC 1: TUN adapter (channel endpoint). Its link MTU MUST equal the TUN
+	// adapter MTU (InnerMTU, mirrored by tun.OverlayMTU): routes through NIC 1
+	// (mode-B/bypass-gateway return paths) fall back to this link MTU when no
+	// per-route MTU is set, so a larger value would derive an oversized MSS and
+	// emit packets the OS TUN (MTU 1400) silently drops. IPIP outer header
+	// headroom is irrelevant here — encapsulated traffic egresses via the Link
+	// NICs (NIC 2+), never this TUN-side endpoint.
+	linkEP := channel.New(8192, InnerMTU, "")
 	n.linkEP = linkEP
 
 	s := stack.New(stack.Options{

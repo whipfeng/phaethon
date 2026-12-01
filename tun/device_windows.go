@@ -113,9 +113,10 @@ func (t *windowsTUN) Write(buf []byte) (int, error) {
 
 	packet, err := t.session.AllocateSendPacket(len(buf))
 	if err != nil {
-		if errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) {
-			return len(buf), nil
-		}
+		// Do not special-case ERROR_BUFFER_OVERFLOW: an allocation failure
+		// means the packet exceeds the adapter MTU and cannot be delivered.
+		// Returning it lets the netstack write loop count TunWriteDrops and
+		// log the loss instead of silently discarding data.
 		return 0, err
 	}
 	copy(packet, buf)

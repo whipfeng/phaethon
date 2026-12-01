@@ -760,6 +760,11 @@ func (m *MeshManager) GetNetwork() *net.IPNet {
 	return m.network
 }
 
+// GetNodeSubnet 返回本节点自身 subnet（区别于 GetNetwork 的 mesh 大网）。
+func (m *MeshManager) GetNodeSubnet() *net.IPNet {
+	return m.subnet
+}
+
 // ChangeIdentity reports whether the requested node-id/subnet differs from the
 // running identity. Identity changes never take effect at runtime — they are
 // persisted by the caller (database) and only apply after restart (design §3.3).

@@ -1200,7 +1200,8 @@ details summary { color: var(--accent); font-size: 0.88rem; user-select: none; }
     .main-content {
         margin-left: 0;
         padding: 1rem;
-        padding-bottom: 80px; /* Space for bottom nav */
+        /* 底部导航 60px + 安全区：展开卡片（如快捷操作）尾部不被遮挡 */
+        padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
     }
 
     /* Prevent horizontal overflow */

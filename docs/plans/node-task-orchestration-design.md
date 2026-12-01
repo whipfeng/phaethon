@@ -153,6 +153,8 @@ type TaskHandler interface {
 
 **拨号端**：gVisor socket RoundTripper——nodeID→subnet（本地 topology/gossip 纯计算）→ 拨 `subnet+9`，HTTP over netstack；目标不可达=连接失败，投递方按幂等键重试。
 
+**为何不用控制帧**：leg 控制帧（0x10-0x1F）只在直连邻居链路上跑，无多跳转发语义（gossip 是泛洪广播，非定向 RPC），定向控制非邻居节点需自建逐跳中继。socket/API 方案经 RouteSelector 天然跨节点多跳（含中继）——全网任意节点直达。
+
 **兼容**：`nodeID.phn` 域名路径（浏览器）保持不变，两套并存。
 
 ## 6. API（控制台↔本节点，唯一 OS HTTP 路径，中转无状态）

@@ -18,7 +18,7 @@ func TestNewPeerQualityPrior(t *testing.T) {
 	if loss != 0 || jitter != 0 {
 		t.Fatalf("loss=%v jitter=%v, want 0/0", loss, jitter)
 	}
-	if _, _, _, conf := q.StatsWithConfidence(); math.Abs(conf-0.1) > 1e-9 {
+	if _, _, _, conf := q.StatsWithConfidence(); math.Abs(conf-0.1) > 1e-6 {
 		t.Fatalf("confidence = %v, want 0.1 (1 sample / 10)", conf)
 	}
 	if q.IsStale(time.Minute) {

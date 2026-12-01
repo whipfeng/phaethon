@@ -43,6 +43,7 @@ import (
 	"phaethon/p2p"
 	"phaethon/reverse"
 	"phaethon/server"
+	"phaethon/task"
 	"phaethon/tun"
 	"phaethon/util"
 
@@ -560,6 +561,15 @@ func run(prev *activeResources) (*activeResources, error) {
 				return nil, fmt.Errorf("admin server start fail: %w", err)
 			}
 			util.LogModuleInfo("system", "Admin server Start() completed")
+			// 节点任务编排（设计 docs/plans/node-task-orchestration-design.md）：
+			// 注册内置 handler 并启动调度器。仅本进程首次创建 admin 时接线。
+			if err := res.adminServer.RegisterTaskHandlers(); err != nil {
+				util.LogModuleError("system", "task handler register fail: %v", err)
+			} else if task.Default() == nil {
+				task.SetDefaultScheduler(task.NewScheduler(task.SchedulerConfig{}))
+				task.Default().Start()
+				util.LogModuleInfo("system", "task scheduler started")
+			}
 		}
 		// Debug endpoints are off unless explicitly enabled at startup.
 		res.adminServer.SetDebugAPIEnabled(debugAPIEnabled)

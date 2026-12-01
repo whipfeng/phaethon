@@ -735,7 +735,8 @@ func (s *AdminServer) instructAndVerifyActivate(target, version string) error {
 	url := fmt.Sprintf("https://%s/api/packages/%s/activate", mesh.NodeDomain(target), vr.LocalID)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	// activate 与 validate 同源认证：裸请求在强制 token 的目标上是 401。
+	req, _, err := s.authedRequest(ctx, http.MethodPost, url, nil)
 	if err != nil {
 		return err
 	}

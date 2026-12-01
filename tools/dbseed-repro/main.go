@@ -17,7 +17,7 @@ func main() {
 		panic(err)
 	}
 	p := &config.Proxy{
-		Name: "proxy-a", Type: "H_TUNNEL", Password: "REDACTED",
+		Name: "proxy-a", Type: "H_TUNNEL", Password: "REDACTED-ROTATE-ME",
 		P2P: b(true), Enabled: b(true), UDP: b(false),
 	}
 	if err := db.PutProxy(p); err != nil {

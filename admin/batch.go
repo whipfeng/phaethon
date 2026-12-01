@@ -730,6 +730,14 @@ func (s *AdminServer) instructAndVerifyActivate(target, version string) error {
 		return err
 	}
 	if !vr.OK || vr.LocalID == "" {
+		// Idempotent success: the target is already at the requested version.
+		// The cheap pin precheck can fail transiently (mesh blip) and fall
+		// through to validate, which then reports "already running" — that is
+		// convergence, not rejection (real case: edge-b wave retry).
+		if strings.Contains(vr.Reason, "already running") {
+			util.LogModuleInfo("admin", "batch activate %s: validate says already running %s, treat as converged", target, version)
+			return nil
+		}
 		return fmt.Errorf("target rejected: %s", vr.Reason)
 	}
 	url := fmt.Sprintf("https://%s/api/packages/%s/activate", mesh.NodeDomain(target), vr.LocalID)

@@ -30,6 +30,11 @@ type LinkNIC struct {
 	// prefers the live sender value so an admin path-mtu change takes effect
 	// on the next recompute without recreating the link.
 	legMTU uint16
+	// confirmedPMTU is the DPLPMTUD-confirmed path MTU of this link's outbound
+	// UDP leg (0 = not confirmed / probing inactive), cached from the sender.
+	// LegMTU() combines it with the declaration: effective = min(declared,
+	// confirmed), treating 0 as "unknown" (never constrains).
+	confirmedPMTU uint16
 
 	// dispMu guards dispatcher: RemoveNIC calls Attach(nil) concurrently
 	// with inbound delivery.
@@ -166,14 +171,49 @@ func (l *LinkNIC) SetLegMTU(m uint16) {
 	l.legMTU = m
 }
 
-// LegMTU returns the declared underlay path MTU for this link (0 = undeclared).
-// When a sender is attached its live proxy config wins, so clearing or editing
-// path-mtu at runtime is reflected without a link teardown.
-func (l *LinkNIC) LegMTU() uint16 {
+// SetConfirmedPMTU caches the DPLPMTUD-confirmed path MTU for this link
+// (0 = unknown). Used only when no live sender is attached.
+func (l *LinkNIC) SetConfirmedPMTU(m uint16) {
+	l.confirmedPMTU = m
+}
+
+// confirmedPMTUValue returns the live confirmed probe value when a sender is
+// attached, else the cached one.
+func (l *LinkNIC) confirmedPMTUValue() uint16 {
 	if l.sender != nil {
-		return l.sender.GetLegMTU()
+		return l.sender.GetConfirmedPMTU()
 	}
-	return l.legMTU
+	return l.confirmedPMTU
+}
+
+// LegMTU returns the effective underlay path MTU for this link's outbound leg:
+// min(declared, confirmed) with 0 meaning "unknown/undeclared" (never
+// constrains). A declaration is an operator anchor ceiling; the probe-confirmed
+// value narrows it to what the path actually carries. When probing is inactive
+// (confirmed 0) this degrades to the old declared-only behaviour.
+func (l *LinkNIC) LegMTU() uint16 {
+	var declared uint16
+	if l.sender != nil {
+		declared = l.sender.GetLegMTU()
+	} else {
+		declared = l.legMTU
+	}
+	return effectiveLegMTU(declared, l.confirmedPMTUValue())
+}
+
+// effectiveLegMTU merges a declared anchor and a probe-confirmed value where 0
+// means "not set" and never constrains the other.
+func effectiveLegMTU(declared, confirmed uint16) uint16 {
+	switch {
+	case declared == 0:
+		return confirmed
+	case confirmed == 0:
+		return declared
+	case confirmed < declared:
+		return confirmed
+	default:
+		return declared
+	}
 }
 
 // Capabilities implements stack.LinkEndpoint.Capabilities.

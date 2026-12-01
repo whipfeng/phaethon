@@ -74,7 +74,7 @@ func TestParseDatagramFrameZeroCopy(t *testing.T) {
 }
 
 func TestIsLegFrame(t *testing.T) {
-	legit := []byte{FrameLinkPing, FrameLinkPong, FrameMeshPacket}
+	legit := []byte{FrameLinkPing, FrameLinkPong, FramePathProbe, FramePathProbeAck, FrameMeshPacket}
 	for _, ft := range legit {
 		if !IsLegFrame(ft) {
 			t.Fatalf("IsLegFrame(0x%02x) = false, want true", ft)

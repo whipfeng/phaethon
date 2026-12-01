@@ -27,6 +27,11 @@ type HTunnelCrypto struct {
 const htNonceSize = chacha20poly1305.NonceSizeX // 24
 const htOverhead = 16                           // Poly1305 tag
 
+// HTBodyOverhead is the extra length SealBody adds when encryption is enabled:
+// the 24-byte nonce prefix plus the 16-byte Poly1305 tag. Callers must add it
+// only when IsEnabled reports true.
+const HTBodyOverhead = htNonceSize + htOverhead
+
 // ErrHTAuthFailed indicates AEAD authentication failed.
 var ErrHTAuthFailed = errors.New("htunnel_crypto: authentication failed")
 

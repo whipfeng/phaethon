@@ -25,6 +25,7 @@ func (s *linkTestSender) GetRemoteSeq() uint16    { return s.remoteQ }
 func (s *linkTestSender) GetFriendlyName() string { return s.proxy }
 func (s *linkTestSender) HasProxy() bool          { return s.proxy != "" }
 func (s *linkTestSender) GetLegMTU() uint16       { return 0 }
+func (s *linkTestSender) GetConfirmedPMTU() uint16 { return 0 }
 func (s *linkTestSender) GetLinkNIC() *LinkNIC    { return nil }
 
 // TestRegisterPeerKeepsMultipleLinksToSameNode reproduces the desk-a case: two

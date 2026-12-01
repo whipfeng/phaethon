@@ -407,6 +407,15 @@ func (s *peerSender) GetLegMTU() uint16 {
 	return uint16(s.peer.proxy.PathMTUValue())
 }
 
+// GetConfirmedPMTU returns the DPLPMTUD-confirmed path MTU for this link's
+// outbound UDP leg (0 = not confirmed / probing inactive).
+func (s *peerSender) GetConfirmedPMTU() uint16 {
+	if s.peer == nil || s.peer.leg == nil {
+		return 0
+	}
+	return s.peer.leg.ConfirmedPMTU()
+}
+
 // HasProxy returns true if this peer was created with a proxy config (active/outbound connection).
 // Passive (inbound) peers have no proxy and should not advertise links.
 func (s *peerSender) HasProxy() bool {
@@ -822,7 +831,7 @@ func (p *Peer) resetDataQueues() {
 // localCapabilities is the capability set this build advertises in hello and
 // gossip (D25). Optional features are enabled per peer from the intersection
 // of both sides' sets.
-var localCapabilities = []string{mesh.CapabilityStripe, mesh.CapabilityMTUBudget}
+var localCapabilities = []string{mesh.CapabilityStripe, mesh.CapabilityMTUBudget, mesh.CapabilityMTUProbe}
 
 func (p *Peer) recordCapabilities(list []string) {
 	if len(list) == 0 {
@@ -844,6 +853,17 @@ func (p *Peer) SupportsCapability(name string) bool {
 		return true
 	}
 	return v.(map[string]bool)[name]
+}
+
+// SupportsMTUProbe reports whether the remote peer advertised the DPLPMTUD
+// probe capability. Unlike SupportsCapability, a peer with no advertised list
+// is treated as NOT supporting probing: enabling it against an ancient build
+// would only send probe frames that peer silently drops.
+func (p *Peer) SupportsMTUProbe() bool {
+	if p.peerCaps.Load() == nil {
+		return false
+	}
+	return p.SupportsCapability(mesh.CapabilityMTUProbe)
 }
 
 // CapabilityList returns the recorded remote capability names (empty when the
@@ -1703,6 +1723,7 @@ func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecr
 	// path MTU starts at 0 (no local proxy config); handleGossip inherits the
 	// active side's declaration once it arrives.
 	wrapped := newUDPLegTransport(stripe, false, legSecret, nil, 0)
+	wrapped.SetPMTUProbeGate(peer.SupportsMTUProbe)
 	peer.leg = wrapped
 	peer.transport = wrapped
 	m.mu.Lock()
@@ -2126,6 +2147,7 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 				util.LogModuleWarn("p2p", "[P2P] proxy %s: p2p_udp on but cannot resolve the peer IP", proxy.Name)
 			} else {
 				wrapped := newUDPLegTransport(base, true, p2pLegSecret(proxy), peerIP, uint16(proxy.PathMTUValue()))
+				wrapped.SetPMTUProbeGate(peer.SupportsMTUProbe)
 				peer.leg = wrapped
 				peer.transportMu.Lock()
 				peer.transport = wrapped

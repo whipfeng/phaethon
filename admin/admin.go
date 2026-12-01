@@ -48,6 +48,7 @@ import (
 	"phaethon/p2p"
 	"phaethon/reverse"
 	"phaethon/server"
+	"phaethon/task"
 	"phaethon/tun"
 	"phaethon/util"
 )
@@ -1604,6 +1605,20 @@ func (s *AdminServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/batch/pull", s.apiBatchPull)
 	mux.HandleFunc("/api/batch/activate", s.apiBatchActivate)
 	mux.HandleFunc("/api/batch/", s.apiBatchItem)
+	mux.HandleFunc("/api/tasks", s.apiTasks)
+	mux.HandleFunc("/api/tasks/batch", func(w http.ResponseWriter, r *http.Request) {
+		if sched := task.Default(); sched == nil {
+			httpError(w, "task scheduler not started", http.StatusServiceUnavailable)
+			return
+		}
+		if r.Method != http.MethodPost {
+			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.apiTasksBatch(w, r, task.Default())
+	})
+	mux.HandleFunc("/api/tasks/network", s.apiTasksNetwork)
+	mux.HandleFunc("/api/tasks/", s.apiTaskItem)
 	mux.HandleFunc("/api/peer-tokens", s.apiPeerTokens)
 	mux.HandleFunc("/api/peer-tokens/", s.apiPeerTokenItem)
 	mux.HandleFunc("/api/packages/pin", s.apiPackagePin)

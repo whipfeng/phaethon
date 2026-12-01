@@ -432,6 +432,16 @@ func (h *execHandle) MarkCommitted() {
 	util.LogModuleInfo("task", "task %s committed (不再可取消)", h.taskID)
 }
 
+// ListTasks 全量任务列表（展示用）。
+func (s *Scheduler) ListTasks() ([]*db.NodeTask, error) {
+	return db.ListNodeTasks(nil)
+}
+
+// GetTask 按 ID 读取任务（展示用）。
+func (s *Scheduler) GetTask(id string) (*db.NodeTask, error) {
+	return db.GetNodeTask(id)
+}
+
 // CreateTask 创建任务（T1 + T13 幂等重投）。返回 (任务, 是否新建)。
 func (s *Scheduler) CreateTask(req CreateRequest) (*db.NodeTask, bool, error) {
 	h, ok := Lookup(req.Type)

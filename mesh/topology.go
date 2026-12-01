@@ -193,6 +193,10 @@ const (
 	// per-path inner budgets. It is advertised for observability only: the
 	// field is self-describing, so a declaration is honoured regardless.
 	CapabilityMTUBudget = "mtu-budget"
+	// CapabilityMTUProbe means the peer implements the DPLPMTUD probe frames
+	// (FramePathProbe / FramePathProbeAck, design §12). Probing is enabled on a
+	// leg only when both ends advertise it.
+	CapabilityMTUProbe = "mtu-probe"
 )
 
 // GossipInfo is the gossip payload exchanged between nodes.

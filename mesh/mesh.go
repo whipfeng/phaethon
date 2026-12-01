@@ -89,6 +89,10 @@ type PeerSender interface {
 	// GetLegMTU returns the underlay path MTU declared for this link's
 	// outbound direction (0 = undeclared). Passive links always report 0.
 	GetLegMTU() uint16
+	// GetConfirmedPMTU returns the DPLPMTUD-confirmed path MTU for this link's
+	// outbound UDP leg (0 = not confirmed / probing inactive). Combined with
+	// GetLegMTU by LinkNIC.LegMTU into the effective budget.
+	GetConfirmedPMTU() uint16
 	// GossipFields returns this link's UDP leg negotiation fields (udp/udpPort)
 	// for gossip injection. Every gossip build path must inject them — a gossip
 	// without these fields reads as "not advertising" on the peer and tears

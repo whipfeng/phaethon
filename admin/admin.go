@@ -482,6 +482,8 @@ type AdminServer struct {
 
 	// GetCurrentVersion returns the current running version. Set by main package.
 	GetCurrentVersion func() string
+	// consoleMesh 控制台中转的 mesh 管理器（SetConsoleMesh 注入，main 接线一次）。
+	consoleMesh *mesh.MeshManager
 	// GetPlatform returns the compile-time platform identifier. Set by main package.
 	GetPlatform func() string
 	// GetArch returns the compile-time architecture identifier. Set by main package.

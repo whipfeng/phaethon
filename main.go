@@ -562,11 +562,16 @@ func run(prev *activeResources) (*activeResources, error) {
 			}
 			util.LogModuleInfo("system", "Admin server Start() completed")
 			// 节点任务编排（设计 docs/plans/node-task-orchestration-design.md）：
-			// 注册内置 handler 并启动调度器。仅本进程首次创建 admin 时接线。
+			// 注册内置 handler、注入控制台通道、启动调度器。仅本进程首次创建 admin 时接线。
+			res.adminServer.SetConsoleMesh(meshMgr)
 			if err := res.adminServer.RegisterTaskHandlers(); err != nil {
 				util.LogModuleError("system", "task handler register fail: %v", err)
 			} else if task.Default() == nil {
-				task.SetDefaultScheduler(task.NewScheduler(task.SchedulerConfig{}))
+				task.SetDefaultScheduler(task.NewScheduler(task.SchedulerConfig{
+					PeerTaskState: func(nodeID, taskID string) (string, error) {
+						return res.adminServer.QueryPeerTaskState(nodeID, taskID)
+					},
+				}))
 				task.Default().Start()
 				util.LogModuleInfo("system", "task scheduler started")
 			}

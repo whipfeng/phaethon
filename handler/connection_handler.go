@@ -57,6 +57,7 @@ type ConnectionHandler struct {
 	// Callback functions
 	isMeshIP         func(ip net.IP) bool
 	resolveForDirect func(domain string) ([]net.IP, error)
+	localConsoleAddr string
 }
 
 // ConnectionHandlerConfig holds the configuration for creating a ConnectionHandler.
@@ -69,6 +70,7 @@ type ConnectionHandlerConfig struct {
 	TUNConfig        *config.TUNConfig
 	IsMeshIP         func(ip net.IP) bool
 	ResolveForDirect func(domain string) ([]net.IP, error)
+	LocalConsoleAddr string
 }
 
 // NewConnectionHandler creates a new ConnectionHandler with the given configuration.
@@ -82,6 +84,7 @@ func NewConnectionHandler(cfg ConnectionHandlerConfig) *ConnectionHandler {
 		tunConfig:        cfg.TUNConfig,
 		isMeshIP:         cfg.IsMeshIP,
 		resolveForDirect: cfg.ResolveForDirect,
+		localConsoleAddr: cfg.LocalConsoleAddr,
 	}
 }
 
@@ -153,6 +156,13 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 			localNodeDomain = true
 			util.LogModuleDebug("handler", "[TCP-DEBUG] [%s] dstAddr %s is local mesh VIP -> will serve via admin handler", corrID, dstAddr)
 		}
+	}
+
+	// 控制台静态地址（subnet+9，设计 docs/plans/node-task-orchestration-design.md §5）：
+	// 节点间控制面按 nodeID→subnet 纯计算直拨本地址（无 DNS），命中即本地 admin handler。
+	if !localNodeDomain && h.localConsoleAddr != "" && dstAddr == h.localConsoleAddr {
+		localNodeDomain = true
+		util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-CONSOLE] [%s] dstAddr %s is console addr (subnet+9) -> will serve via admin handler", corrID, dstAddr)
 	}
 
 	// Check if dstAddr is in local mesh subnet (for mesh domain access)

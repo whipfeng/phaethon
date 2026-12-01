@@ -31,6 +31,7 @@ func (f *fakePeerSender) GetRemoteSeq() uint16    { return 0 }
 func (f *fakePeerSender) GetFriendlyName() string { return "qgw" }
 func (f *fakePeerSender) HasProxy() bool          { return false }
 func (f *fakePeerSender) GetLegMTU() uint16       { return 0 }
+func (f *fakePeerSender) GetConfirmedPMTU() uint16 { return 0 }
 func (f *fakePeerSender) GetLinkNIC() *LinkNIC    { return nil }
 
 // TestOrdinaryUDPViaLinkNICWrite reproduces the QG production error:

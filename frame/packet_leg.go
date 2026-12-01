@@ -43,5 +43,9 @@ func ParseDatagramFrame(datagram []byte) (byte, []byte, error) {
 // Gossip (0x12) stays on TCP permanently — it doubles as the negotiation
 // channel — so it is deliberately not a leg frame.
 func IsLegFrame(frameType byte) bool {
-	return frameType == FrameLinkPing || frameType == FrameLinkPong || frameType == FrameMeshPacket
+	return frameType == FrameLinkPing ||
+		frameType == FrameLinkPong ||
+		frameType == FramePathProbe ||
+		frameType == FramePathProbeAck ||
+		frameType == FrameMeshPacket
 }

@@ -83,6 +83,17 @@ type udpLegTransport struct {
 	// diagnostic; it never truncates or reroutes.
 	declaredMTU atomic.Uint32
 
+	// prober runs this leg's DPLPMTUD state machine (design §12). Confirmed
+	// sizes feed the mesh budget chain via ConfirmedPMTU. proberMu guards both
+	// the prober and probeGate; the recv path and the 1s tick are the only
+	// writers, so contention is negligible.
+	proberMu sync.Mutex
+	prober   *pmtuProber
+	// probeGate reports whether the remote peer supports path probing (both
+	// ends must speak the capability). Nil disables probing — the safe
+	// mixed-run default, since an older peer would just drop probe frames.
+	probeGate func() bool
+
 	// legCrypto seals/opens every leg datagram with the credential of the
 	// proxy link this leg belongs to (h_tunnel/trojan password, or socks5
 	// password when configured). Empty means plaintext. Both ends derive the
@@ -123,6 +134,7 @@ func newUDPLegTransport(base frame.FrameTransport, active bool, legSecret string
 		closed: make(chan struct{}),
 	}
 	t.declaredMTU.Store(uint32(declaredMTU))
+	t.prober = newPMTUProber(declaredMTU, defaultPMTUTimings)
 	t.setLegCrypto(legSecret)
 	go t.baseReadLoop()
 	go t.tickLoop()
@@ -290,9 +302,103 @@ func (t *udpLegTransport) SetDeclaredMTU(m uint16) {
 			return
 		}
 		if t.declaredMTU.CompareAndSwap(cur, uint32(m)) {
+			t.proberMu.Lock()
+			if t.prober != nil {
+				t.prober.SetCeiling(m)
+			}
+			t.proberMu.Unlock()
 			return
 		}
 	}
+}
+
+// ConfirmedPMTU returns the DPLPMTUD-confirmed path MTU for this leg, or 0
+// while probing is inactive/unsupported. The mesh budget chain treats 0 as
+// "unknown" and never lets it constrain the declared value.
+func (t *udpLegTransport) ConfirmedPMTU() uint16 {
+	t.proberMu.Lock()
+	defer t.proberMu.Unlock()
+	if t.prober == nil || !t.prober.Enabled() {
+		return 0
+	}
+	return t.prober.Confirmed()
+}
+
+// SetPMTUProbeGate installs the capability gate: probing stays disabled until
+// fn reports that the remote peer speaks the probe capability. Called by the
+// p2p layer once the session's peer is known.
+func (t *udpLegTransport) SetPMTUProbeGate(fn func() bool) {
+	t.proberMu.Lock()
+	t.probeGate = fn
+	t.proberMu.Unlock()
+}
+
+// cryptoOverhead is the per-datagram cipher expansion (nonce + tag), added only
+// while encryption is enabled.
+func (t *udpLegTransport) cryptoOverhead() int {
+	if c := t.legCrypto.Load(); c != nil && c.IsEnabled() {
+		return util.HTBodyOverhead
+	}
+	return 0
+}
+
+// tickProber drives the DPLPMTUD state machine once per second and emits any
+// probe the machine asks for. Probes only ride an established UDP channel;
+// otherwise the prober's confirmed value would describe the TCP carrier.
+func (t *udpLegTransport) tickProber(now time.Time) {
+	t.proberMu.Lock()
+	if t.prober == nil {
+		t.proberMu.Unlock()
+		return
+	}
+	enabled := t.probeGate != nil && t.probeGate()
+	t.prober.SetEnabled(enabled)
+	if !enabled || !t.routeProbeViaUDP() {
+		t.proberMu.Unlock()
+		return
+	}
+	act := t.prober.Tick(now)
+	t.proberMu.Unlock()
+	if act.send {
+		t.sendPathProbe(act.seq, act.candidate)
+	}
+}
+
+// sendPathProbe emits one FramePathProbe padded so the sealed datagram is
+// exactly `candidate` on the wire: candidate − 28 (outer IP+UDP) − frame header
+// − cipher expansion. The receiver only reads seq+size; padding is ignored.
+func (t *udpLegTransport) sendPathProbe(seq uint32, candidate uint16) {
+	payloadTotal := int(candidate) - 28 - frame.FrameHeaderSize - t.cryptoOverhead()
+	if payloadTotal < frame.PathProbeHeaderSize {
+		payloadTotal = frame.PathProbeHeaderSize
+	}
+	t.writeLeg(frame.FramePathProbe, frame.EncodePathProbe(seq, candidate, payloadTotal))
+}
+
+// handlePathProbe answers an inbound probe by echoing seq+size. Only peers that
+// enabled probing ask; a reply is cheap and tells them the size arrived.
+func (t *udpLegTransport) handlePathProbe(seq uint32, candidate uint16) {
+	t.writeLeg(frame.FramePathProbeAck, frame.EncodePathProbeAck(seq, candidate))
+}
+
+// handlePathProbeAck feeds a peer's echo to the state machine, confirming the
+// in-flight candidate.
+func (t *udpLegTransport) handlePathProbeAck(now time.Time, seq uint32) {
+	t.proberMu.Lock()
+	if t.prober != nil {
+		t.prober.OnAck(now, seq)
+	}
+	t.proberMu.Unlock()
+}
+
+// resetProber restarts the search from baseline after a link/route/interface
+// rebuild (design §12.2 "事件 = 链路重建 → 全量重探").
+func (t *udpLegTransport) resetProber(now time.Time) {
+	t.proberMu.Lock()
+	if t.prober != nil {
+		t.prober.Event(now)
+	}
+	t.proberMu.Unlock()
 }
 
 // writeLeg fire-and-forgets one frame datagram. Errors are drops by contract
@@ -463,6 +569,21 @@ func (t *udpLegTransport) pcReadLoop(pc net.PacketConn) {
 		t.fsmMu.Unlock()
 		atomic.AddUint64(&t.legIn, 1)
 		atomic.StoreInt64(&t.lastInNano, time.Now().UnixNano())
+		// Path-MTU probes are leg-layer signalling: handle them in place and
+		// never surface to the session. They still refresh liveness above, so a
+		// quiet leg kept alive by probes does not look like a black hole.
+		switch ft {
+		case frame.FramePathProbe:
+			if seq, cand, ok := frame.ParsePathProbe(payload); ok {
+				t.handlePathProbe(seq, cand)
+			}
+			continue
+		case frame.FramePathProbeAck:
+			if seq, _, ok := frame.ParsePathProbeAck(payload); ok {
+				t.handlePathProbeAck(time.Now(), seq)
+			}
+			continue
+		}
 		pkt := make([]byte, len(payload))
 		copy(pkt, payload)
 		select {
@@ -500,6 +621,7 @@ func (t *udpLegTransport) tickLoop() {
 			t.executeActions(acts)
 			t.maybeRedial(now)
 			t.checkLegSilence(now)
+			t.tickProber(now)
 		}
 	}
 }
@@ -649,6 +771,7 @@ func (t *udpLegTransport) spawnDial() {
 			return
 		}
 		util.LogModuleInfo("p2p", "[UDP-LEG] local UDP channel bound on %s -> peer %s", pc.LocalAddr(), t.peerIP)
+		t.resetProber(time.Now()) // fresh channel = fresh path; re-probe from baseline
 		t.fsmMu.Lock()
 		acts := t.fsm.OnChannelResult(time.Now(), true)
 		t.fsmMu.Unlock()

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -42,6 +43,26 @@ func upgradeLog(format string, args ...interface{}) {
 	}
 	defer f.Close()
 	fmt.Fprintf(f, "%s %s\n", time.Now().Format(time.RFC3339), fmt.Sprintf(format, args...))
+}
+
+// rateLimitedRequestLog writes an upgradeLog line at most once per minute.
+// Used for poll-path diagnostics that would otherwise spam the audit trail
+// every 2s tick.
+var lastRequestLogNano atomic.Int64
+
+// lastPollLogNano rate-limits the monitor loop's upgrade-poll heartbeat
+// (one line per 30s) in main.go's upgradeTicker case.
+var lastPollLogNano atomic.Int64
+
+func rateLimitedRequestLog(format string, args ...interface{}) {
+	now := time.Now().UnixNano()
+	last := lastRequestLogNano.Load()
+	if now-last < int64(time.Minute) {
+		return
+	}
+	if lastRequestLogNano.CompareAndSwap(last, now) {
+		upgradeLog(format, args...)
+	}
 }
 
 // findPkgForVersion locates a signed package in data/packages that matches this
@@ -438,6 +459,19 @@ func rollbackUpgrade(exe string, fallback *childProcess, fromVersion string, req
 func tryApplyUpgrade(exe string, cp *childProcess, pid int, stopping *atomic.Bool) (*childProcess, int, bool, bool) {
 	req := upgrade.ReadRequest()
 	if req == nil {
+		// Diagnostic (§3.7): a request file that exists but cannot be read or
+		// parsed is silently swallowed here — the operator sees "activate OK"
+		// and a pin that never moves. Rate-limited to one line per minute.
+		if fi, err := os.Stat(upgrade.RequestPath); err == nil {
+			if data, rerr := os.ReadFile(upgrade.RequestPath); rerr != nil {
+				rateLimitedRequestLog("request file unreadable: %v", rerr)
+			} else {
+				var probe upgrade.Request
+				jerr := json.Unmarshal(data, &probe)
+				rateLimitedRequestLog("request file present (%d bytes, mtime=%s) but rejected: json=%v version=%q",
+					fi.Size(), fi.ModTime().Format("15:04:05"), jerr, probe.Version)
+			}
+		}
 		return nil, 0, false, false
 	}
 	upgradeLog("request observed: target=%s", req.Version)

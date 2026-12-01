@@ -1199,9 +1199,31 @@ details summary { color: var(--accent); font-size: 0.88rem; user-select: none; }
 
     .main-content {
         margin-left: 0;
-        padding: 1rem;
-        /* 底部导航 60px + 安全区 + 充分余量：任何页面展开卡片尾部都不被遮挡 */
-        padding-bottom: calc(120px + env(safe-area-inset-bottom, 0px));
+        padding: 0.75rem;
+        /* 底部导航显示时 52px + 安全区 + 余量（导航下滑自动隐藏） */
+        padding-bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+    }
+
+    /* 顶栏紧凑化：手机上少占竖向空间 */
+    .top-bar {
+        margin-bottom: 0.75rem;
+        padding-bottom: 0.5rem;
+    }
+    .top-bar h2 { font-size: 1.15rem; }
+
+    /* 底部导航：下滑收起（translateY），上滑出现 */
+    .bottom-nav {
+        display: flex;
+        position: fixed;
+        bottom: 0;
+        left: 0;
+        right: 0;
+        height: 52px;
+        padding-bottom: env(safe-area-inset-bottom, 0px);
+        transition: transform 0.25s ease;
+    }
+    .bottom-nav.nav-hidden {
+        transform: translateY(110%);
     }
 
     /* Prevent horizontal overflow */
@@ -1253,7 +1275,6 @@ details summary { color: var(--accent); font-size: 0.88rem; user-select: none; }
         bottom: 0;
         left: 0;
         right: 0;
-        height: 60px;
         background: rgba(13, 17, 23, 0.85);
         backdrop-filter: blur(10px);
         -webkit-backdrop-filter: blur(10px);

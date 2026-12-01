@@ -8,7 +8,7 @@
 ## 0. 设计原则（用户 2026-12-01 确认）
 
 1. **驱动端零状态**：驱动端/控制台只是**展示与触发的通道**——投递任务、聚合展示、转发取消，不持久化任何编排状态。权威状态永远只在目标节点的任务表里。
-2. **控制面走 mesh 原生帧**：任务控制（创建/查询/取消）是**一等 mesh 帧协议**（nodeID 直达，无 DNS 解析、无 OS socket/TUN 回环、无 HTTP），复用 leg 控制帧通道。不是"HTTP over mesh"。
+2. **控制面走 gVisor socket 直连控制台地址**：不新增帧协议。控制台地址固定为 **subnet+9**（`100.×.×.9`，地址计划保留区 `.5-.9=future` 内，fakeIP 池 skip=9 不变，零范围改动——mesh.go:521 实锤）。用本节点 gVisor netstack socket 直接拨目标 subnet+9 的控制台 API，HTTP over netstack；nodeID→subnet 是本地 topology 纯计算——节点间控制面彻底无 DNS。
 3. **任务是一等抽象**：可扩展做任何事情，拉取/激活只是内置两个。
 4. **支持执行时间、取消、依赖 DAG**；不需要波次。
 
@@ -19,7 +19,7 @@
 2. **目标端自治执行**：节点自己定时扫描任务表、推进状态机、自己确认自己的执行结果。
 3. **跨重启续跑**：任务表持久化在节点 db；激活任务跨自身重启后由新 worker 续跑确认。
 4. **幂等与可重投**：幂等键去重；重复投递无害；失败任务可显式重新武装。
-5. **控制面免 DNS**：帧按 nodeID 经既有 mesh 链路直达，mesh DNS 故障不再影响任务控制。
+5. **控制面免 DNS**：按 subnet+9 地址经 gVisor socket 直达，mesh DNS 故障不再影响任务控制。
 
 ### 非目标
 - 不做跨节点分布式事务（激活是幂等收敛操作）。
@@ -33,13 +33,13 @@
    │  HTTP（本机 admin，唯一 OS 路径，仅本节点中转）
    ▼
 本节点中转 relay（无状态：转发帧、聚合应答）
-   │  FrameTaskCreate / FrameTaskQuery / FrameTaskCancel（mesh 原生帧，nodeID 直达）
+   │  HTTP over gVisor socket → 目标 subnet+9 控制台 API（nodeID→subnet 本地计算，无 DNS）
    ▼
 目标节点 mesh 层 ──▶ 本地任务系统（唯一权威状态）
                       任务表(db) + 调度器(10s tick) + TaskHandler 注册表
 ```
 
-- **节点端**：任务表 + 调度器 + 类型注册表 + 帧处理器。节点间通过任务查询帧互相解析跨节点依赖。
+- **节点端**：任务表 + 调度器 + 类型注册表。控制台 API 同时服务浏览器与本节点 gVisor socket 拨入（同一套 /api/tasks）。
 - **驱动端/控制台**：仅通道。浏览器 → 本节点 admin HTTP（中转）→ mesh 帧到各目标 → 聚合应答原样返回。中转不落库、不编排、不缓存。
 - **跨节点依赖**：依赖引用形如 `<nodeID>/<taskID>`，由**依赖所在节点自己在到期时经查询帧检查依赖任务状态**——满足则跑，未满足继续等（对端不可达≠失败，下轮再查）。
 
@@ -78,11 +78,11 @@ type NodeTask struct {
 
 | # | 当前态 | 触发条件 | 迁移到 | 执行者 |
 |---|--------|----------|--------|--------|
-| T1 | —（创建） | FrameTaskCreate 校验通过（类型已注册、参数合法、依赖引用格式合法） | scheduled | 目标节点 |
+| T1 | —（创建） | 任务创建请求校验通过（类型已注册、参数合法、依赖引用格式合法）（类型已注册、参数合法、依赖引用格式合法） | scheduled | 目标节点 |
 | T2 | scheduled | tick：NotBefore 已到 **且** 依赖全部 succeeded **且** 无退避限制 | running | 调度器 |
 | T3 | scheduled | tick：依赖中任一处于 failed/skipped/cancelled | skipped("依赖失败") | 调度器 |
 | T4 | scheduled | tick：NotBefore 未到 / 依赖未满足 / 对端查询失败 / 退避未到 | scheduled（原地等待） | 调度器 |
-| T5 | scheduled | 收到 FrameTaskCancel | cancelled | 目标节点 |
+| T5 | scheduled | 收到取消请求 | cancelled | 目标节点 |
 | T6 | running | handler 返回成功 | succeeded(Result) | handler |
 | T7 | running | handler 返回错误 且 attempts<MaxAttempts | scheduled(NextRetryAt=now+30s×2^attempts) | 调度器 |
 | T8 | running | handler 返回错误 且 attempts≥MaxAttempts | failed(LastError) | 调度器 |
@@ -145,30 +145,24 @@ type TaskHandler interface {
 ### 4.5 执行时间
 - NotBefore 按**目标节点本地时钟**解释；跨节点错峰由投递方换算或用依赖表达。
 
-## 5. mesh 帧协议（控制面）
+## 5. 控制面传输与地址规划
 
-帧号占用现状：0x12 gossip、0x14/0x15 link ping/pong、0x16 attach、0x17/0x18 lane、0x19/0x1A path probe。任务控制帧占用 **0x1B-0x1E**：
+**控制台地址**：每节点 `subnet+9`（如 qg=100.0.0.9、gg=100.79.0.9）。地址计划（mesh.go:521）：`.0=网络、.1=VIP、.2=hostIP、.3=GIP、.4=EIP、.5-.8=保留、.9=控制台、.10+=fakeIP 池`（池 skip=9 不变）。
 
-| 帧类型 | 值 | 方向 | 载荷 | 应答 |
-|--------|-----|------|------|------|
-| FrameTaskCreate | 0x1B | 投递方→目标 | {idempotency_key, type, params, not_before, depends_on, group, token} | FrameTaskAck |
-| FrameTaskQuery | 0x1C | 任意→目标 | {task_ids[], filter{state,type,group}, token} | FrameTaskState |
-| FrameTaskCancel | 0x1D | 投递方→目标 | {task_id, token} | FrameTaskAck |
-| FrameTaskAck | 0x1E | 目标→来源 | {ok, task_id, state, error?} / FrameTaskState{tasks[]} | — |
+**接收端静态规则**（需实现）：handleConn/RouteSelector 增加 `dst == 本subnet+9 → localNodeDomain → adminHandler.ServeConn`（现靠 fakeIP 域名反查识别，静态地址查不到会漏；同 VIP/GIP 例外模式）。
 
-- 路由：帧按 nodeID 经既有 mesh 链路直达（复用 gossip 的路由选择），**无 DNS、无 OS socket**；目标不可达时投递方稍后重试（幂等键保证安全）。
-- 认证：载荷携带 peer token，语义与现有 admin token 一致（拿到 token=对方授权操作它）。
-- IsLegFrame：任务帧纳入 leg 帧集合（控制面不依赖 TCP 会话建立）。
-- 大小：create 载荷含 params，控制在 leg 预算内（>1KB 的 params 走多帧或后续扩展，本期类型 params 均为小 JSON）。
+**拨号端**：gVisor socket RoundTripper——nodeID→subnet（本地 topology/gossip 纯计算）→ 拨 `subnet+9`，HTTP over netstack；目标不可达=连接失败，投递方按幂等键重试。
+
+**兼容**：`nodeID.phn` 域名路径（浏览器）保持不变，两套并存。
 
 ## 6. API（控制台↔本节点，唯一 OS HTTP 路径，中转无状态）
 
 | 方法 | 路径 | 语义 |
 |------|------|------|
-| POST | `/api/tasks` | 经本节点向目标发 FrameTaskCreate `{target, type, params, ...}` → 转发 ack |
-| POST | `/api/tasks/batch` | 向多目标原子发一组创建帧（逐目标 ack 汇总返回） |
-| GET | `/api/tasks/network` | 对多目标发 FrameTaskQuery 并聚合（`?targets=&group=&state=`），原样返回，不落库 |
-| POST | `/api/tasks/{id}/cancel` | 经本节点向目标发 FrameTaskCancel |
+| POST | `/api/tasks` | 经本节点向目标 subnet+9 发创建请求 `{target, type, params, ...}` → 转发应答 |
+| POST | `/api/tasks/batch` | 向多目标原子发一组创建请求（逐目标应答汇总返回） |
+| GET | `/api/tasks/network` | 对多目标发查询并聚合（`?targets=&group=&state=`），原样返回，不落库 |
+| POST | `/api/tasks/{id}/cancel` | 经本节点向目标转发取消 |
 
 ## 7. 存储与保留
 
@@ -178,7 +172,7 @@ type TaskHandler interface {
 
 ## 8. 兼容与灰度
 
-1. **旧目标节点**（无任务帧，如 v0.8.3-178）：FrameTaskCreate 超时/不支持 → 控制台回退现有同步 instruct 路径（行为与今晚一致），全网升级后自然消亡。
+1. **旧目标节点**（无任务 API，如 v0.8.3-178）：创建请求 404 → 控制台直接报错提示"先升级目标"，不做兼容分支。
 2. **控制台批量页**：本期 API/帧先行；批量页切到 `/api/tasks/network` 聚合视图作为后续 UI 任务，期间旧端点保留 deprecated。
 3. **上线顺序**：随版本发布，边缘→核心。
 
@@ -189,19 +183,20 @@ type TaskHandler interface {
 | 激活重启腰斩其他任务 | 激活独占调度（4.1）；被腰斩任务 T11 标 failed 可重新武装 |
 | 目标时钟偏移导致 not_before 失准 | 按目标本地时钟解释；精确顺序用依赖表达 |
 | 跨节点依赖查询风暴 | 每任务每 tick 至多一帧；summary 帧支持批量 |
-| 任务帧在 leg 预算外 | params 大小校验，超限 400 |
+| params 超大 | 创建时校验，超限 400 |
 | 控制台聚合查询慢（N 节点×往返） | FrameTaskQuery 批量 + 并发扇出；前端增量刷新 |
 | 已知 watchdog 异常（handoff 子代 4h 后不消费 upgrade-request，未复现） | 与本设计正交；v0.8.4-8 诊断已部署，复发时 upgrade.log 定位 |
-| 帧通道不可用（链路全断） | 任务帧是唯一控制面，链路恢复后投递自动重试（幂等）；已落库任务不受影响，本地继续执行 |
+| 控制链路全断 | 投递按幂等键自动重试；已落库任务不受影响，本地继续执行 |
 
 ## 10. 实施切片
 
 1. **切片 1**：db/tasks.go（存储+幂等键+Group 索引）+ TaskHandler 注册表 + 调度器 + 状态机单测（T1-T14 全覆盖）
 2. **切片 2**：内置 pull / activate handler（activate 两阶段自确认+跨重启续跑）+ 单测
-3. **切片 3**：mesh 帧协议（0x1B-0x1E 编解码+IsLegFrame+节点端帧处理器）+ 单测
+3. **切片 3**：subnet+9 静态规则（接收端识别）+ gVisor socket RoundTripper + 单测
 4. **切片 4**：控制台中转 API（/api/tasks 系列）+ 认证 + 单测
 5. **切片 5**（后续 UI 任务）：控制台批量页切任务聚合视图
 
 **更新日志**
-- 2026-12-01 v2：按用户确认修订——驱动端零状态（删除 plans 桶与驱动端编排器）、控制面改为 mesh 原生帧（0x1B-0x1E，nodeID 直达无 DNS）、补全 T1-T14 状态机枚举、Group 标签替代计划分组
+- 2026-12-01 v3：控制面定为 gVisor socket 拨 subnet+9 控制台地址（不新增帧协议）；动作语义由 handler 幂等性承担（去掉激活两阶段特例与旧节点兼容分支），重启打断走通用重试
+- 2026-12-01 v2：驱动端零状态（删除 plans 桶与驱动端编排器）、补全 T1-T14 状态机枚举、Group 标签替代计划分组
 - 2026-12-01 v1：初稿

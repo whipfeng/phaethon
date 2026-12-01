@@ -2148,6 +2148,14 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 			} else {
 				wrapped := newUDPLegTransport(base, true, p2pLegSecret(proxy), peerIP, uint16(proxy.PathMTUValue()))
 				wrapped.SetPMTUProbeGate(peer.SupportsMTUProbe)
+				// The proxy snapshot passed to StartPeer is not refreshed on a
+				// path-mtu PATCH, so poll the live config instead.
+				wrapped.SetDeclaredMTUSource(func() uint16 {
+					if p, err := db.GetProxy(proxy.Name); err == nil && p != nil {
+						return uint16(p.PathMTUValue())
+					}
+					return uint16(proxy.PathMTUValue())
+				})
 				peer.leg = wrapped
 				peer.transportMu.Lock()
 				peer.transport = wrapped
@@ -2527,13 +2535,12 @@ func (m *P2PManager) handleGossip(peer *Peer, payload []byte) {
 	// Passive-side legs carry no local proxy config, so their declared budget
 	// is unknown when the leg is built. The active peer declares this very
 	// link's path MTU in its own LSA; a leg's underlay MTU is a property of the
-	// wire shared by both directions, so inherit it here. The route plane
-	// already clamps from the merged topology graph; this keeps the leg's
-	// oversize diagnostic honest for the reverse direction.
+	// wire shared by both directions, so the passive side mirrors it live here.
+	// A zero value means the peer withdrew the declaration and clears the
+	// inherited one; the active side ignores this (own config is authoritative)
+	// so a peer that declares nothing cannot clamp it.
 	if peer.leg != nil {
-		if mtu := peerDeclaredLinkMTU(info, m.nodeId); mtu != 0 {
-			peer.leg.SetDeclaredMTU(mtu)
-		}
+		peer.leg.SetPeerDeclaredMTU(peerDeclaredLinkMTU(info, m.nodeId))
 	}
 
 	// LaneAck gating fields (§3.2): gossip is the periodic fallback channel

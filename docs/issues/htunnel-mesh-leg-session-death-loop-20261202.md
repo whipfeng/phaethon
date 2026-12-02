@@ -1,7 +1,7 @@
 # htunnel MESH 腿激活导致 BIND 会话死亡循环
 
 **创建时间**: 2026-12-02
-**状态**: 诊断完成，待修复方案评审
+**状态**: 已修复并验证（v0.8.4-52-g4224a034）
 **优先级**: 高（阻塞 ht 改造的 MESH 腿功能验证，htunnel_p2p_control_data_planes.md 落地功能不可用）
 
 ## 问题描述
@@ -103,7 +103,7 @@ EOF（可能只是"该批次无帧"或"写循环正常收尾"）被服务端当�
    区分"没日志"与"没写日志"；排查时需先经 `/api/log-levels` 提级再取证。
 4. 心跳日志 fmt 参数错位（`seq=%!d(string=MB_HT)`）——纯外观，顺手修。
 
-## 修复方向（待评审）
+## 修复方向（评审后未采纳，见下节实际方案）
 
 方向 A：服务端区分通道 POST EOF 的语义——优雅收尾（客户端显式结束批次）
 不判死，只有心跳超时（30s 无任何请求）才判死；
@@ -112,6 +112,44 @@ EOF（可能只是"该批次无帧"或"写循环正常收尾"）被服务端当�
 方向 C：两者结合 + 为 `[MESH-LEG]` 失败路径补日志（当前 feedResult(false)
 静默，故障不可观测）。
 
+## 实际修复方案（已实施，非上述三方向）
+
+探测回执改为**带外**（pong 恒走 BIND 控制平面），腿的失败不再牵连会话活性：
+
+1. `64d8dcf2`：MESH 腿探测 ping 走腿，匹配的 pong 恒走 BIND 控制平面
+   （按 ping 序列号回执）。探测窗口 K=4s 内无匹配 pong → 整条腿撤回 BIND
+   （backoff），R=60s 后重试；**会话本身不关闭**。只有 BIND 也收不到 pong 时，
+   才由普通 P2P 活性路径（5s 超时 × 连续 10 次）判死。
+2. `4224a034`：mesh 层周期性 gossip 构建路径补注入 MESH 意愿位——
+   此前每轮 gossip 会用默认值覆盖 peer 的 `remoteMesh=false`，命中对端 FSM
+   回退，腿永远无法稳定激活。同时 `p2p.MeshCapable()` 供 gossip 侧判定。
+3. `dialer/htunnel_carrier.go`：WS 载具永不支持 MESH 腿（`SupportsMeshLeg()`），
+   测试时用 `PHAETHON_HT_SERVER_NO_WS=<port>` 让 WS 握手被拒、回退 HTTP/BIND。
+
+## 修复验证（API 实锤，2026-12-03）
+
+环境：mb（darwin/amd64，198.51.100.88）起 h_tunnel `:39001` 且
+`PHAETHON_HT_SERVER_NO_WS=39001`；qgw（win7/amd64）建 `MB_HT`
+（HTTP 载具，`url=http://198.51.100.88:39001`，p2p=true）。两端均为
+`v0.8.4-52-g4224a034`（qgw pin current 已确认）。
+
+采样窗口 `02:53:39 ~ 02:58:41`（>5 分钟；mb 进程 02:49:08 重启，链路已持续约 10 分钟）：
+
+| 观测点 | qgw `/api/p2p` | mb `/api/p2p` |
+|---|---|---|
+| transport | `mesh` 全程不变 | `mesh` 全程不变 |
+| mesh 腿 phase | `active` 全程不变 | `passive`（被动侧无 FSM，符合设计） |
+| 计数 | `meshLegOut` 294 → 9934 单调递增，无归零 | `meshIn` 345 → 9969 单调递增 |
+| 会话 | `status=upToDate` 全程 | peer `id=4` 全程不变（未重建） |
+
+- `02:54:19 ~ 02:54:40` 出现一次数据突发（318 → 4714 → 9674），突发后腿保持
+  active、计数继续单调——active 后数据确实走 MESH 腿，且突发不会丢腿。
+- `legDrops`/`legOversize` 均为 0（omitempty 字段未出现）。
+- 旧故障特征（每 16~27s 会话重建、计数归零、phase 打回 backoff）在窗口内
+  **一次未复现**。
+
 ## 更新日志
 
 - 2026-12-02: 初稿，含完整证据链与复现步骤（mb/qgw LAN 拓扑实测）。
+- 2026-12-03: 补"实际修复方案"与修复验证（v0.8.4-52-g4224a034，5 分钟
+   API 采样，无会话重建）。

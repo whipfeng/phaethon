@@ -43,10 +43,17 @@ type orderedInbox struct {
 }
 
 func newOrderedInbox(deliver func(orderedBatch), closed <-chan struct{}) *orderedInbox {
+	// The legacy single-channel carrier numbers its first data batch as 1.
+	return newOrderedInboxFrom(deliver, closed, 1)
+}
+
+// newOrderedInboxFrom builds an inbox whose first expected sequence is start.
+// A start of 0 means "adopt the first batch's sequence as the base": the MESH
+// leg reuses one passive carrier across active reconnects, so a fresh X-L
+// request set cannot assume the server restarts X-B numbering at 1.
+func newOrderedInboxFrom(deliver func(orderedBatch), closed <-chan struct{}, start uint64) *orderedInbox {
 	o := &orderedInbox{
-		// The server numbers the first data batch of a channel as 1, so the
-		// expected base is known from the start.
-		next:        1,
+		next:        start,
 		pending:     make(map[uint64]orderedBatch),
 		lastAdvance: time.Now(),
 		deliver:     deliver,
@@ -63,6 +70,12 @@ func newOrderedInbox(deliver func(orderedBatch), closed <-chan struct{}) *ordere
 func (o *orderedInbox) push(seq uint64, b orderedBatch) {
 	o.mu.Lock()
 	now := time.Now()
+	if o.next == 0 {
+		// Sync mode: the carrier already had a live numbering before this
+		// inbox existed, so adopt the first batch as the base.
+		o.next = seq
+		o.lastAdvance = now
+	}
 	if seq < o.next {
 		o.mu.Unlock()
 		return // stale duplicate

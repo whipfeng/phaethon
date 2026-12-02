@@ -36,8 +36,10 @@ type htMeshLegTransport struct {
 
 	sendSem chan struct{}
 
-	seqMu    sync.Mutex
-	writeSeq uint64
+	// nextWriteSeq is link-scoped: it lives on the p2p side and survives this
+	// transport's reconnects, so the passive reorder buffer (X-S) keeps
+	// advancing instead of seeing a restarted 1.
+	nextWriteSeq func() uint64
 
 	ctrlCh chan recvResult
 	dataCh chan recvResult
@@ -54,24 +56,30 @@ const (
 	meshLegPostLimit = 10 * time.Second
 )
 
-func dialHTMeshLeg(p *config.Proxy, seq uint16) (frame.FrameTransport, error) {
+func dialHTMeshLeg(p *config.Proxy, seq uint16, nextWriteSeq func() uint64) (frame.FrameTransport, error) {
 	if seq == 0 {
 		return nil, fmt.Errorf("htunnel-meshleg: link seq is zero")
 	}
+	if nextWriteSeq == nil {
+		return nil, fmt.Errorf("htunnel-meshleg: nextWriteSeq is nil")
+	}
 	htConfig := config.HTunnel()
 	t := &htMeshLegTransport{
-		proxy:   p,
-		seq:     seq,
-		client:  sharedHTunnelClient(p),
-		crypto:  util.NewHTunnelCrypto(p.Password),
-		sendSem: make(chan struct{}, htConfig.GetPoolSize()),
-		ctrlCh:  make(chan recvResult, 16),
-		dataCh:  make(chan recvResult, 256),
-		closed:  make(chan struct{}),
+		proxy:        p,
+		seq:          seq,
+		client:       sharedHTunnelClient(p),
+		crypto:       util.NewHTunnelCrypto(p.Password),
+		sendSem:      make(chan struct{}, htConfig.GetPoolSize()),
+		nextWriteSeq: nextWriteSeq,
+		ctrlCh:       make(chan recvResult, 16),
+		dataCh:       make(chan recvResult, 256),
+		closed:       make(chan struct{}),
 	}
-	t.inbox = newOrderedInbox(func(b orderedBatch) {
+	// The passive carrier may have survived a previous request set, so its X-B
+	// base is unknown: sync to the first batch instead of assuming 1.
+	t.inbox = newOrderedInboxFrom(func(b orderedBatch) {
 		t.processBatchBody(b.body, b.readSeq)
-	}, t.closed)
+	}, t.closed, 0)
 	for i := 0; i < meshLegGetLoops; i++ {
 		go t.recvLoop()
 	}
@@ -126,10 +134,7 @@ func (t *htMeshLegTransport) sendFrame(frameType byte, payload []byte) error {
 // post sends one frame batch asynchronously. writeSeq orders concurrent POSTs
 // on the passive side (X-S), exactly like the retired direct carrier.
 func (t *htMeshLegTransport) post(plaintext []byte) {
-	t.seqMu.Lock()
-	t.writeSeq++
-	seq := t.writeSeq
-	t.seqMu.Unlock()
+	seq := t.nextWriteSeq()
 
 	select {
 	case t.sendSem <- struct{}{}:

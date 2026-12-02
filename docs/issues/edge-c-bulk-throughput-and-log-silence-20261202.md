@@ -107,5 +107,13 @@
   2. 架构：端到端数据面（QUIC Datagram/类 QUIC 流）替代逐跳 TCP 链——与用户既有的 QUIC 预判一致
   3. 运维缓解：控制台访问选单跳入口
 
+### 2026-12-02 后续：门/ID 修复部署后未恢复 → 收窄到嵌套 TCP 动力学
+- 门修复（下一跳 LegMTU）+ 分片 ID 修复部署到 qg/edge-a/qgw 三转发节点后，全链仍 28KB/s → 两修复是正确卫生但非根因
+- 三段独立全快（11.6MB/s / 2.4MB/s / 0.8MB/s），链式转发恒崩 → 崩塌在**多层 TCP 嵌套动力学**（e2e TCP + 3 层隧道 TCP，任一隧道 sees 内层 sawtooth 为丢包 → 窗口乘法收缩）
+- qg CPU profile：下载期间 CPU 仅 5.23%（等网络，非算力瓶颈）✓
+- LANE-LOWAT target=0KB 排除（有 64KB 地板兜底，良性）
+- **快速实验候选**：`PHAETHON_CWND_BDP_GAIN=16`（fork cubic 的 BDP 增益旋钮，默认保守 4x）加到隧道端点（edge-a/edge-c/qgw）观察吞吐——单节点重启即可验证
+- **根治方向**：TCP-in-TCP 是架构级问题，端到端 QUIC/UDP 数据面才是出路（与用户既有 QUIC 预判一致）
+
 ## 更新日志
 - 2026-12-02 初稿：量化测量 + 用户假说修正（mb 无 TUN 路径同样崩塌）+ 日志静默问题并入跟踪

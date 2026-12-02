@@ -22,14 +22,30 @@ import (
 // the WebSocket handler so the WS carrier can tune TCP_NOTSENT_LOWAT.
 type wsRawConnKey struct{}
 
-// htServerWSDisabled reports whether the htunnel server must refuse WebSocket
-// upgrades: test switch PHAETHON_HT_SERVER_NO_WS=1. The client's WS probe then
-// fails against an otherwise unchanged server, so the full degradation chain
-// (WS probe fail → HTTP(BIND) control plane → mesh:true gossip → MESH data
-// leg) can be exercised end to end.
-func htServerWSDisabled() bool {
+// htServerWSDisabledFor reports whether THIS htunnel server instance must
+// refuse WebSocket upgrades: test switch PHAETHON_HT_SERVER_NO_WS.
+//   - "1"/"true"/"on"          → refuse on every h_tunnel server (blanket)
+//   - comma-separated ports    → refuse only on the listed ports (scoped; lets
+//     one test server degrade while production endpoints on the same node keep
+//     their WS path intact)
+//   - unset/"0"                → serve WS normally (production semantics)
+func htServerWSDisabledFor(port int) bool {
 	v := strings.TrimSpace(os.Getenv("PHAETHON_HT_SERVER_NO_WS"))
-	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
+	if v == "" {
+		return false
+	}
+	switch strings.ToLower(v) {
+	case "0", "off", "false", "no", "none", "disable", "disabled":
+		return false
+	case "1", "true", "on", "all":
+		return true
+	}
+	for _, p := range strings.Split(v, ",") {
+		if n, err := strconv.Atoi(strings.TrimSpace(p)); err == nil && n == port {
+			return true
+		}
+	}
+	return false
 }
 
 // handleMeshWebSocket upgrades an h_tunnel HTTP request to a persistent

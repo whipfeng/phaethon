@@ -356,6 +356,13 @@ func (s *peerSender) LaneAckFields() (capable, wantTx, wantGauge bool, rx []mesh
 	return s.peer.stripe.laneGossipFields()
 }
 
+// MeshCapable reports whether this link's base session accepts the X-L MESH
+// data leg. Same per-link gossip contract as GossipFields: absence on any
+// gossip path reads as "not advertising" on the peer and resets its leg FSM.
+func (s *peerSender) MeshCapable() bool {
+	return s.peer.meshCapable
+}
+
 func (s *peerSender) GetNodeID() string {
 	return s.nodeID
 }

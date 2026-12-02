@@ -39,7 +39,7 @@ type meshLegTransport struct {
 	carrierMu    sync.Mutex
 	carrier      frame.FrameTransport
 	carrierEpoch uint64
-	openFn       func(seq uint16) (frame.FrameTransport, error)
+	openFn       func(seq uint16, generation uint64) (frame.FrameTransport, error)
 	udpActiveFn  func() bool
 
 	ctrlCh chan legRecvResult
@@ -57,6 +57,11 @@ type meshLegTransport struct {
 	// the link, not to one X-L request set: the passive reorder buffer survives
 	// an active-side reconnect, so numbering must keep climbing across reopens.
 	writeSeq atomic.Uint64
+
+	// generation names the X-L request set (one per carrier open). The passive
+	// side resets its X-S base on a change, so a reopened request set starts
+	// delivering at once instead of waiting out the previous set's hole.
+	generation atomic.Uint64
 
 	// lastReqNano is the last X-L request arrival on the passive side. It
 	// bounds how long a carrier can outlive its client: once the active side
@@ -117,9 +122,15 @@ func (t *meshLegTransport) nextWriteSeq() uint64 {
 	return t.writeSeq.Add(1)
 }
 
+// nextGeneration names a new X-L request set. Link-scoped so the passive side
+// sees a change whenever the active carrier is reopened.
+func (t *meshLegTransport) nextGeneration() uint64 {
+	return t.generation.Add(1)
+}
+
 // SetDialer installs the active side's X-L request-set factory. seq is the
 // peer's link Seq learned from gossip; no HEAD or token exchange happens here.
-func (t *meshLegTransport) SetDialer(fn func(seq uint16) (frame.FrameTransport, error)) {
+func (t *meshLegTransport) SetDialer(fn func(seq uint16, generation uint64) (frame.FrameTransport, error)) {
 	t.carrierMu.Lock()
 	t.openFn = fn
 	t.carrierMu.Unlock()
@@ -345,8 +356,9 @@ func (t *meshLegTransport) openCarrier() {
 	if seq == 0 {
 		return
 	}
+	generation := t.nextGeneration()
 	go func() {
-		c, err := openFn(seq)
+		c, err := openFn(seq, generation)
 		if err != nil {
 			util.LogModuleInfo("p2p", "[MESH-LEG] open seq=%d failed: %v", seq, err)
 			t.feedResult(false)
@@ -539,6 +551,7 @@ type passiveMeshLegCarrier struct {
 	once   sync.Once
 
 	postMu      sync.Mutex
+	postGen     uint64
 	postNext    uint64
 	postPending map[uint64][]frame.Frame
 	postBytes   int
@@ -612,8 +625,29 @@ func (c *passiveMeshLegCarrier) PushInbound(frameType byte, payload []byte) erro
 }
 
 // PushBatch hands one POST body (already parsed into frames) to the session in
-// client write order. seq is the X-S write sequence; 0 means unordered.
-func (c *passiveMeshLegCarrier) PushBatch(seq uint64, frames []frame.Frame) error {
+// client write order. seq is the X-S write sequence; 0 means unordered. gen is
+// the client's X-G request-set generation, genBase the first X-S of that set: on
+// a generation change the reorder base snaps to genBase so a reopened request
+// set is delivered immediately instead of waiting out the gap timeout, while
+// concurrent POSTs of the new set still reorder normally.
+func (c *passiveMeshLegCarrier) PushBatch(seq, gen, genBase uint64, frames []frame.Frame) error {
+	c.postMu.Lock()
+	if gen != 0 && gen != c.postGen {
+		c.postGen = gen
+		c.postPending = make(map[uint64][]frame.Frame)
+		c.postBytes = 0
+		c.postGapAt = time.Time{}
+		switch {
+		case genBase > 0:
+			c.postNext = genBase
+		case seq > 0:
+			c.postNext = seq
+		default:
+			c.postNext = 1
+		}
+		util.LogModuleInfo("p2p", "[MESH-LEG] X-G generation switch: gen=%d base=%d", gen, c.postNext)
+	}
+	c.postMu.Unlock()
 	if seq == 0 {
 		for _, f := range frames {
 			if err := c.PushInbound(f.Type, f.Payload); err != nil {

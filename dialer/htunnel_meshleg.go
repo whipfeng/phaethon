@@ -29,12 +29,18 @@ type recvResult struct {
 // no heartbeat and no DELETE: the first request already carries frames, and
 // the leg ends when the FSM falls back or the session closes.
 type htMeshLegTransport struct {
-	proxy  *config.Proxy
-	seq    uint16
-	client *http.Client
-	crypto *util.HTunnelCrypto
+	proxy      *config.Proxy
+	seq        uint16
+	generation uint64
+	client     *http.Client
+	crypto     *util.HTunnelCrypto
 
 	sendSem chan struct{}
+
+	// seqMu serializes X-S allocation so baseSeq is exactly the first sequence
+	// of this request set even when several posts start concurrently.
+	seqMu   sync.Mutex
+	baseSeq uint64
 
 	// nextWriteSeq is link-scoped: it lives on the p2p side and survives this
 	// transport's reconnects, so the passive reorder buffer (X-S) keeps
@@ -56,9 +62,12 @@ const (
 	meshLegPostLimit = 10 * time.Second
 )
 
-func dialHTMeshLeg(p *config.Proxy, seq uint16, nextWriteSeq func() uint64) (frame.FrameTransport, error) {
+func dialHTMeshLeg(p *config.Proxy, seq uint16, generation uint64, nextWriteSeq func() uint64) (frame.FrameTransport, error) {
 	if seq == 0 {
 		return nil, fmt.Errorf("htunnel-meshleg: link seq is zero")
+	}
+	if generation == 0 {
+		return nil, fmt.Errorf("htunnel-meshleg: generation is zero")
 	}
 	if nextWriteSeq == nil {
 		return nil, fmt.Errorf("htunnel-meshleg: nextWriteSeq is nil")
@@ -67,6 +76,7 @@ func dialHTMeshLeg(p *config.Proxy, seq uint16, nextWriteSeq func() uint64) (fra
 	t := &htMeshLegTransport{
 		proxy:        p,
 		seq:          seq,
+		generation:   generation,
 		client:       sharedHTunnelClient(p),
 		crypto:       util.NewHTunnelCrypto(p.Password),
 		sendSem:      make(chan struct{}, htConfig.GetPoolSize()),
@@ -134,7 +144,13 @@ func (t *htMeshLegTransport) sendFrame(frameType byte, payload []byte) error {
 // post sends one frame batch asynchronously. writeSeq orders concurrent POSTs
 // on the passive side (X-S), exactly like the retired direct carrier.
 func (t *htMeshLegTransport) post(plaintext []byte) {
+	t.seqMu.Lock()
 	seq := t.nextWriteSeq()
+	if t.baseSeq == 0 {
+		t.baseSeq = seq
+	}
+	base := t.baseSeq
+	t.seqMu.Unlock()
 
 	select {
 	case t.sendSem <- struct{}{}:
@@ -143,20 +159,22 @@ func (t *htMeshLegTransport) post(plaintext []byte) {
 	}
 	go func() {
 		defer func() { <-t.sendSem }()
-		if err := t.postBatch(plaintext, seq); err != nil {
+		if err := t.postBatch(plaintext, seq, base); err != nil {
 			util.LogModuleDebug("htunnel", "[MESH-LEG] POST seq=%s/%d failed: %v", t.seq, seq, err)
 			t.fail(err)
 		}
 	}()
 }
 
-func (t *htMeshLegTransport) postBatch(plaintext []byte, seq uint64) error {
+func (t *htMeshLegTransport) postBatch(plaintext []byte, seq, base uint64) error {
 	data := plaintext
 	if t.crypto.IsEnabled() {
 		data = t.crypto.SealBody(plaintext)
 	}
 	req, _ := http.NewRequest("POST", t.proxy.URL, bytes.NewReader(data))
 	req.Header.Set(HeaderMeshLeg, strconv.Itoa(int(t.seq)))
+	req.Header.Set(HeaderMeshLegGen, strconv.FormatUint(t.generation, 10))
+	req.Header.Set(HeaderMeshLegGenBase, strconv.FormatUint(base, 10))
 	req.Header.Set(HeaderContentSeq, strconv.FormatUint(seq, 10))
 
 	ctx, cancel := context.WithTimeout(context.Background(), meshLegPostLimit)

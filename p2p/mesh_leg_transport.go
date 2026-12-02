@@ -583,6 +583,14 @@ type passiveMeshLegCarrier struct {
 	getDrained uint64
 }
 
+// meshLegRetiredCh is an already-closed signal used to answer GETs that belong
+// to a retired request set.
+var meshLegRetiredCh = func() <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 // meshLegDispatch is one GET response batch stamped with its X-B sequence.
 type meshLegDispatch struct {
 	frames []frame.Frame
@@ -624,7 +632,14 @@ func newPassiveMeshLegCarrier() *passiveMeshLegCarrier {
 func (c *passiveMeshLegCarrier) beginGetGen(gen uint64) (uint64, <-chan meshLegDispatch, <-chan struct{}) {
 	c.getMu.Lock()
 	defer c.getMu.Unlock()
-	if gen != 0 && gen != c.getGen {
+	if gen != 0 && gen < c.getGen {
+		// A GET issued by a retired request set can reach the server after its
+		// successor started. Letting it switch the carrier back would retire
+		// the live set's GETs and let a dead request consume a batch, so it is
+		// answered "retired" instead.
+		return 0, nil, meshLegRetiredCh
+	}
+	if gen != 0 && gen > c.getGen {
 		c.getGen = gen
 		old := c.getCh
 		carry := make([]meshLegDispatch, 0, cap(old))
@@ -823,7 +838,14 @@ func (c *passiveMeshLegCarrier) PushInbound(frameType byte, payload []byte) erro
 // concurrent POSTs of the new set still reorder normally.
 func (c *passiveMeshLegCarrier) PushBatch(seq, gen, genBase uint64, frames []frame.Frame) error {
 	c.postMu.Lock()
-	if gen != 0 && gen != c.postGen {
+	if gen != 0 && gen < c.postGen {
+		// A POST issued by a retired request set can arrive after its successor
+		// started. Its sequences predate the new base and switching back would
+		// discard the live set's buffered batches, so drop it outright.
+		c.postMu.Unlock()
+		return nil
+	}
+	if gen != 0 && gen > c.postGen {
 		c.postGen = gen
 		c.postPending = make(map[uint64][]frame.Frame)
 		c.postBytes = 0
@@ -959,22 +981,11 @@ func (c *passiveMeshLegCarrier) skipStalePostGap() {
 	if c.postBytes > meshLegPostMaxBytes {
 		reason = "bytes"
 	}
-	dropped := 0
-	for s := range c.postPending {
-		if s < min {
-			dropped++
-		}
-	}
-	util.LogModuleWarn("p2p", "[MESH-LEG] post gap skip: expected=%d resume=%d waited=%v pending=%d bytes=%d dropped=%d reason=%s",
-		c.postNext, min, now.Sub(c.postGapAt), len(c.postPending), c.postBytes, dropped, reason)
-	for s, chunk := range c.postPending {
-		if s < min {
-			for _, f := range chunk {
-				c.postBytes -= 3 + len(f.Payload)
-			}
-			delete(c.postPending, s)
-		}
-	}
+	// Only sequences that never arrived are skipped: every received batch is
+	// >= min and is delivered in order once postNext resumes at min.
+	skipped := min - c.postNext
+	util.LogModuleWarn("p2p", "[MESH-LEG] post gap skip: expected=%d resume=%d skipped=%d waited=%v pending=%d bytes=%d reason=%s",
+		c.postNext, min, skipped, now.Sub(c.postGapAt), len(c.postPending), c.postBytes, reason)
 	c.postNext = min
 	c.postGapAt = time.Time{}
 }

@@ -1815,7 +1815,18 @@ func (m *P2PManager) dialStripeLane(peer *Peer, p2pDialer dialer.P2PDialer) (uin
 		return 0, nil, fmt.Errorf("stripe: peer %s does not support dynamic lanes (version=%d caps=%v)",
 			peer.ID, peer.GetNegotiatedVersion(), peer.CapabilityList())
 	}
-	transport, err := p2pDialer.DialP2P()
+	// Prefer the dialer's data-plane leg (h_tunnel: MESH with BIND fallback).
+	// Protocols without a split plane fall back to their base P2P dial.
+	var transport frame.FrameTransport
+	var err error
+	if ld, ok := p2pDialer.(dialer.P2PDataLaneDialer); ok {
+		transport, err = ld.DialP2PDataLane()
+	} else {
+		transport, err = p2pDialer.DialP2P()
+	}
+	if err != nil {
+		transport, err = p2pDialer.DialP2P()
+	}
 	if err != nil {
 		util.LogModuleInfo("p2p", "[STRIPE] lane dial via proxy %s failed: %v", peer.ProxyNameSafe(), err)
 		return 0, nil, err
@@ -2086,56 +2097,32 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 			transport.Close()
 			return
 		}
-		// stripeTransport: session data-leg multiplexer (design §5). Sits below
-		// the UDP leg so UDP-Active traffic bypasses lane splitting entirely.
-		// The controller (tasks 2.x) dials extra lanes via dialStripeLane and
-		// defers to an Active UDP leg. Lane dialing needs a P2P frame dialer;
-		// without one the wrapper still splits/fans-in but never adds lanes.
-		// h_tunnel applies only when its actual carrier is an ordered stream
-		// (WebSocket). The POST/GET long-poll pool — including a WS→long-poll
-		// fallback — has no lane concept, so it stays unwrapped.
-		base := transport
-		var stripe *stripeTransport
-		htPool := strings.EqualFold(proxy.Type, config.ProxyH_TUNNEL) && proxy.IsP2P() && proxy.V2
-		streamCarrier := false
-		if sc, ok := transport.(frame.StreamCarrier); ok && sc.IsStreamCarrier() {
-			streamCarrier = true
+		// stripeTransport: session control/data-plane multiplexer (design §5).
+		// Sits below the UDP leg so UDP-Active traffic bypasses lane splitting
+		// entirely. The active side always wraps the session: the primary
+		// transports control frames (and data when no lane exists), while the
+		// controller dials extra data legs via dialStripeLane. The dialer picks
+		// each leg's carrier (h_tunnel: MESH preferred, BIND fallback).
+		sendCtrl := func(ft byte, data []byte) error {
+			return enqueueWrite(peer, ft, data, true)
 		}
-		if !htPool || streamCarrier {
-			sendCtrl := func(ft byte, data []byte) error {
-				return enqueueWrite(peer, ft, data, true)
-			}
-			wakeWriteLoop := func() {
-				select {
-				case peer.flowNotify <- struct{}{}:
-				default:
-				}
-			}
-			if pd, ok := d.(dialer.P2PDialer); ok {
-				stripe = newStripeTransport(transport, stripeConfig{
-					dialLane: func() (uint32, frame.FrameTransport, error) {
-						return m.dialStripeLane(peer, pd)
-					},
-					udpActive:   peer.udpRoutingActive,
-					sendControl: sendCtrl,
-					onCredit:    wakeWriteLoop,
-					name:        "active:" + peer.ID,
-				})
-			} else {
-				stripe = newStripeTransport(transport, stripeConfig{
-					udpActive:   peer.udpRoutingActive,
-					sendControl: sendCtrl,
-					onCredit:    wakeWriteLoop,
-					name:        "active:" + peer.ID,
-				})
-			}
-			base = stripe
-			if streamCarrier {
-				util.LogModuleInfo("p2p", "[STRIPE] stream carrier wrapped for lanes: proxy=%s", proxy.Name)
+		wakeWriteLoop := func() {
+			select {
+			case peer.flowNotify <- struct{}{}:
+			default:
 			}
 		}
+		stripe := newStripeTransport(transport, stripeConfig{
+			dialLane: func() (uint32, frame.FrameTransport, error) {
+				return m.dialStripeLane(peer, p2pDialer)
+			},
+			udpActive:   peer.udpRoutingActive,
+			sendControl: sendCtrl,
+			onCredit:    wakeWriteLoop,
+			name:        "active:" + peer.ID,
+		})
 		peer.stripe = stripe
-		peer.transport = base
+		peer.transport = stripe
 		peer.transportMu.Unlock()
 
 		// Active-side UDP leg wrap: a local datagram socket targeting the same
@@ -2146,7 +2133,7 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 			if peerIP == nil {
 				util.LogModuleWarn("p2p", "[P2P] proxy %s: p2p_udp on but cannot resolve the peer IP", proxy.Name)
 			} else {
-				wrapped := newUDPLegTransport(base, true, p2pLegSecret(proxy), peerIP, uint16(proxy.PathMTUValue()))
+				wrapped := newUDPLegTransport(stripe, true, p2pLegSecret(proxy), peerIP, uint16(proxy.PathMTUValue()))
 				wrapped.SetPMTUProbeGate(peer.SupportsMTUProbe)
 				// The proxy snapshot passed to StartPeer is not refreshed on a
 				// path-mtu PATCH, so poll the live config instead.

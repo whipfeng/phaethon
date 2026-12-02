@@ -492,12 +492,21 @@ var Logger = log.New(log.Writer(), "[phaethon] ", log.LstdFlags)
 
 // SetupLogFile configures logging to a rotating file.
 // Call this early in main() if file logging is desired.
+// logFileWriter 单例：主日志写入器（LogFileHealth 读取其健康状态）。
+var (
+	logFileWriter *RotatingFileWriter
+	logFileMu     sync.RWMutex
+)
+
 func SetupLogFile(path string, maxSizeMB int64) error {
 	maxSize := maxSizeMB * 1024 * 1024
 	w, err := NewRotatingFileWriter(path, maxSize)
 	if err != nil {
 		return err
 	}
+	logFileMu.Lock()
+	logFileWriter = w
+	logFileMu.Unlock()
 	Logger.SetOutput(w)
 	return nil
 }
@@ -618,4 +627,82 @@ func IsClosedErr(err error) bool {
 		return false
 	}
 	return strings.Contains(err.Error(), "use of closed network connection")
+}
+
+// LogFileHealth 日志文件健康快照（2026-12-02 edge-a 事故口子：主日志膨胀至
+// 1GB 阈值前需监控告警——日志静默曾吞掉 U-TURN 关键告警）。
+func LogFileHealth() (path string, size int64, maxSize int64) {
+	logFileMu.RLock()
+	defer logFileMu.RUnlock()
+	if logFileWriter == nil {
+		return "", 0, 0
+	}
+	return logFileWriter.path, logFileWriter.curSize, logFileWriter.maxSize
+}
+
+// LogLevelName 级别数值转名称。
+func LogLevelName(l LogLevel) string {
+	switch l {
+	case LogLevelDebug:
+		return "debug"
+	case LogLevelInfo:
+		return "info"
+	case LogLevelWarn:
+		return "warn"
+	case LogLevelError:
+		return "error"
+	}
+	return fmt.Sprintf("level%d", int(l))
+}
+
+// CurrentLogLevelName 当前全局级别名（诊断 API 用）。
+func CurrentLogLevelName() string {
+	return LogLevelName(LogLevel(currentLogLevel.Load()))
+}
+
+// ModuleLogLevels 当前模块级别表（含全局缺省说明）。
+func ModuleLogLevels() map[string]string {
+	out := map[string]string{"__global_default": LogLevelName(LogLevel(currentLogLevel.Load()))}
+	moduleLogLevelsMu.RLock()
+	for m, l := range moduleLogLevels {
+		out[m] = LogLevelName(l)
+	}
+	moduleLogLevelsMu.RUnlock()
+	return out
+}
+
+// SetGlobalLogLevelByName 按名设置全局级别。
+func SetGlobalLogLevelByName(name string) error {
+	l, err := parseLevelName(name)
+	if err != nil {
+		return err
+	}
+	SetLogLevel(l)
+	return nil
+}
+
+// SetModuleLogLevelByName 按名设置模块级别（运行时，免重启——诊断口子）。
+func SetModuleLogLevelByName(module, name string) error {
+	l, err := parseLevelName(name)
+	if err != nil {
+		return err
+	}
+	moduleLogLevelsMu.Lock()
+	moduleLogLevels[module] = l
+	moduleLogLevelsMu.Unlock()
+	return nil
+}
+
+func parseLevelName(name string) (LogLevel, error) {
+	switch name {
+	case "debug":
+		return LogLevelDebug, nil
+	case "info":
+		return LogLevelInfo, nil
+	case "warn", "warning":
+		return LogLevelWarn, nil
+	case "error":
+		return LogLevelError, nil
+	}
+	return 0, fmt.Errorf("未知级别 %q (debug/info/warn/error)", name)
 }

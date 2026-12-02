@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -148,29 +149,70 @@ func (s *AdminServer) apiTasksBatch(w http.ResponseWriter, r *http.Request, sche
 }
 
 func (s *AdminServer) apiTasksList(w http.ResponseWriter, r *http.Request, sched *task.Scheduler) {
-	stateFilter := r.URL.Query().Get("state")
-	tasks, err := taskListForDisplay(sched, stateFilter)
+	q := r.URL.Query()
+	page, err := taskListForDisplay(sched, q.Get("state"), q.Get("group"),
+		parsePageParam(q.Get("limit"), 100), parsePageParam(q.Get("offset"), 0))
 	if err != nil {
 		httpError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	jsonResponse(w, tasks)
+	// 分页信封：大响应由分页控制，LimitReader 1MB 仅作传输兜底。
+	jsonResponse(w, map[string]interface{}{
+		"tasks":    page.items,
+		"total":    page.total,
+		"offset":   page.offset,
+		"limit":    page.limit,
+		"has_more": page.offset+page.limit < page.total,
+	})
 }
 
-// taskListForDisplay 本节点任务列表（隐藏幂等键全文，保留前缀便于排查）。
-func taskListForDisplay(sched *task.Scheduler, stateFilter string) ([]map[string]interface{}, error) {
+// pageParams 单页过滤+分页参数。
+type pageParams struct {
+	items  []map[string]interface{}
+	total  int
+	offset int
+	limit  int
+}
+
+func parsePageParam(raw string, def int) int {
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return def
+	}
+	return v
+}
+
+// taskListForDisplay 本节点任务列表（脱敏 + 服务端过滤 + 分页）。
+func taskListForDisplay(sched *task.Scheduler, stateFilter, group string, offset, limit int) (pageParams, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
 	tasks, err := sched.ListTasks()
 	if err != nil {
-		return nil, err
+		return pageParams{}, err
 	}
 	out := make([]map[string]interface{}, 0, len(tasks))
 	for _, t := range tasks {
 		if stateFilter != "" && t.State != stateFilter {
 			continue
 		}
+		if group != "" && t.Group != group {
+			continue
+		}
 		out = append(out, taskView(t))
 	}
-	return out, nil
+	total := len(out)
+	if offset > total {
+		offset = total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return pageParams{items: out[offset:end], total: total, offset: offset, limit: limit}, nil
 }
 
 // taskView 任务的对外视图（脱敏 + 展示字段）。
@@ -265,42 +307,61 @@ func (s *AdminServer) apiTasksNetwork(w http.ResponseWriter, r *http.Request) {
 				errs[target] = "scheduler not started"
 				continue
 			}
-			list, err := taskListForDisplay(sched, state)
+			page, err := taskListForDisplay(sched, state, group, 0, 500)
 			if err != nil {
 				errs[target] = err.Error()
 				continue
 			}
-			if group != "" {
-				list = filterByGroup(list, group)
-			}
-			nodes[target] = list
+			nodes[target] = page.items
 			continue
 		}
-		var list []map[string]interface{}
-		path := "/api/tasks"
-		if state != "" {
-			path += "?state=" + state
-		}
-		if err := s.consoleGet(target, path, &list); err != nil {
+		list, err := s.fetchPeerTasksPaged(target, state, group)
+		if err != nil {
 			errs[target] = err.Error()
 			continue
-		}
-		if group != "" {
-			list = filterByGroup(list, group)
 		}
 		nodes[target] = list
 	}
 	jsonResponse(w, map[string]interface{}{"nodes": nodes, "errors": errs})
 }
 
-func filterByGroup(list []map[string]interface{}, group string) []map[string]interface{} {
-	out := make([]map[string]interface{}, 0, len(list))
-	for _, item := range list {
-		if g, _ := item["group"].(string); g == group {
-			out = append(out, item)
+// fetchPeerTasksPaged 分页拉取远端节点任务列表，聚合为完整列表。
+// 兼容两种应答：分页信封 {tasks,total,has_more}（新版）与裸数组（旧版）。
+// 每页 ≤100 条（约 100KB），远小于 1MB 传输兜底。
+func (s *AdminServer) fetchPeerTasksPaged(target, state, group string) ([]map[string]interface{}, error) {
+	var all []map[string]interface{}
+	const pageSize = 100
+	for offset := 0; offset <= 10000; offset += pageSize { // 10000 硬顶防失控循环
+		q := fmt.Sprintf("limit=%d&offset=%d", pageSize, offset)
+		if state != "" {
+			q += "&state=" + state
 		}
+		if group != "" {
+			q += "&group=" + group
+		}
+		raw, err := s.consoleGetRaw(target, "/api/tasks?"+q)
+		if err != nil {
+			return nil, err
+		}
+		var envelope struct {
+			Tasks   []map[string]interface{} `json:"tasks"`
+			HasMore bool                     `json:"has_more"`
+		}
+		if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Tasks != nil {
+			all = append(all, envelope.Tasks...)
+			if !envelope.HasMore {
+				return all, nil
+			}
+			continue
+		}
+		// 旧版裸数组：单页即全部。
+		var legacy []map[string]interface{}
+		if err := json.Unmarshal(raw, &legacy); err != nil {
+			return nil, fmt.Errorf("应答解析失败: %w", err)
+		}
+		return legacy, nil
 	}
-	return out
+	return all, nil
 }
 
 // nodeIDForConsole 本节点 nodeID（consoleMesh 注入后可得；未注入回退 mesh 配置）。

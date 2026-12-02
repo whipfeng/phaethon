@@ -576,3 +576,18 @@ func (s *Scheduler) retainLocked(all []*db.NodeTask, now time.Time) error {
 	}
 	return nil
 }
+
+// CountByState 统计指定状态的任务数（诊断快照用）。
+func (s *Scheduler) CountByState(state string) int {
+	tasks, err := s.ListTasks()
+	if err != nil {
+		return -1
+	}
+	n := 0
+	for _, t := range tasks {
+		if t.State == state {
+			n++
+		}
+	}
+	return n
+}

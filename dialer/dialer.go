@@ -254,8 +254,12 @@ type P2PDialer interface {
 // It is optional: only protocol dialers whose P2P base can serve the request
 // set (h_tunnel over BIND) implement it. There is no HEAD or channel
 // allocation — the returned transport POSTs/GETs frames directly with X-L.
+//
+// nextWriteSeq is owned by the caller and must be link-scoped: the passive
+// carrier's X-S reorder buffer outlives one request set, so a reconnect must
+// keep numbering upward rather than restarting at 1.
 type P2PMeshLegDialer interface {
-	DialP2PMeshLeg(seq uint16) (frame.FrameTransport, error)
+	DialP2PMeshLeg(seq uint16, nextWriteSeq func() uint64) (frame.FrameTransport, error)
 }
 
 // ReverseDialer establishes a reverse data connection.
@@ -463,9 +467,9 @@ func (d *meshAwareDialer) DialP2P() (frame.FrameTransport, error) {
 
 // DialP2PMeshLeg delegates to the underlying v1 dialer. Only h_tunnel over a
 // BIND base implements it; other proxies report "does not support".
-func (d *meshAwareDialer) DialP2PMeshLeg(seq uint16) (frame.FrameTransport, error) {
+func (d *meshAwareDialer) DialP2PMeshLeg(seq uint16, nextWriteSeq func() uint64) (frame.FrameTransport, error) {
 	if m, ok := d.underlying.(P2PMeshLegDialer); ok {
-		return m.DialP2PMeshLeg(seq)
+		return m.DialP2PMeshLeg(seq, nextWriteSeq)
 	}
 	return nil, fmt.Errorf("proxy type '%s' does not support the MESH data leg", d.proxy.Type)
 }

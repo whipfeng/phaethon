@@ -2575,6 +2575,15 @@ func wireAdminCallbacks(resources *activeResources) {
 		// retention, orphan packages, stale temp files.
 		adminSrv.CleanupPackageStorage()
 
+		// 架构归位（2026-12-02）：批量操作改由节点任务编排承载，协调器侧旧
+		// batch-job 记录只是展示缓存，启动一次性清空（顺带修复历史卡单，
+		// 如 vm 自激活后永久卡在 activating 的记录）。
+		if err := db.PurgeBatchJobs(); err != nil {
+			util.LogModuleWarn("system", "purge legacy batch-job cache: %v", err)
+		} else {
+			util.LogModuleInfo("system", "legacy batch-job cache purged")
+		}
+
 		// 端口范围热生效：UDP 交给 dialer，TCP 交给 ControlManager。
 		// 两者都只影响后续分配，已建立的连接/绑定不受影响。
 		adminSrv.ApplyPortRange = func(udpMin, udpMax, tcpMin, tcpMax int) {

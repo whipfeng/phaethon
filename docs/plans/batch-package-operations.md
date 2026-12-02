@@ -37,18 +37,38 @@
 一致语义 = **P1 门禁全有全无 + P2 逐节点最终一致 + 全程状态可见**。
 批量拉取不重启，P1（源有包/目标空间）/P2（并行拉取+验签落库）都轻量。
 
-## 4. 异步 Job 模型
+## 4. 任务编排承载（2026-12-02 架构归位，操作员拍板：协调器零持久化）
 
-- 批量操作在**发起节点**创建持久化 Job（DB `BucketBatchJobs`），浏览器关闭不丢。
-- Job：`{id, type: pull|activate, package_id, version, source, waves [][]string,
-  phase, targets []{node, state, reason, updated_at}, created/updated}`。
-- phase：`preparing → blocked(有 no 票，待操作员裁决) | committed → activating(波 i)
-  → done / partial`。
-- 目标子状态：`pending → prepare-ok/no(原因) → pulling/pulled → activating →
-  done(version)/failed(原因) → verified`。
-- **协调器宕机可恢复**：Job 落库；未完成目标可重新 commit/retry 驱动；每个目标
-  节点的激活请求一经写入即自驱动完成，不依赖协调器存活。
-- 审计：Job 全程记录（谁、何时、对哪些节点、结果）。
+> 原 §4 设计的协调器持久化 Job（DB `BucketBatchJobs`）已退役。它违背操作员
+> 确立的架构原则——"驱动端不维护状态，只是展示和触发的通道；状态机在节点上"。
+> 原设计只做到"可保留"没做到"可恢复"：驱动 Job 的裸 goroutine 随协调器进程
+> 消亡，协调器自激活重启后记录永久卡中间态（2026-12-02 vm 卡单实锤），且
+> retry 端点对非 partial 相位直接拒绝，无任何解卡入口。
+
+新承载方式（复用节点任务编排系统，`node-task-orchestration-design.md`）：
+
+- **触发**：`POST /api/batch/pull|activate` 经控制台通道（gVisor socket，
+  `consolePost`，带目标 token）在**目标节点**创建任务（type=pull/activate），
+  幂等键防重投，建成功即返回；
+- **波次 = 跨节点依赖编码**：全部波次任务一次性预创建。波 N 的 activate 任务
+  `DependsOn` 波 N-1 **全部** activate 任务的 `nodeID/taskID` 引用；各节点
+  调度器求解依赖自行推进——上游失败级联 `skipped`（等价失败隔离 + 后续波
+  自动跳过），对端不可达原地等待（不级联）；
+- **权威状态 = 各节点任务表 + pin**。任务在节点上持久化并自愈：协调器重启、
+  浏览器关闭、节点自激活重启（任务幂等出口 + 调度器 ScanInterrupted）都不
+  丢不卡；
+- **协调器仅持内存 op 视图**（聚合展示用）：`{id, kind, version, source,
+  phase, targets[{node, task_id, state, reason, updated_at}]}`，进程重启即失。
+  控制台对 op 消失（404）静默——节点实际状态以全网包清单/pin 为准；
+- **展示刷新**：op 内后台刷新循环（5s）查各目标任务状态（`/api/tasks/{id}`），
+  状态变化 bump `batch` topic；GET `/api/batch/{id}` 同步刷新一次后返回；
+- **retry**：`POST /api/batch/{id}/retry {targets}` 对 failed/skipped 子集
+  **重新创建任务**（幂等键追加 `-r{序号}`，activate 保留原 DependsOn），
+  更新内存 op 视图；
+- **退役迁移**：`db/batchjob.go` 删除，启动时 `PurgeBatchJobs()` 清空
+  `BucketBatchJobs`（这些记录从头到尾只是展示缓存，清掉即修复全部历史卡单）；
+- 节点侧端点（`/api/packages/pull`、`/api/packages/validate-activate`）与
+  任务 handler（TaskPullHandler/TaskActivateHandler）不变。
 
 ## 5. API
 

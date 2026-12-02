@@ -1201,7 +1201,10 @@ func isPublicPath(path string, method string) bool {
 		return true
 	}
 
-	// Mesh package distribution endpoints (read-only + receive)
+	// Mesh package distribution endpoints (read-only: list + download).
+	// The push-mode receive endpoint was retired with the pull model
+	// (batch-package-operations.md §7); package intake now happens only
+	// through authenticated upload/pull endpoints.
 	if method == http.MethodGet {
 		// GET /api/packages - list packages
 		if path == "/api/packages" {
@@ -1211,10 +1214,6 @@ func isPublicPath(path string, method string) bool {
 		if strings.HasPrefix(path, "/api/packages/") && strings.HasSuffix(path, "/download") {
 			return true
 		}
-	}
-	// POST /api/packages/receive - receive package from mesh peer
-	if method == http.MethodPost && path == "/api/packages/receive" {
-		return true
 	}
 
 	return false
@@ -1598,7 +1597,6 @@ func (s *AdminServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/p2p/fairq", s.apiP2PFairQ)
 	mux.HandleFunc("/api/packages", s.apiPackages)
 	mux.HandleFunc("/api/packages/upload", s.apiPackageUpload)
-	mux.HandleFunc("/api/packages/receive", s.apiPackageReceive)
 	mux.HandleFunc("/api/packages/pull", s.apiPackagePull)
 	mux.HandleFunc("/api/packages/validate-activate", s.apiPackageValidateActivate)
 	mux.HandleFunc("/api/packages/network", s.apiPackagesNetwork)

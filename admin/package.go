@@ -1,7 +1,6 @@
 package admin
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,7 +12,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"phaethon/db"
@@ -25,14 +23,18 @@ import (
 )
 
 const (
-	// packagesDir is where activated .pkg files are stored. The watchdog scans
-	// only this directory, so packages here can change the running version.
+	// packagesDir is the single package store. Every entry point (console
+	// upload, batch pull, peer sync) lands here with Published=false; the
+	// running version only changes through an explicit activate, which writes
+	// data/state/upgrade-request. The directory itself carries no security
+	// meaning — the upgrade request plus signature verification is the gate.
 	packagesDir = "data/packages"
 
-	// pendingPackagesDir holds uploaded/received packages that have not been
-	// activated yet. The watchdog never scans it; an administrator must
-	// explicitly activate a version before it can take effect.
-	pendingPackagesDir = "data/packages-pending"
+	// legacyPendingDir is the retired pre-single-directory staging location
+	// (data/packages-pending). Worker startup migrates its contents into
+	// packagesDir and removes the directory; the watchdog keeps a fallback
+	// scan until one full rollout cycle on the single-directory layout.
+	legacyPendingDir = "data/packages-pending"
 
 	defaultPackageUploadMaxMB = 100
 
@@ -48,31 +50,6 @@ const (
 // packageUploadSem bounds concurrent uploads/receives; each one can stage a
 // large file and stream-verify it.
 var packageUploadSem = make(chan struct{}, 2)
-
-var (
-	receiveRateMu sync.Mutex
-	receiveLast   = make(map[string]time.Time)
-)
-
-// allowReceive applies a simple per-source rate limit to the public mesh
-// receive endpoint (one request per 500ms per source).
-func allowReceive(src string) bool {
-	now := time.Now()
-	receiveRateMu.Lock()
-	defer receiveRateMu.Unlock()
-	if last, ok := receiveLast[src]; ok && now.Sub(last) < 500*time.Millisecond {
-		return false
-	}
-	receiveLast[src] = now
-	if len(receiveLast) > 1024 {
-		for k, v := range receiveLast {
-			if now.Sub(v) > 5*time.Minute {
-				delete(receiveLast, k)
-			}
-		}
-	}
-	return true
-}
 
 // checkFreeSpace refuses work that would leave less than minFreeDiskBytes on
 // the data volume. Unknown free space (platform error) does not block.
@@ -158,14 +135,12 @@ func (s *AdminServer) listPackages() []*db.PackageMeta {
 	return result
 }
 
-// pkgPathFor returns the on-disk path of a package, checking the active
-// directory first and then the pending directory.
+// pkgPathFor returns the on-disk path of a package in the single package
+// directory.
 func pkgPathFor(id string) (string, bool) {
-	for _, dir := range []string{packagesDir, pendingPackagesDir} {
-		p := filepath.Join(dir, id+".pkg")
-		if _, err := os.Stat(p); err == nil {
-			return p, true
-		}
+	p := filepath.Join(packagesDir, id+".pkg")
+	if _, err := os.Stat(p); err == nil {
+		return p, true
 	}
 	return "", false
 }
@@ -251,10 +226,11 @@ func (s *AdminServer) apiPackageUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Uploads land in the pending directory: they never change the running
-	// version until an administrator explicitly activates one.
-	if err := os.MkdirAll(pendingPackagesDir, 0755); err != nil {
-		httpError(w, "create pending dir: "+err.Error(), http.StatusInternalServerError)
+	// Uploads land in the single package directory with Published=false: they
+	// never change the running version until an administrator explicitly
+	// activates one.
+	if err := os.MkdirAll(packagesDir, 0755); err != nil {
+		httpError(w, "create packages dir: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 
@@ -267,7 +243,7 @@ func (s *AdminServer) apiPackageUpload(w http.ResponseWriter, r *http.Request) {
 	id := hex.EncodeToString(idBytes)
 
 	// Save to temp file
-	tmpPath := filepath.Join(pendingPackagesDir, id+".pkg.tmp")
+	tmpPath := filepath.Join(packagesDir, id+".pkg.tmp")
 	tmpFile, err := os.Create(tmpPath)
 	if err != nil {
 		httpError(w, "create temp file: "+err.Error(), http.StatusInternalServerError)
@@ -297,8 +273,8 @@ func (s *AdminServer) apiPackageUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Rename to final path (pending until activated)
-	pkgPath := filepath.Join(pendingPackagesDir, id+".pkg")
+	// Rename to final path (stored inactive until activated)
+	pkgPath := filepath.Join(packagesDir, id+".pkg")
 	if err := os.Rename(tmpPath, pkgPath); err != nil {
 		os.Remove(tmpPath)
 		httpError(w, "finalize upload: "+err.Error(), http.StatusInternalServerError)
@@ -327,13 +303,13 @@ func (s *AdminServer) apiPackageUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Keep pending storage bounded.
+	// Keep package storage bounded.
 	s.applyRetention(info.Platform, info.Arch, "")
 
 	util.LogModuleInfo("admin", "package uploaded: %s (version=%s, platform=%s/%s)", header.Filename, info.Version, info.Platform, info.Arch)
 
-	// Stored as pending only: no automatic upgrade, no automatic distribution.
-	util.LogModuleInfo("admin", "package stored as pending: version=%s (activate to apply)", info.Version)
+	// Stored inactive only: no automatic upgrade, no automatic distribution.
+	util.LogModuleInfo("admin", "package stored inactive: version=%s (activate to apply)", info.Version)
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusCreated)
@@ -417,50 +393,25 @@ func (s *AdminServer) apiPackagePublish(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// Activation is a metadata transition (Published) plus retention; there is
+	// no file move in the single-directory layout. Taking effect still requires
+	// the upgrade request below — the watchdog applies it within ~2s.
 	// Activation is explicit and allows any downloaded version, including an
 	// older one (rollback). No monotonic restriction.
-	platform := info.Platform
-	arch := info.Arch
-
-	// Move the package from pending to active; the watchdog scans only active.
-	if p, ok := pkgPathFor(id); ok {
-		activePath := filepath.Join(packagesDir, id+".pkg")
-		if p != activePath {
-			if err := os.MkdirAll(packagesDir, 0755); err != nil {
-				httpError(w, "create packages dir: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-			if err := os.Rename(p, activePath); err != nil {
-				httpError(w, "activate package: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-		}
-	} else {
+	if _, ok := pkgPathFor(id); !ok {
 		httpError(w, "package file missing", http.StatusNotFound)
 		return
 	}
-
-	info.Published = true
-	if err := db.PutPackage(info); err != nil {
-		httpError(w, "update metadata: "+err.Error(), http.StatusInternalServerError)
+	platform := info.Platform
+	arch := info.Arch
+	if err := s.activatePackageMeta(info); err != nil {
+		httpError(w, "activate package: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	// The watchdog always runs the stable executable and applies upgrades
 	// through data/state/upgrade-request.
 
 	util.LogModuleInfo("admin", "package activated: %s (version=%s platform=%s arch=%s)", id, info.Version, platform, arch)
-
-	// Distribution is an explicit admin action, performed only on activation.
-	// It completes (bounded) before a local upgrade request is written: the
-	// watchdog stops this process within seconds, which would otherwise abort
-	// in-flight peer uploads.
-	if pkgData, err := os.ReadFile(filepath.Join(packagesDir, id+".pkg")); err == nil {
-		s.distributePackage(pkgData, info, 60*time.Second)
-		// Run retention synchronously before writing the request. Async
-		// retention used to be cut off by the self-upgrade, and the activated
-		// (possibly older rollback) version must be explicitly protected.
-		s.applyRetention(platform, arch, info.Version)
-	}
 
 	localPlatform, localArch := "", ""
 	if s.GetPlatform != nil {
@@ -588,123 +539,12 @@ func splitString(s string, sep byte) []string {
 	return result
 }
 
-// apiPackageReceive handles POST /api/packages/receive — receive package from mesh peer.
-func (s *AdminServer) apiPackageReceive(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !allowReceive(clientIP(r)) {
-		httpError(w, "rate limited", http.StatusTooManyRequests)
-		return
-	}
-	select {
-	case packageUploadSem <- struct{}{}:
-		defer func() { <-packageUploadSem }()
-	default:
-		httpError(w, "too many concurrent package transfers", http.StatusTooManyRequests)
-		return
-	}
-
-	extra := uint64(0)
-	if r.ContentLength > 0 {
-		extra = uint64(r.ContentLength)
-	}
-	if err := checkFreeSpace(extra); err != nil {
-		httpError(w, err.Error(), http.StatusInsufficientStorage)
-		return
-	}
-
-	if err := os.MkdirAll(pendingPackagesDir, 0755); err != nil {
-		httpError(w, "create pending dir: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	tmp, err := os.CreateTemp(pendingPackagesDir, "recv-*.tmp")
-	if err != nil {
-		httpError(w, "create temp file: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-
-	body := http.MaxBytesReader(w, r.Body, s.packageMaxUploadBytes())
-	size, err := io.Copy(tmp, body)
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		httpError(w, "read body failed: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	// Verify from disk, streaming the binary through the hash.
-	meta, err := signing.VerifyPkgMeta(tmpName, signing.PublicKey)
-	if err != nil {
-		util.LogModuleDebug("admin", "receive package verify failed: %v", err)
-		httpError(w, "verify failed", http.StatusBadRequest)
-		return
-	}
-
-	// Uniqueness is (platform, arch, version) — not version alone, and not the
-	// ID, which is a random local filename that differs across nodes.
-	for _, p := range s.listPackages() {
-		if p.Platform == meta.Platform && p.Arch == meta.Arch && p.Version == meta.Version {
-			util.LogModuleDebug("admin", "receive package: already have %s/%s@%s", p.Platform, p.Arch, p.Version)
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-	}
-
-	idBytes := make([]byte, 16)
-	if _, err := rand.Read(idBytes); err != nil {
-		httpError(w, "generate id: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	id := hex.EncodeToString(idBytes)
-	pkgPath := filepath.Join(pendingPackagesDir, id+".pkg")
-	if err := os.Rename(tmpName, pkgPath); err != nil {
-		httpError(w, "finalize received package: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	info := &db.PackageMeta{
-		ID:             id,
-		Filename:       fmt.Sprintf("%s-%s.pkg", util.AppFileBase(), meta.Version),
-		Size:           size,
-		UploadedAt:     time.Now(),
-		SignatureValid: true,
-		Version:        meta.Version,
-		Platform:       meta.Platform,
-		Arch:           meta.Arch,
-		BuildTime:      meta.BuildTime,
-		GitCommit:      meta.GitCommit,
-		GoVersion:      meta.GoVersion,
-		BuildTag:       meta.BuildTag,
-		Published:      false,
-	}
-	if err := db.PutPackage(info); err != nil {
-		os.Remove(pkgPath)
-		httpError(w, "save metadata: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	// Keep pending storage bounded.
-	s.applyRetention(meta.Platform, meta.Arch, "")
-	util.LogModuleInfo("admin", "received package from mesh peer: %s (version=%s)", id, meta.Version)
-
-	// Received packages stay pending: no automatic upgrade and no automatic
-	// forwarding. An administrator decides whether to activate or distribute.
-	db.BumpRuntimeVersion("packages")
-	w.WriteHeader(http.StatusOK)
-}
-
-// saveExternalPackage saves a package received from a mesh peer.
+// saveExternalPackage saves a package downloaded from a mesh peer (peer sync).
+// Like every other entry point it stores into the single package directory
+// with Published=false; activation stays an explicit local decision.
 func (s *AdminServer) saveExternalPackage(pkgData []byte, contents *signing.PkgContents) (string, error) {
-	if err := os.MkdirAll(pendingPackagesDir, 0755); err != nil {
-		return "", fmt.Errorf("create pending dir: %w", err)
+	if err := os.MkdirAll(packagesDir, 0755); err != nil {
+		return "", fmt.Errorf("create packages dir: %w", err)
 	}
 
 	// Random local file ID — cross-node uniqueness is (platform, arch, version)
@@ -714,8 +554,8 @@ func (s *AdminServer) saveExternalPackage(pkgData []byte, contents *signing.PkgC
 	}
 	id := hex.EncodeToString(idBytes)
 
-	// Save .pkg file (pending until activated)
-	pkgPath := filepath.Join(pendingPackagesDir, id+".pkg")
+	// Save .pkg file (stored inactive until an administrator activates it)
+	pkgPath := filepath.Join(packagesDir, id+".pkg")
 	if err := os.WriteFile(pkgPath, pkgData, 0644); err != nil {
 		return "", err
 	}
@@ -745,136 +585,10 @@ func (s *AdminServer) saveExternalPackage(pkgData []byte, contents *signing.PkgC
 	return id, nil
 }
 
-// distributePackage sends a package to all connected mesh peers. When wait > 0
-// it blocks until every upload finishes or the timeout expires, which lets an
-// activation finish distribution before the watchdog restarts this process.
-// Peers that already hold this platform/arch/version are skipped: the receiver
-// only deduplicates after reading the whole body, so without this check a
-// rollout where every node activates its own copy would push N² copies.
-func (s *AdminServer) distributePackage(pkgData []byte, info *db.PackageMeta, wait time.Duration) {
-	if s.peerLister == nil {
-		util.LogModuleInfo("admin", "distribute: peerLister is nil")
-		return
-	}
-	if s.meshHTTPClient == nil {
-		util.LogModuleInfo("admin", "distribute: meshHTTPClient is nil")
-		return
-	}
-
-	peers := s.peerLister()
-	if len(peers) == 0 {
-		util.LogModuleInfo("admin", "distribute: no peers")
-		return
-	}
-
-	util.LogModuleInfo("admin", "distributing package to %d peers", len(peers))
-
-	key := ""
-	if info != nil {
-		key = pkgKey(info)
-	}
-	var wg sync.WaitGroup
-	for _, peer := range peers {
-		wg.Add(1)
-		go func(nodeID string) {
-			defer wg.Done()
-			if s.peerHasPackage(nodeID, key) {
-				util.LogModuleInfo("admin", "distribute: %s already has %s, skipped", nodeID, key)
-				return
-			}
-			domain := mesh.NodeDomain(nodeID)
-			url := fmt.Sprintf("https://%s/api/packages/receive", domain)
-			resp, err := s.meshHTTPClient.Post(url, "application/octet-stream", io.NopCloser(io.NewSectionReader(newBytesReaderAt(pkgData), 0, int64(len(pkgData)))))
-			if err != nil {
-				util.LogModuleError("admin", "distribute package to %s (%s) failed: %v", nodeID, domain, err)
-				return
-			}
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-			resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				util.LogModuleError("admin", "distribute package to %s (%s) rejected: status=%d body=%s", nodeID, domain, resp.StatusCode, string(body))
-				return
-			}
-			util.LogModuleInfo("admin", "distributed package to %s (%s), status=%d", nodeID, domain, resp.StatusCode)
-		}(peer.NodeID)
-	}
-
-	if wait <= 0 {
-		return
-	}
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		util.LogModuleInfo("admin", "package distribution complete")
-	case <-time.After(wait):
-		util.LogModuleWarn("admin", "package distribution still running after %v; continuing with activation", wait)
-	}
-}
-
-// bytesReaderAt wraps a byte slice to implement io.ReaderAt.
-type bytesReaderAt struct {
-	data []byte
-}
-
-func newBytesReaderAt(data []byte) *bytesReaderAt {
-	return &bytesReaderAt{data: data}
-}
-
-func (r *bytesReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
-	if off >= int64(len(r.data)) {
-		return 0, io.EOF
-	}
-	n = copy(p, r.data[off:])
-	if n < len(p) {
-		err = io.EOF
-	}
-	return
-}
-
 // pkgKey is the package uniqueness key: platform/arch@version. IDs are random
 // local filenames and differ across nodes, so dedup must never compare by ID.
 func pkgKey(pkg *db.PackageMeta) string {
 	return pkg.Platform + "/" + pkg.Arch + "@" + pkg.Version
-}
-
-// peerHasPackage reports whether a mesh peer already stores platform/arch@version.
-// Transport errors mean "unknown" and the caller uploads anyway; the receiver
-// deduplicates by key, so a redundant transfer is wasteful but correct.
-func (s *AdminServer) peerHasPackage(nodeID, key string) bool {
-	if key == "" {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	url := fmt.Sprintf("https://%s/api/packages", mesh.NodeDomain(nodeID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return false
-	}
-	resp, err := s.meshHTTPClient.Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return false
-	}
-	var result struct {
-		Packages []*db.PackageMeta `json:"packages"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
-		return false
-	}
-	for _, p := range result.Packages {
-		if pkgKey(p) == key {
-			return true
-		}
-	}
-	return false
 }
 
 // SyncFromPeer syncs packages from a specific mesh peer (called when peer connects).
@@ -1021,12 +735,54 @@ func (s *AdminServer) syncFromPeer(nodeID string) {
 	}
 }
 
-// CleanupPackageStorage bounds package/cache storage at startup: retention,
-// orphan file removal, and stale temp cleanup. Call after version getters are
-// wired so the running version is protected.
+// CleanupPackageStorage bounds package/cache storage at startup: pending-dir
+// migration, retention, orphan file removal, and stale temp cleanup. Call
+// after version getters are wired so the running version is protected.
 func (s *AdminServer) CleanupPackageStorage() {
+	migrateLegacyPendingDir()
 	s.applyAllRetention()
 	s.cleanupOrphanPackages()
+}
+
+// migrateLegacyPendingDir moves packages from the retired data/packages-pending
+// staging directory into the single package directory, then removes the empty
+// legacy directory. Idempotent: a missing legacy directory is a no-op, and a
+// destination collision (practically impossible — IDs are random 32-hex)
+// drops the legacy copy. Files that fail to move (e.g. transient Windows
+// locks) stay behind and are retried on the next boot; until then the
+// watchdog's findPkgForVersion still scans the legacy directory.
+func migrateLegacyPendingDir() {
+	entries, err := os.ReadDir(legacyPendingDir)
+	if err != nil {
+		return // never created, already removed — nothing to do
+	}
+	if err := os.MkdirAll(packagesDir, 0755); err != nil {
+		util.LogModuleWarn("admin", "pending-dir migration: create %s failed: %v", packagesDir, err)
+		return
+	}
+	moved := 0
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		src := filepath.Join(legacyPendingDir, e.Name())
+		dst := filepath.Join(packagesDir, e.Name())
+		if _, err := os.Stat(dst); err == nil {
+			_ = os.Remove(src)
+			continue
+		}
+		if err := os.Rename(src, dst); err != nil {
+			util.LogModuleWarn("admin", "pending-dir migration: move %s failed: %v", src, err)
+			continue
+		}
+		moved++
+	}
+	if rest, err := os.ReadDir(legacyPendingDir); err == nil && len(rest) == 0 {
+		_ = os.Remove(legacyPendingDir)
+	}
+	if moved > 0 {
+		util.LogModuleInfo("admin", "pending-dir migration: moved %d file(s) into %s", moved, packagesDir)
+	}
 }
 
 // cleanupOrphanPackages removes .pkg files without DB metadata (old crashes or
@@ -1034,36 +790,34 @@ func (s *AdminServer) CleanupPackageStorage() {
 // that the DB still knows about.
 func (s *AdminServer) cleanupOrphanPackages() {
 	now := time.Now()
-	for _, dir := range []string{packagesDir, pendingPackagesDir} {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
+	entries, err := os.ReadDir(packagesDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
 			continue
 		}
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
-			}
-			name := e.Name()
-			path := filepath.Join(dir, name)
-			if strings.HasSuffix(name, ".tmp") {
-				if fi, err := e.Info(); err == nil && now.Sub(fi.ModTime()) > time.Hour {
-					_ = os.Remove(path)
-					util.LogModuleWarn("admin", "cleanup: removed stale temp %s", path)
-				}
-				continue
-			}
-			if !strings.HasSuffix(name, ".pkg") {
-				continue
-			}
-			id := strings.TrimSuffix(name, ".pkg")
-			if !packageIDPattern.MatchString(id) {
-				continue
-			}
-			if _, err := db.GetPackage(id); err == db.ErrNotFound {
+		name := e.Name()
+		path := filepath.Join(packagesDir, name)
+		if strings.HasSuffix(name, ".tmp") {
+			if fi, err := e.Info(); err == nil && now.Sub(fi.ModTime()) > time.Hour {
 				_ = os.Remove(path)
-				_ = os.Remove(filepath.Join(dir, id+".json"))
-				util.LogModuleWarn("admin", "cleanup: removed orphan package %s", path)
+				util.LogModuleWarn("admin", "cleanup: removed stale temp %s", path)
 			}
+			continue
+		}
+		if !strings.HasSuffix(name, ".pkg") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".pkg")
+		if !packageIDPattern.MatchString(id) {
+			continue
+		}
+		if _, err := db.GetPackage(id); err == db.ErrNotFound {
+			_ = os.Remove(path)
+			_ = os.Remove(filepath.Join(packagesDir, id+".json"))
+			util.LogModuleWarn("admin", "cleanup: removed orphan package %s", path)
 		}
 	}
 }
@@ -1141,10 +895,23 @@ func (s *AdminServer) applyRetentionForGroup(pkgs []*db.PackageMeta, platform, a
 		util.LogModuleInfo("admin", "retention: deleting %s/%s version %s (id=%s)", platform, arch, pkg.Version, pkg.ID)
 		os.Remove(filepath.Join(packagesDir, pkg.ID+".pkg"))
 		os.Remove(filepath.Join(packagesDir, pkg.ID+".json"))
-		os.Remove(filepath.Join(pendingPackagesDir, pkg.ID+".pkg"))
-		os.Remove(filepath.Join(pendingPackagesDir, pkg.ID+".json"))
 		_ = db.DeletePackage(pkg.ID)
 	}
+}
+
+// activatePackageMeta marks a package activated (Published=true) and applies
+// retention with the activated version protected. The admin API and the
+// task-system activate handler share this so the two paths cannot diverge
+// again (the old task path skipped Published and retention). It does not
+// write the upgrade request — that remains the caller's explicit step, and it
+// is what actually lets the watchdog change the running version.
+func (s *AdminServer) activatePackageMeta(info *db.PackageMeta) error {
+	info.Published = true
+	if err := db.PutPackage(info); err != nil {
+		return err
+	}
+	s.applyRetention(info.Platform, info.Arch, info.Version)
+	return nil
 }
 
 // checkForNewerVersion checks if the package version is higher than current.

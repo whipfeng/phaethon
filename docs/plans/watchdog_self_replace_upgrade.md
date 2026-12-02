@@ -14,13 +14,19 @@
 
 ## 2. 触发方式（显式 activate + 请求文件）
 
+> 2026-12-02 起单目录布局：`data/packages-pending` 退役（见
+> `batch-package-operations.md` §7）。上传/拉取/同步统一落 `data/packages`，
+> `Published=false` 表示"在位未生效"；activate 是元数据转换（置 Published），
+> 不再搬移文件。**授权门 = upgrade-request + 验签**——目录里躺着的包自己
+> 永远不会触发升级。worker 启动时把遗留 pending 目录原子搬入 packages 目录。
+
 ```
-上传 pkg → data/packages-pending/          （不生效）
+上传 pkg → data/packages/                    （Published=false，在位未生效）
      │
      │ 管理员在控制台点“启用”（可逐节点/逐批）
      ▼
-data/packages/<id>.pkg                     （已发布，可分发）
-data/state/upgrade-request  {version,...}  （仅平台/架构匹配本机时写入）
+data/packages/<id>.pkg 置 Published=true     （元数据转换，无文件搬移）
+data/state/upgrade-request  {version,...}    （仅平台/架构匹配本机时写入）
      │
      │ watchdog 每 2s 轮询
      ▼
@@ -52,7 +58,10 @@ upgrade-request {vX}
 要点：
 
 - **验签与暂存都在停 worker 之前完成**，包缺失或损坏不会中断服务。
-- 包只从 `data/packages`（已启用）读取；pending 包永不执行。
+- 包只从 `data/packages` 读取且必须验签；目录里在位的包（无论 Published
+  与否）自己永远不会触发升级，生效只由 upgrade-request 驱动。过渡期
+  `findPkgForVersion` 仍兜底扫描遗留 `data/packages-pending`（worker 启动
+  迁移失败时的保险），全网运行单目录版本一个完整周期后移除。
 - 备份保留 `.old` 与 `.old2` 两版；回滚使用 `.old`，坏二进制保留为 `.failed` 便于取证。
 - 请求文件已生效（运行版本 == 请求版本）时幂等标记成功，避免 watchdog 重启后重复替换。
 

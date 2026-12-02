@@ -19,13 +19,17 @@ import (
 // TaskDeps handler 依赖的窄接口集合——由 AdminServer 接线，测试注入假实现。
 // 刻意不暴露 *AdminServer，保持 handler 可单测。
 type TaskDeps struct {
-	// PullFromPeer 从 source 节点拉取指定版本对应本机平台的包（验签后落 pending），
-	// 返回本地包 ID。
+	// PullFromPeer 从 source 节点拉取指定版本对应本机平台的包（验签后落
+	// data/packages，Published=false），返回本地包 ID。
 	PullFromPeer func(source, version string) (packageID string, err error)
 	// LocalVersion 当前运行版本。
 	LocalVersion func() string
-	// FindLocalPackage 按版本查找本机包（含 pending），返回 (meta, 包路径, 错误)。
+	// FindLocalPackage 按版本查找本机包，返回 (meta, 包路径, 错误)。
 	FindLocalPackage func(version string) (*db.PackageMeta, string, error)
+	// MarkActivated 标记包为已激活（Published=true）并执行 retention——
+	// 与 admin API 的 activate 共用同一实现，两条激活路径不再分叉。
+	// 生产接线（taskDeps）必须提供；nil 仅出现在测试假依赖里，会被跳过。
+	MarkActivated func(meta *db.PackageMeta) error
 	// WriteUpgradeRequest 写升级请求（触发 watchdog 应用）。
 	WriteUpgradeRequest func(version, packageID string) error
 	// VerifyPackage 校验本地包签名（pkgPath → 错误）。
@@ -126,6 +130,14 @@ func (h *TaskActivateHandler) Execute(ctx context.Context, params json.RawMessag
 		return nil, fmt.Errorf("防降级: %s 低于当前 %s", p.Version, h.deps.LocalVersion())
 	}
 
+	// 激活元数据（Published + retention，与手动激活同款）：可失败、可重试，
+	// 放在不可中断的提交点之前。
+	if h.deps.MarkActivated != nil {
+		if err := h.deps.MarkActivated(meta); err != nil {
+			return nil, fmt.Errorf("激活包元数据: %w", err)
+		}
+	}
+
 	// 不可中断点：先标记提交，再写升级请求——两步之间没有取消窗口。
 	handle.MarkCommitted()
 	handle.Report("writing upgrade request for " + p.Version)
@@ -185,6 +197,9 @@ func (s *AdminServer) taskDeps() TaskDeps {
 				}
 			}
 			return nil, "", fmt.Errorf("package not found: %s", version)
+		},
+		MarkActivated: func(meta *db.PackageMeta) error {
+			return s.activatePackageMeta(meta)
 		},
 		WriteUpgradeRequest: func(version, packageID string) error {
 			return upgrade.WriteRequest(upgrade.Request{Version: version, PackageID: packageID})

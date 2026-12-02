@@ -216,7 +216,7 @@ func (s *AdminServer) pullPackageFromPeer(source, version, platform, arch string
 		return "", nil, fmt.Errorf("verify failed: %w", err)
 	}
 
-	// 去重键与 receive 一致：(platform, arch, version)。
+	// 去重键：(platform, arch, version)。
 	for _, p := range s.listPackages() {
 		if p.Platform == meta.Platform && p.Arch == meta.Arch && p.Version == meta.Version {
 			return p.ID, meta, nil
@@ -332,7 +332,7 @@ func (s *AdminServer) apiPackageValidateActivate(w http.ResponseWriter, r *http.
 		jsonResponse(w, map[string]interface{}{"ok": false, "reason": "package missing (not pulled yet)"})
 		return
 	}
-	// 文件可能在 pending（已上传未激活）或 packages（已激活）——与激活同款查找
+	// 单目录布局：包文件在 data/packages（Published 标志区分在位/已激活）
 	pkgPath, ok := pkgPathFor(meta.ID)
 	if !ok {
 		jsonResponse(w, map[string]interface{}{"ok": false, "reason": "package missing (not pulled yet)"})

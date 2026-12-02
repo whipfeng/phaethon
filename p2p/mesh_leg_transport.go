@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"sync"
@@ -17,11 +18,16 @@ import (
 var errMeshLegQueueFull = errors.New("mesh leg outbound queue full")
 
 // meshLegTransport overlays an optional MESH data leg on the BIND base
-// (docs/plans/htunnel-p2p-control-data-planes.md §3.2). It mirrors
+// (docs/plans/htunnel-p2p-control-data-planes.md §3.2, v2.5). It mirrors
 // udpLegTransport:
-//   - Send/SendBatch route gossip to the base and mesh data/ping frames to the
-//     leg while it is active; a leg write failure is a drop and a fallback
-//     signal, never a session error.
+//   - Send/SendBatch route gossip and pong to the base unconditionally; pings
+//     ride the leg while the active side is probing/active, mesh data only
+//     once the leg is confirmed active (passive: while leg inbound is fresh).
+//     A leg write failure is a drop and a fallback signal, never a session
+//     error.
+//   - A pong matching a ping that left on the leg is the only health evidence:
+//     it comes back over BIND, so losing the leg can never be the only reason
+//     the session stops hearing pongs.
 //   - Recv merges base and leg inbound, control frames first.
 //   - The active side runs the FSM; the passive side is stateless and only
 //     routes data to the carrier attached by the HTTP handler.
@@ -54,6 +60,19 @@ type meshLegTransport struct {
 	legIn    uint64 // atomic
 	legOut   uint64 // atomic
 
+	// lastLegInNano is the last inbound leg frame on the passive side. The
+	// passive side has no FSM: it routes data onto the leg only while the leg
+	// has delivered something within K (design §3.6), so a leg whose client
+	// stopped polling drains back to BIND instead of black-holing frames.
+	lastLegInNano atomic.Int64
+
+	// probes tracks the seq of pings that actually left on the MESH leg and are
+	// still awaiting a matching pong. Only these pongs count as leg health
+	// evidence — an old/in-flight pong from a BIND ping must not confirm a leg
+	// that never delivered anything (design §5 slice 4).
+	probeMu sync.Mutex
+	probes  map[uint32]time.Time
+
 	// writeSeq is the X-S sequence source handed to the dialer. It is scoped to
 	// the link, not to one X-L request set: the passive reorder buffer survives
 	// an active-side reconnect, so numbering must keep climbing across reopens.
@@ -78,6 +97,11 @@ type meshLegTransport struct {
 // would otherwise tear the whole session down.
 const passiveMeshIdleTimeout = 30 * time.Second
 
+// meshLegProbeTTL bounds how long an outstanding leg probe is remembered. A
+// pong older than this cannot belong to a live probe; forgetting it keeps the
+// map small and prevents a very late ack from confirming the leg.
+const meshLegProbeTTL = 10 * time.Second
+
 func newMeshLegTransport(base frame.FrameTransport, active, enabled bool) *meshLegTransport {
 	t := &meshLegTransport{
 		base:   base,
@@ -86,6 +110,7 @@ func newMeshLegTransport(base frame.FrameTransport, active, enabled bool) *meshL
 		dataCh: make(chan legRecvResult, 64),
 		legCh:  make(chan legRecvResult, 256),
 		closed: make(chan struct{}),
+		probes: make(map[uint32]time.Time),
 	}
 	if active {
 		t.fsm = newMeshLegFSM(enabled, udpLegTimings{})
@@ -165,6 +190,9 @@ func (t *meshLegTransport) EnsurePassiveCarrier() *passiveMeshLegCarrier {
 	old := t.carrier
 	t.carrier = c
 	t.carrierEpoch++
+	// A new carrier has no delivery evidence yet; the old stamp must not make
+	// it look healthy before the first inbound frame.
+	t.lastLegInNano.Store(0)
 	t.carrierMu.Unlock()
 	if old != nil {
 		old.Close()
@@ -243,13 +271,25 @@ func (t *meshLegTransport) SetEnabled(enabled bool) {
 
 // --- send path ---
 
+// Send routes per frame type (design §3.2 / v2.5):
+//   - gossip and pong always ride the BIND base. pong is the out-of-band probe
+//     ack; keeping it off the leg means a broken leg can never be the only
+//     reason a session stops hearing pongs (the original death loop).
+//   - ping rides the MESH leg only while probing/active on the active side; a
+//     ping put on the leg is recorded so its BIND pong can confirm the leg.
+//   - mesh data rides the MESH leg only once it is confirmed active.
 func (t *meshLegTransport) Send(frameType byte, payload []byte, isControl bool) error {
 	switch frameType {
-	case frame.FrameGossip:
+	case frame.FrameGossip, frame.FrameLinkPong:
 		return t.base.Send(frameType, payload, isControl)
-	case frame.FrameLinkPing, frame.FrameLinkPong, frame.FrameMeshPacket:
+	case frame.FrameLinkPing:
+		if t.routeProbeViaMesh() {
+			t.sendLegProbe(frameType, payload)
+			return nil
+		}
+	case frame.FrameMeshPacket:
 		if t.routeDataViaMesh() {
-			t.sendLeg(frameType, payload) // leg failures are drops, never session errors
+			t.sendLeg(frameType, payload)
 			return nil
 		}
 	}
@@ -262,21 +302,53 @@ func (t *meshLegTransport) SendBatch(frames []frame.Frame) error {
 	}
 	var baseBatch []frame.Frame
 	for _, f := range frames {
-		viaMesh := false
 		switch f.Type {
-		case frame.FrameLinkPing, frame.FrameLinkPong, frame.FrameMeshPacket:
-			viaMesh = t.routeDataViaMesh()
+		case frame.FrameLinkPing:
+			if t.routeProbeViaMesh() {
+				t.sendLegProbe(f.Type, f.Payload)
+				continue
+			}
+		case frame.FrameMeshPacket:
+			if t.routeDataViaMesh() {
+				t.sendLeg(f.Type, f.Payload)
+				continue
+			}
 		}
-		if viaMesh {
-			t.sendLeg(f.Type, f.Payload)
-		} else {
-			baseBatch = append(baseBatch, f)
-		}
+		baseBatch = append(baseBatch, f)
 	}
 	if len(baseBatch) > 0 {
 		return t.base.SendBatch(baseBatch)
 	}
 	return nil
+}
+
+// sendLegProbe puts a ping on the leg and records its seq. The record happens
+// before the write so a fast pong can never arrive unmatched; it is removed
+// again if the write fails outright or no carrier is attached.
+func (t *meshLegTransport) sendLegProbe(frameType byte, payload []byte) {
+	seq, tracked := meshPingSeq(payload)
+	if tracked {
+		t.recordLegProbe(seq)
+	}
+	t.carrierMu.Lock()
+	c := t.carrier
+	t.carrierMu.Unlock()
+	if c == nil {
+		if tracked {
+			t.dropLegProbe(seq)
+		}
+		return
+	}
+	if err := c.Send(frameType, payload, false); err != nil {
+		atomic.AddUint64(&t.legDrops, 1)
+		util.LogModuleDebug("p2p", "[MESH-LEG] ping write drop: %v", err)
+		if tracked {
+			t.dropLegProbe(seq)
+		}
+		t.feedResult(false)
+		return
+	}
+	atomic.AddUint64(&t.legOut, 1)
 }
 
 func (t *meshLegTransport) sendLeg(frameType byte, payload []byte) {
@@ -293,9 +365,11 @@ func (t *meshLegTransport) sendLeg(frameType byte, payload []byte) {
 		return
 	}
 	atomic.AddUint64(&t.legOut, 1)
-	t.feedResult(true)
 }
 
+// routeDataViaMesh decides whether a mesh data frame leaves on the leg. The
+// active side needs a confirmed (active) leg; the passive side has no FSM and
+// only checks that the leg has delivered traffic within K.
 func (t *meshLegTransport) routeDataViaMesh() bool {
 	t.carrierMu.Lock()
 	hasCarrier := t.carrier != nil
@@ -304,11 +378,82 @@ func (t *meshLegTransport) routeDataViaMesh() bool {
 		return false
 	}
 	if !t.active {
-		return true
+		return t.passiveLegHealthy()
 	}
 	t.fsmMu.Lock()
 	defer t.fsmMu.Unlock()
 	return t.fsm.RouteDataViaMesh()
+}
+
+// routeProbeViaMesh decides whether a session ping leaves on the leg. Only the
+// active side probes, and only while the leg is being established or confirmed.
+func (t *meshLegTransport) routeProbeViaMesh() bool {
+	if t.fsm == nil {
+		return false
+	}
+	t.carrierMu.Lock()
+	hasCarrier := t.carrier != nil
+	t.carrierMu.Unlock()
+	if !hasCarrier {
+		return false
+	}
+	t.fsmMu.Lock()
+	defer t.fsmMu.Unlock()
+	return t.fsm.RouteProbeViaMesh()
+}
+
+// passiveLegHealthy reports whether the passive leg delivered a frame within K.
+// Without a recent inbound frame the leg is unproven or stale, so data stays on
+// BIND (design §3.6).
+func (t *meshLegTransport) passiveLegHealthy() bool {
+	last := t.lastLegInNano.Load()
+	if last == 0 {
+		return false
+	}
+	return time.Since(time.Unix(0, last)) <= defaultMeshLegTimings.refluxTimeout
+}
+
+// meshPingSeq extracts the sequence from a ping/pong payload. Session probes
+// always carry PingInfo; anything else is forwarded untracked.
+func meshPingSeq(payload []byte) (uint32, bool) {
+	var p PingInfo
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return 0, false
+	}
+	return p.Seq, true
+}
+
+func (t *meshLegTransport) recordLegProbe(seq uint32) {
+	now := time.Now()
+	t.probeMu.Lock()
+	if len(t.probes) >= 64 {
+		for s, at := range t.probes {
+			if now.Sub(at) > meshLegProbeTTL {
+				delete(t.probes, s)
+			}
+		}
+	}
+	t.probes[seq] = now
+	t.probeMu.Unlock()
+}
+
+func (t *meshLegTransport) dropLegProbe(seq uint32) {
+	t.probeMu.Lock()
+	delete(t.probes, seq)
+	t.probeMu.Unlock()
+}
+
+// takeLegProbe consumes a matching outstanding probe. False means the pong
+// belongs to a BIND ping, a stale probe, or an already-acked one.
+func (t *meshLegTransport) takeLegProbe(seq uint32) bool {
+	t.probeMu.Lock()
+	defer t.probeMu.Unlock()
+	at, ok := t.probes[seq]
+	if !ok {
+		return false
+	}
+	delete(t.probes, seq)
+	return time.Since(at) <= meshLegProbeTTL
 }
 
 func (t *meshLegTransport) feedResult(ok bool) {
@@ -384,9 +529,18 @@ func (t *meshLegTransport) closeCarrier() {
 	t.carrier = nil
 	t.carrierEpoch++
 	t.carrierMu.Unlock()
+	// Outstanding probes died with the carrier; a late pong must not confirm
+	// the next attempt.
+	t.clearLegProbes()
 	if c != nil {
 		c.Close()
 	}
+}
+
+func (t *meshLegTransport) clearLegProbes() {
+	t.probeMu.Lock()
+	clear(t.probes)
+	t.probeMu.Unlock()
 }
 
 func (t *meshLegTransport) isCurrentCarrier(c frame.FrameTransport) bool {
@@ -398,6 +552,14 @@ func (t *meshLegTransport) isCurrentCarrier(c frame.FrameTransport) bool {
 // --- recv path ---
 
 func (t *meshLegTransport) Recv() (byte, []byte, error) {
+	ft, payload, err := t.recvMerged()
+	if err == nil && ft == frame.FrameLinkPong {
+		t.notePong(payload)
+	}
+	return ft, payload, err
+}
+
+func (t *meshLegTransport) recvMerged() (byte, []byte, error) {
 	select {
 	case r := <-t.ctrlCh:
 		return r.frameType, r.payload, r.err
@@ -413,6 +575,24 @@ func (t *meshLegTransport) Recv() (byte, []byte, error) {
 	case <-t.closed:
 		return 0, nil, io.ErrClosedPipe
 	}
+}
+
+// notePong feeds a matching pong back to the FSM as leg health evidence. A
+// pong only counts if it answers a ping that actually left on the leg, which is
+// why unmatched pongs (BIND pings, stale probes) are ignored here.
+func (t *meshLegTransport) notePong(payload []byte) {
+	if t.fsm == nil {
+		return
+	}
+	seq, ok := meshPingSeq(payload)
+	if !ok || !t.takeLegProbe(seq) {
+		return
+	}
+	t.fsmMu.Lock()
+	acts := t.fsm.OnProbeAck(time.Now())
+	t.fsmMu.Unlock()
+	t.executeActions(acts)
+	util.LogModuleDebug("p2p", "[MESH-LEG] probe ack seq=%d phase=%s", seq, t.LegPhase())
 }
 
 func (t *meshLegTransport) baseReadLoop() {
@@ -447,7 +627,7 @@ func (t *meshLegTransport) carrierReadLoop(c frame.FrameTransport) {
 			return
 		}
 		atomic.AddUint64(&t.legIn, 1)
-		t.feedResult(true)
+		t.lastLegInNano.Store(time.Now().UnixNano())
 		ch := t.legCh
 		if ft != frame.FrameMeshPacket && ft != frame.FrameLinkPing && ft != frame.FrameLinkPong {
 			ch = t.ctrlCh

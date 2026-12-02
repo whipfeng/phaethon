@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"sync"
@@ -90,41 +91,153 @@ func waitMesh(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timeout waiting for %s", what)
 }
 
-func TestMeshLegTransportRoutesByType(t *testing.T) {
+func meshPingPayload(seq uint32) []byte {
+	b, _ := json.Marshal(PingInfo{Timestamp: time.Now().UnixNano(), Seq: seq})
+	return b
+}
+
+// activateMesh drives one leg probe to completion: gossip opens probing, the
+// ping leaves on the leg, and its pong returns over the BIND base, promoting
+// the leg to active.
+func activateMesh(t *testing.T, tr *meshLegTransport, base, carrier *fakeFrameTransport, seq uint32) {
+	t.Helper()
+	tr.OnPeerGossip(true, 7)
+	waitMesh(t, "carrier attached (probing)", tr.routeProbeViaMesh)
+
+	if err := tr.Send(frame.FrameLinkPing, meshPingPayload(seq), false); err != nil {
+		t.Fatalf("send probe ping: %v", err)
+	}
+	if fr := recvFakeFrame(t, carrier.sendCh); fr.Type != frame.FrameLinkPing {
+		t.Fatalf("carrier got %#x, want ping", fr.Type)
+	}
+
+	base.recvCh <- frame.Frame{Type: frame.FrameLinkPong, Payload: meshPingPayload(seq)}
+	if ft, _, err := tr.Recv(); err != nil || ft != frame.FrameLinkPong {
+		t.Fatalf("recv probe pong = %#x %v", ft, err)
+	}
+	waitMesh(t, "mesh active", func() bool { return tr.LegPhase() == "active" })
+}
+
+func TestMeshLegTransportProbationRoutesOnlyPings(t *testing.T) {
 	base := newFakeFrameTransport()
 	carrier := newFakeFrameTransport()
 	tr := newMeshLegTransport(base, true, true)
 	defer tr.Close()
 
-	tr.SetDialer(func(seq uint16, gen uint64) (frame.FrameTransport, error) {
-		if seq != 7 {
-			t.Errorf("dial seq = %d, want 7", seq)
-		}
-		return carrier, nil
-	})
+	tr.SetDialer(func(seq uint16, gen uint64) (frame.FrameTransport, error) { return carrier, nil })
 	tr.OnPeerGossip(true, 7)
-	waitMesh(t, "mesh active", tr.routeDataViaMesh)
+	waitMesh(t, "probing carrier", tr.routeProbeViaMesh)
 
 	// Gossip always stays on the BIND base.
 	if err := tr.Send(frame.FrameGossip, []byte("g"), true); err != nil {
 		t.Fatalf("send gossip: %v", err)
 	}
 	if fr := recvFakeFrame(t, base.sendCh); fr.Type != frame.FrameGossip {
-		t.Fatalf("base got type %#x, want gossip", fr.Type)
+		t.Fatalf("base got %#x, want gossip", fr.Type)
 	}
 
-	// Mesh data and link probes ride the leg.
+	// Data is unproven: it must stay on BIND while probing.
+	if err := tr.Send(frame.FrameMeshPacket, []byte("d"), false); err != nil {
+		t.Fatalf("send mesh: %v", err)
+	}
+	if fr := recvFakeFrame(t, base.sendCh); fr.Type != frame.FrameMeshPacket || string(fr.Payload) != "d" {
+		t.Fatalf("base got %#x %q, want mesh data", fr.Type, fr.Payload)
+	}
+
+	// The probe ping rides the leg.
+	if err := tr.Send(frame.FrameLinkPing, meshPingPayload(1), false); err != nil {
+		t.Fatalf("send ping: %v", err)
+	}
+	if fr := recvFakeFrame(t, carrier.sendCh); fr.Type != frame.FrameLinkPing {
+		t.Fatalf("carrier got %#x, want ping", fr.Type)
+	}
+
+	// Pong is the out-of-band ack: always BIND, in every phase.
+	if err := tr.Send(frame.FrameLinkPong, meshPingPayload(1), true); err != nil {
+		t.Fatalf("send pong: %v", err)
+	}
+	if fr := recvFakeFrame(t, base.sendCh); fr.Type != frame.FrameLinkPong {
+		t.Fatalf("base got %#x, want pong", fr.Type)
+	}
+}
+
+func TestMeshLegTransportProbeAckActivates(t *testing.T) {
+	base := newFakeFrameTransport()
+	carrier := newFakeFrameTransport()
+	tr := newMeshLegTransport(base, true, true)
+	defer tr.Close()
+
+	tr.SetDialer(func(seq uint16, gen uint64) (frame.FrameTransport, error) { return carrier, nil })
+	activateMesh(t, tr, base, carrier, 2)
+
+	// Confirmed leg now carries data; pong still rides BIND.
 	if err := tr.Send(frame.FrameMeshPacket, []byte("d"), false); err != nil {
 		t.Fatalf("send mesh: %v", err)
 	}
 	if fr := recvFakeFrame(t, carrier.sendCh); fr.Type != frame.FrameMeshPacket || string(fr.Payload) != "d" {
 		t.Fatalf("carrier got %#x %q, want mesh data", fr.Type, fr.Payload)
 	}
-	if err := tr.Send(frame.FrameLinkPing, []byte("p"), false); err != nil {
+	if err := tr.Send(frame.FrameLinkPong, meshPingPayload(2), true); err != nil {
+		t.Fatalf("send pong: %v", err)
+	}
+	if fr := recvFakeFrame(t, base.sendCh); fr.Type != frame.FrameLinkPong {
+		t.Fatalf("base got %#x, want pong", fr.Type)
+	}
+}
+
+// A pong for a ping that never left on the leg must not confirm it: otherwise
+// an in-flight BIND pong could mask a black-holed leg.
+func TestMeshLegTransportUnmatchedPongDoesNotActivate(t *testing.T) {
+	base := newFakeFrameTransport()
+	carrier := newFakeFrameTransport()
+	tr := newMeshLegTransport(base, true, true)
+	defer tr.Close()
+
+	tr.SetDialer(func(seq uint16, gen uint64) (frame.FrameTransport, error) { return carrier, nil })
+	tr.OnPeerGossip(true, 7)
+	waitMesh(t, "probing carrier", tr.routeProbeViaMesh)
+
+	base.recvCh <- frame.Frame{Type: frame.FrameLinkPong, Payload: meshPingPayload(99)}
+	if ft, _, err := tr.Recv(); err != nil || ft != frame.FrameLinkPong {
+		t.Fatalf("recv pong = %#x %v", ft, err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if phase := tr.LegPhase(); phase != "probing" {
+		t.Fatalf("phase = %q, want probing after unmatched pong", phase)
+	}
+}
+
+// K without a matching pong retracts the whole leg to BIND; the session is not
+// torn down (that is the original death loop this design fixes).
+func TestMeshLegTransportProbeTimeoutRetracts(t *testing.T) {
+	base := newFakeFrameTransport()
+	carrier := newFakeFrameTransport()
+	tr := newMeshLegTransport(base, true, true)
+	defer tr.Close()
+
+	tr.SetDialer(func(seq uint16, gen uint64) (frame.FrameTransport, error) { return carrier, nil })
+	tr.OnPeerGossip(true, 7)
+	waitMesh(t, "probing", func() bool { return tr.LegPhase() == "probing" })
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) && tr.LegPhase() != "backoff" {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if phase := tr.LegPhase(); phase != "backoff" {
+		t.Fatalf("phase = %q, want backoff after K", phase)
+	}
+	// Data and pings return to BIND.
+	if err := tr.Send(frame.FrameMeshPacket, []byte("d"), false); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if fr := recvFakeFrame(t, base.sendCh); fr.Type != frame.FrameMeshPacket {
+		t.Fatalf("base got %#x, want mesh data", fr.Type)
+	}
+	if err := tr.Send(frame.FrameLinkPing, meshPingPayload(3), false); err != nil {
 		t.Fatalf("send ping: %v", err)
 	}
-	if fr := recvFakeFrame(t, carrier.sendCh); fr.Type != frame.FrameLinkPing {
-		t.Fatalf("carrier got %#x, want ping", fr.Type)
+	if fr := recvFakeFrame(t, base.sendCh); fr.Type != frame.FrameLinkPing {
+		t.Fatalf("base got %#x, want ping", fr.Type)
 	}
 }
 
@@ -135,13 +248,13 @@ func TestMeshLegTransportSendBatchSplits(t *testing.T) {
 	defer tr.Close()
 
 	tr.SetDialer(func(seq uint16, gen uint64) (frame.FrameTransport, error) { return carrier, nil })
-	tr.OnPeerGossip(true, 7)
-	waitMesh(t, "mesh active", tr.routeDataViaMesh)
+	activateMesh(t, tr, base, carrier, 4)
 
 	batch := []frame.Frame{
 		{Type: frame.FrameMeshPacket, Payload: []byte("m1")},
 		{Type: frame.FrameGossip, Payload: []byte("g"), Control: true},
 		{Type: frame.FrameMeshPacket, Payload: []byte("m2")},
+		{Type: frame.FrameLinkPong, Payload: meshPingPayload(4), Control: true},
 	}
 	if err := tr.SendBatch(batch); err != nil {
 		t.Fatalf("send batch: %v", err)
@@ -155,6 +268,9 @@ func TestMeshLegTransportSendBatchSplits(t *testing.T) {
 	if fr := recvFakeFrame(t, base.sendCh); fr.Type != frame.FrameGossip {
 		t.Fatalf("base got %#x, want gossip", fr.Type)
 	}
+	if fr := recvFakeFrame(t, base.sendCh); fr.Type != frame.FrameLinkPong {
+		t.Fatalf("base got %#x, want pong", fr.Type)
+	}
 }
 
 func TestMeshLegTransportRecvMerges(t *testing.T) {
@@ -164,8 +280,7 @@ func TestMeshLegTransportRecvMerges(t *testing.T) {
 	defer tr.Close()
 
 	tr.SetDialer(func(seq uint16, gen uint64) (frame.FrameTransport, error) { return carrier, nil })
-	tr.OnPeerGossip(true, 7)
-	waitMesh(t, "mesh active", tr.routeDataViaMesh)
+	activateMesh(t, tr, base, carrier, 5)
 
 	carrier.recvCh <- frame.Frame{Type: frame.FrameMeshPacket, Payload: []byte("leg")}
 	ft, payload, err := tr.Recv()
@@ -184,14 +299,13 @@ func TestMeshLegTransportRecvMerges(t *testing.T) {
 func TestMeshLegTransportFallsBackOnWriteError(t *testing.T) {
 	base := newFakeFrameTransport()
 	carrier := newFakeFrameTransport()
-	carrier.sendErr = errors.New("boom")
 	tr := newMeshLegTransport(base, true, true)
 	defer tr.Close()
 
 	tr.SetDialer(func(seq uint16, gen uint64) (frame.FrameTransport, error) { return carrier, nil })
-	tr.OnPeerGossip(true, 7)
-	waitMesh(t, "mesh active", tr.routeDataViaMesh)
+	activateMesh(t, tr, base, carrier, 6)
 
+	carrier.sendErr = errors.New("boom")
 	if err := tr.Send(frame.FrameMeshPacket, []byte("d"), false); err != nil {
 		t.Fatalf("leg write error must not surface: %v", err)
 	}
@@ -216,7 +330,28 @@ func TestMeshLegTransportPassive(t *testing.T) {
 		t.Fatalf("phase = %q, want passive", tr.LegPhase())
 	}
 
-	// Outbound data rides the GET drain.
+	// The passive side has no FSM and no leg-inbound evidence yet: data and
+	// probes all stay on BIND, pong included.
+	for _, ft := range []byte{frame.FrameMeshPacket, frame.FrameLinkPing, frame.FrameLinkPong} {
+		if err := tr.Send(ft, []byte("x"), false); err != nil {
+			t.Fatalf("send %#x: %v", ft, err)
+		}
+		if fr := recvFakeFrame(t, base.sendCh); fr.Type != ft {
+			t.Fatalf("base got %#x, want %#x", fr.Type, ft)
+		}
+	}
+
+	// Inbound leg traffic proves the leg delivered; data then rides the GET
+	// drain.
+	if err := c.PushInbound(frame.FrameMeshPacket, []byte("in")); err != nil {
+		t.Fatalf("push inbound: %v", err)
+	}
+	ft, payload, err := tr.Recv()
+	if err != nil || ft != frame.FrameMeshPacket || string(payload) != "in" {
+		t.Fatalf("recv = %#x %q %v, want mesh/in", ft, payload, err)
+	}
+	waitMesh(t, "passive leg healthy", tr.routeDataViaMesh)
+
 	if err := tr.Send(frame.FrameMeshPacket, []byte("out"), false); err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -226,15 +361,6 @@ func TestMeshLegTransportPassive(t *testing.T) {
 	}
 	if fr := batch.Frames[0]; fr.Type != frame.FrameMeshPacket || string(fr.Payload) != "out" {
 		t.Fatalf("outbound = %#x %q", fr.Type, fr.Payload)
-	}
-
-	// POSTed frames surface through Recv.
-	if err := c.PushInbound(frame.FrameMeshPacket, []byte("in")); err != nil {
-		t.Fatalf("push inbound: %v", err)
-	}
-	ft, payload, err := tr.Recv()
-	if err != nil || ft != frame.FrameMeshPacket || string(payload) != "in" {
-		t.Fatalf("recv = %#x %q %v, want mesh/in", ft, payload, err)
 	}
 
 	// Gossip still stays on the base.
@@ -254,7 +380,7 @@ func TestMeshLegTransportUDPActiveSuppresses(t *testing.T) {
 	// A fresh carrier per dial: the first one is closed when UDP suppresses it.
 	tr.SetDialer(func(seq uint16, gen uint64) (frame.FrameTransport, error) { return newFakeFrameTransport(), nil })
 	tr.OnPeerGossip(true, 7)
-	waitMesh(t, "mesh active", tr.routeDataViaMesh)
+	waitMesh(t, "probing", func() bool { return tr.LegPhase() == "probing" })
 
 	tr.SetUDPActive(true)
 	if tr.LegPhase() != "none" {
@@ -268,7 +394,8 @@ func TestMeshLegTransportUDPActiveSuppresses(t *testing.T) {
 	}
 
 	tr.SetUDPActive(false)
-	waitMesh(t, "mesh restored", tr.routeDataViaMesh)
+	waitMesh(t, "probing restored", func() bool { return tr.LegPhase() == "probing" })
+	waitMesh(t, "carrier restored", tr.routeProbeViaMesh)
 }
 
 func recvPassiveFrame(t *testing.T, c *passiveMeshLegCarrier) frame.Frame {

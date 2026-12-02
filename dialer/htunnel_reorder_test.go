@@ -57,6 +57,35 @@ func TestOrderedInboxDeliversInSequence(t *testing.T) {
 	}
 }
 
+// TestOrderedInboxSyncsToFirstSequence covers the MESH leg reconnect: the
+// passive carrier keeps numbering across request sets, so a fresh inbox must
+// adopt the first X-B value instead of assuming the channel restarts at 1.
+func TestOrderedInboxSyncsToFirstSequence(t *testing.T) {
+	closed := make(chan struct{})
+	defer close(closed)
+
+	var mu sync.Mutex
+	var got []byte
+	inbox := newOrderedInboxFrom(func(b orderedBatch) {
+		mu.Lock()
+		got = append(got, b.body...)
+		mu.Unlock()
+	}, closed, 0)
+
+	inbox.push(105, orderedBatch{body: []byte{105}})
+	inbox.push(106, orderedBatch{body: []byte{106}})
+	inbox.push(104, orderedBatch{body: []byte{104}}) // older than base
+
+	v := waitFor(t, 2, func() []byte {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]byte(nil), got...)
+	})
+	if len(v) != 2 || v[0] != 105 || v[1] != 106 {
+		t.Fatalf("sync delivery %v, want [105 106]", v)
+	}
+}
+
 func TestOrderedInboxSkipsStaleGap(t *testing.T) {
 	closed := make(chan struct{})
 	defer close(closed)

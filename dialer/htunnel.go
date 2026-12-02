@@ -256,8 +256,8 @@ func (d *HTunnelDialer) DialP2P() (frame.FrameTransport, error) {
 
 // DialP2PMeshLeg opens the X-L data leg addressed to the passive link Seq. No
 // HEAD and no channel id: the first POST/GET already carries frames.
-func (d *HTunnelDialer) DialP2PMeshLeg(seq uint16) (frame.FrameTransport, error) {
-	return dialHTMeshLeg(d.Proxy, seq)
+func (d *HTunnelDialer) DialP2PMeshLeg(seq uint16, nextWriteSeq func() uint64) (frame.FrameTransport, error) {
+	return dialHTMeshLeg(d.Proxy, seq, nextWriteSeq)
 }
 
 // DialReverse establishes a reverse data connection through this HTunnel proxy.

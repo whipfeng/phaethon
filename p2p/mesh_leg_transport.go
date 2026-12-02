@@ -53,6 +53,11 @@ type meshLegTransport struct {
 	legIn    uint64 // atomic
 	legOut   uint64 // atomic
 
+	// writeSeq is the X-S sequence source handed to the dialer. It is scoped to
+	// the link, not to one X-L request set: the passive reorder buffer survives
+	// an active-side reconnect, so numbering must keep climbing across reopens.
+	writeSeq atomic.Uint64
+
 	// lastReqNano is the last X-L request arrival on the passive side. It
 	// bounds how long a carrier can outlive its client: once the active side
 	// falls back it stops GET/POST, and the passive leg must return to BIND
@@ -104,6 +109,12 @@ func (t *meshLegTransport) SetKernelBacklogLimit(n int) bool {
 		return tuner.SetKernelBacklogLimit(n)
 	}
 	return false
+}
+
+// nextWriteSeq yields the next X-S sequence for the active leg. Link-scoped so
+// a reopened request set continues past what the passive side already buffered.
+func (t *meshLegTransport) nextWriteSeq() uint64 {
+	return t.writeSeq.Add(1)
 }
 
 // SetDialer installs the active side's X-L request-set factory. seq is the

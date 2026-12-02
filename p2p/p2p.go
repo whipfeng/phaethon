@@ -2139,7 +2139,9 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 		meshDialer, meshOK := p2pDialer.(dialer.P2PMeshLegDialer)
 		meshLeg := newMeshLegTransport(stripe, true, meshOK)
 		if meshOK {
-			meshLeg.SetDialer(meshDialer.DialP2PMeshLeg)
+			meshLeg.SetDialer(func(seq uint16) (frame.FrameTransport, error) {
+				return meshDialer.DialP2PMeshLeg(seq, meshLeg.nextWriteSeq)
+			})
 			meshLeg.SetUDPActiveSource(peer.udpRoutingActive)
 		}
 		peer.meshLeg = meshLeg
@@ -3514,12 +3516,22 @@ func (m *P2PManager) GetPeers() []Peer {
 			result[len(result)-1].LegPort = p.leg.LegPort()
 		}
 		p.transportMu.Lock()
+		mleg := p.meshLeg
 		st := p.stripe
 		p.transportMu.Unlock()
+		if mleg != nil {
+			// MESH owns data only while the UDP leg isn't routing; a routing
+			// UDP leg always outranks it.
+			if form != "udp" && mleg.transportForm() == "mesh" {
+				form = "mesh"
+			}
+			result[len(result)-1].MeshLegPhase = mleg.LegPhase()
+			result[len(result)-1].MeshLegIn, result[len(result)-1].MeshLegOut, result[len(result)-1].MeshLegDrops = mleg.LegCounters()
+		}
 		if st != nil {
-			if n := st.laneCount(); n > 0 && form != "udp" {
+			if n := st.laneCount(); n > 0 && form == "tcp" {
 				// Design §7 badge: tcp+stripe×N once dynamic lanes attach;
-				// a routing UDP leg owns the data path and stays "udp".
+				// UDP and MESH legs own the data path and keep their badge.
 				form = fmt.Sprintf("tcp+stripe×%d", n)
 			}
 			if infos := st.snapshotInfo(); len(infos) > 0 {

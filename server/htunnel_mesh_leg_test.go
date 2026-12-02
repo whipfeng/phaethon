@@ -101,7 +101,11 @@ func TestHTunnelMeshLegXL_E2E(t *testing.T) {
 		t.Fatal("server gossip carried no Seq")
 	}
 
-	leg, err := d.DialP2PMeshLeg(srvSeq)
+	var writeSeq uint64
+	leg, err := d.DialP2PMeshLeg(srvSeq, func() uint64 {
+		writeSeq++
+		return writeSeq
+	})
 	if err != nil {
 		t.Fatalf("DialP2PMeshLeg: %v", err)
 	}

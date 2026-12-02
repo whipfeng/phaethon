@@ -107,6 +107,39 @@ func (s *AdminServer) consolePost(nodeID, path string, payload interface{}, out 
 	return nil
 }
 
+// consoleGetRaw GET 并返回原始应答体（1MB 兜底上限内）。
+func (s *AdminServer) consoleGetRaw(nodeID, path string) ([]byte, error) {
+	client, err := s.consoleClient()
+	if err != nil {
+		return nil, err
+	}
+	addr, err := s.consoleMesh.ConsoleAddrForNode(nodeID)
+	if err != nil {
+		return nil, err
+	}
+	token, err := db.GetPeerToken(nodeID)
+	if err != nil {
+		return nil, fmt.Errorf("读取 %s 的 token: %w", nodeID, err)
+	}
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://%s%s", addr, path), nil)
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
+		req.Header.Set("X-Admin-Token", token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("console %s: %w", addr, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("console %s%s: status %d body=%.200s", addr, path, resp.StatusCode, string(body))
+	}
+	return body, nil
+}
+
 // QueryPeerTaskState 查询目标节点上某任务的当前状态（跨节点依赖解析用）。
 // 通信失败向上返回错误——调度器把"对端不可达"当作原地等待，不级联失败。
 func (s *AdminServer) QueryPeerTaskState(nodeID, taskID string) (string, error) {

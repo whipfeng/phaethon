@@ -109,15 +109,19 @@ func TestTasksAPI_CreateListCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var list []map[string]interface{}
-	if err := json.NewDecoder(lresp.Body).Decode(&list); err != nil {
+	var listEnv struct {
+		Tasks   []map[string]interface{} `json:"tasks"`
+		Total   int                      `json:"total"`
+		HasMore bool                     `json:"has_more"`
+	}
+	if err := json.NewDecoder(lresp.Body).Decode(&listEnv); err != nil {
 		t.Fatal(err)
 	}
 	lresp.Body.Close()
-	if len(list) != 1 || list[0]["id"] != created.ID {
-		t.Fatalf("list: %+v", list)
+	if len(listEnv.Tasks) != 1 || listEnv.Tasks[0]["id"] != created.ID || listEnv.Total != 1 || listEnv.HasMore {
+		t.Fatalf("list: %+v", listEnv)
 	}
-	if list[0]["key_prefix"] == nil || list[0]["idempotency_key"] != nil {
+	if listEnv.Tasks[0]["key_prefix"] == nil || listEnv.Tasks[0]["idempotency_key"] != nil {
 		t.Fatal("视图应脱敏幂等键")
 	}
 

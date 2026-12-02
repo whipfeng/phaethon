@@ -485,6 +485,10 @@ type AdminServer struct {
 	GetCurrentVersion func() string
 	// consoleMesh 控制台中转的 mesh 管理器（SetConsoleMesh 注入，main 接线一次）。
 	consoleMesh *mesh.MeshManager
+	// batchRelayCreate/batchRelayState 批量操作的任务投递与状态查询注入点
+	// （仅测试注入假实现；生产为 nil → consolePost/consoleGet，见 batch.go）。
+	batchRelayCreate func(target string, req task.CreateRequest) (string, error)
+	batchRelayState  func(node, taskID string) (state, lastErr string, err error)
 	// GetPlatform returns the compile-time platform identifier. Set by main package.
 	GetPlatform func() string
 	// GetArch returns the compile-time architecture identifier. Set by main package.

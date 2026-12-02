@@ -49,6 +49,10 @@ func (f *fakeTaskDeps) deps() TaskDeps {
 			}
 			return f.pkgMeta, f.pkgPath, nil
 		},
+		MarkActivated: func(meta *db.PackageMeta) error {
+			f.record("publish")
+			return nil
+		},
 		WriteUpgradeRequest: func(version, packageID string) error {
 			f.record("write")
 			return f.writeErr
@@ -149,12 +153,12 @@ func TestTaskActivateFullFlow(t *testing.T) {
 	if !rec.committed {
 		t.Fatal("应已 MarkCommitted")
 	}
-	// 顺序：verify → commit → write
+	// 顺序：verify → publish → commit → write
 	joined := ""
 	for _, c := range f.calls {
 		joined += c + ","
 	}
-	if idxV, idxC, idxW := indexOf(joined, "verify"), indexOf(joined, "commit"), indexOf(joined, "write"); !(idxV < idxC && idxC < idxW) {
+	if idxV, idxP, idxC, idxW := indexOf(joined, "verify"), indexOf(joined, "publish"), indexOf(joined, "commit"), indexOf(joined, "write"); !(idxV < idxP && idxP < idxC && idxC < idxW) {
 		t.Fatalf("顺序错误: %s", joined)
 	}
 	if string(res) == "" {

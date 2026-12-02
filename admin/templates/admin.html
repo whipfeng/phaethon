@@ -103,17 +103,6 @@
             不再支持 URL 参数。明文仅在创建时显示一次，服务端只保存哈希。
         </p>
 
-        <div id="api-key-new" class="form-group" style="display:none;">
-            <label data-i18n="admin.apiKeysNew">新密钥（仅显示一次）</label>
-            <div style="display:flex; gap:0.5rem;">
-                <input type="text" id="api-key-new-value" class="form-control" style="font-family:monospace;" readonly>
-                <button onclick="copyAPIKey()" class="btn btn-outline btn-sm" data-i18n="common.copy">复制</button>
-            </div>
-            <p class="text-muted" style="margin-top:0.25rem; font-size:0.85em;" data-i18n="admin.apiKeysNewHelp">
-                关闭或刷新后无法再次查看，请立即保存到安全位置。
-            </p>
-        </div>
-
         <table class="data-table" id="api-keys-table">
             <thead>
                 <tr>
@@ -263,22 +252,40 @@
     <div id="api-key-modal" class="modal hidden">
         <div class="modal-content modal-sm">
             <div class="modal-header">
-                <h3 data-i18n="admin.apiKeysCreate">新建密钥</h3>
+                <h3 id="api-key-modal-title" data-i18n="admin.apiKeysCreate">新建密钥</h3>
                 <button onclick="closeAPIKeyModal()" class="close-btn">&times;</button>
             </div>
             <form id="api-key-form" onsubmit="createAPIKey(event)">
-                <div class="form-group">
-                    <label data-i18n="admin.apiKeysName">名称</label>
-                    <input type="text" id="api-key-name" class="form-control" placeholder="用途/归属（如 ci-deploy）" data-i18n-placeholder="admin.apiKeysNamePh" required>
+                <div id="api-key-form-pane">
+                    <div class="form-group">
+                        <label data-i18n="admin.apiKeysName">名称</label>
+                        <input type="text" id="api-key-name" class="form-control" placeholder="用途/归属（如 ci-deploy）" data-i18n-placeholder="admin.apiKeysNamePh" required>
+                    </div>
+                    <div class="form-group">
+                        <label data-i18n="admin.apiKeysExpires">过期时间</label>
+                        <input type="number" id="api-key-expires" class="form-control" min="1" max="3650"
+                               placeholder="有效期（天，留空=永久）" data-i18n-placeholder="admin.apiKeysExpiresPh">
+                    </div>
+                    <div id="api-key-error" class="text-muted" style="display:none; color:var(--danger); margin-bottom:0.5rem;"></div>
+                    <div class="form-actions">
+                        <button type="button" onclick="closeAPIKeyModal()" class="btn btn-outline" data-i18n="common.cancel">取消</button>
+                        <button type="submit" class="btn btn-primary" data-i18n="admin.apiKeysCreateBtn">生成</button>
+                    </div>
                 </div>
-                <div class="form-group">
-                    <label data-i18n="admin.apiKeysExpires">过期时间</label>
-                    <input type="number" id="api-key-expires" class="form-control" min="1" max="3650"
-                           placeholder="有效期（天，留空=永久）" data-i18n-placeholder="admin.apiKeysExpiresPh">
-                </div>
-                <div class="form-actions">
-                    <button type="button" onclick="closeAPIKeyModal()" class="btn btn-outline" data-i18n="common.cancel">取消</button>
-                    <button type="submit" class="btn btn-primary" data-i18n="admin.apiKeysCreateBtn">生成</button>
+                <div id="api-key-result-pane" style="display:none;">
+                    <div class="form-group">
+                        <label data-i18n="admin.apiKeysNew">新密钥（仅显示一次）</label>
+                        <div style="display:flex; gap:0.5rem;">
+                            <input type="text" id="api-key-secret" class="form-control" style="font-family:monospace;" readonly>
+                            <button type="button" onclick="copyAPIKey()" class="btn btn-outline btn-sm" data-i18n="common.copy">复制</button>
+                        </div>
+                        <p class="text-muted" style="margin-top:0.25rem; font-size:0.85em;" data-i18n="admin.apiKeysNewHelp">
+                            关闭或刷新后无法再次查看，请立即保存到安全位置。
+                        </p>
+                    </div>
+                    <div class="form-actions">
+                        <button type="button" onclick="closeAPIKeyModal()" class="btn btn-primary" data-i18n="admin.apiKeysDone">完成</button>
+                    </div>
                 </div>
             </form>
         </div>
@@ -728,20 +735,55 @@
         }
     }
 
+    function apiKeyError(msg) {
+        const el = document.getElementById('api-key-error');
+        if (!el) return;
+        el.textContent = msg || '';
+        el.style.display = msg ? '' : 'none';
+    }
+
+    function apiKeyToast(msg, type) {
+        if (typeof showToast === 'function') showToast(msg, type);
+        else apiKeyStatus(msg, type === 'error');
+    }
+
+    // One modal, two panes: the create form and the one-time secret reveal.
+    // Keeping the reveal inside the modal leaves the card a read-only list.
+    function setAPIKeyMode(result) {
+        document.getElementById('api-key-form-pane').style.display = result ? 'none' : '';
+        document.getElementById('api-key-result-pane').style.display = result ? '' : 'none';
+        const title = document.getElementById('api-key-modal-title');
+        if (result) {
+            title.textContent = (typeof i18n !== 'undefined') ? i18n.t('admin.apiKeysCreatedTitle', '密钥已生成') : '密钥已生成';
+        } else {
+            title.textContent = (typeof i18n !== 'undefined') ? i18n.t('admin.apiKeysCreate', '新建密钥') : '新建密钥';
+        }
+    }
+
     window.openAPIKeyModal = function() {
         document.getElementById('api-key-form').reset();
+        apiKeyError('');
+        document.getElementById('api-key-secret').value = '';
+        setAPIKeyMode(false);
         document.getElementById('api-key-modal').classList.remove('hidden');
     };
 
     window.closeAPIKeyModal = function() {
         document.getElementById('api-key-modal').classList.add('hidden');
+        // Forget the one-time secret the moment the modal closes.
+        document.getElementById('api-key-secret').value = '';
+        setAPIKeyMode(false);
     };
 
     window.createAPIKey = async function(event) {
         if (event) event.preventDefault();
+        // Result pane is showing the one-time secret: Enter on its input must
+        // not resubmit the form and mint another key.
+        if (document.getElementById('api-key-result-pane').style.display !== 'none') return;
         const name = document.getElementById('api-key-name').value.trim();
         const days = document.getElementById('api-key-expires').value.trim();
-        if (!name) { apiKeyStatus('名称不能为空', true); return; }
+        if (!name) { apiKeyError('名称不能为空'); return; }
+        apiKeyError('');
         try {
             const res = await fetch('./api/api-keys', {
                 method: 'POST',
@@ -750,31 +792,32 @@
             });
             const data = await res.json().catch(() => ({}));
             if (!res.ok) throw new Error(data.error || 'create fail');
+            // Reveal the secret inside the same modal; the list refreshes via
+            // the 'api-keys' version notification, not a manual reload.
+            // Reset the form first — the secret input is inside it, and reset()
+            // would otherwise wipe the value we are about to show.
             document.getElementById('api-key-form').reset();
-            closeAPIKeyModal();
-            document.getElementById('api-key-new-value').value = data.key || '';
-            document.getElementById('api-key-new').style.display = '';
-            apiKeyStatus('密钥已创建，请立即复制保存');
-            loadAPIKeys();
+            document.getElementById('api-key-secret').value = data.key || '';
+            setAPIKeyMode(true);
         } catch (err) {
-            apiKeyStatus('创建失败: ' + err.message, true);
+            apiKeyError('创建失败: ' + err.message);
         }
     };
 
     window.copyAPIKey = async function() {
-        const text = document.getElementById('api-key-new-value').value;
+        const el = document.getElementById('api-key-secret');
+        const text = el.value;
         if (!text) return;
         try {
             if (navigator.clipboard && window.isSecureContext) {
                 await navigator.clipboard.writeText(text);
             } else {
-                const el = document.getElementById('api-key-new-value');
                 el.select();
                 document.execCommand('copy');
             }
-            apiKeyStatus('密钥已复制到剪贴板');
+            apiKeyToast('密钥已复制到剪贴板', 'success');
         } catch (err) {
-            apiKeyStatus('复制失败，请手动选择文本：' + err.message, true);
+            apiKeyToast('复制失败，请手动选择文本：' + err.message, 'error');
         }
     };
 
@@ -783,10 +826,10 @@
             try {
                 const res = await fetch('./api/api-keys/' + idEnc, {method: 'DELETE'});
                 if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'delete fail');
-                apiKeyStatus('密钥已删除');
-                loadAPIKeys();
+                apiKeyToast('密钥已删除', 'success');
+                // List refresh rides the 'api-keys' version notification.
             } catch (err) {
-                apiKeyStatus('删除失败: ' + err.message, true);
+                apiKeyToast('删除失败: ' + err.message, 'error');
             }
         });
     };

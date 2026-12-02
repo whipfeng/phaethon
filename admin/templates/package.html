@@ -76,32 +76,6 @@
         </div>
     </div>
 
-    <!-- 节点凭据管理弹框 -->
-    <div id="batch-token-modal" class="modal hidden">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h3>节点凭据管理</h3>
-                <button onclick="closeBatchModal()" class="close-btn">×</button>
-            </div>
-            <div class="form-group">
-                <label>已授权节点（token 掩码）</label>
-                <div id="peer-tokens-list"></div>
-            </div>
-            <div class="form-group">
-                <label>录入新凭据</label>
-                <div class="form-row">
-                    <input type="text" id="peer-token-node" placeholder="nodeId（如 jf）" style="width:10rem;">
-                    <input type="text" id="peer-token-value" placeholder="该节点控制台生成的 API 密钥明文" style="flex:1;">
-                </div>
-                <small class="form-help" style="display:block;margin-top:0.35rem;color:var(--text-secondary);">在目标节点控制台的 API 密钥页生成，明文仅显示一次。</small>
-            </div>
-            <div style="text-align:right;">
-                <button class="btn btn-sm btn-outline" onclick="closeBatchModal()">关闭</button>
-                <button class="btn btn-sm btn-primary" onclick="BatchOps.addToken()">录入凭据</button>
-            </div>
-        </div>
-    </div>
-
     <!-- 批量拉取弹框 -->
     <div id="batch-pull-modal" class="modal hidden">
         <div class="modal-content">

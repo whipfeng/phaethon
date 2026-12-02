@@ -42,14 +42,15 @@ func (m *P2PManager) meshLegCarrier(seq uint16) *passiveMeshLegCarrier {
 }
 
 // MeshLegPush delivers one POST batch to the link's passive MESH leg. writeSeq
-// is the client's X-S write order; 0 means unordered. Returns false when no
+// is the client's X-S write order; 0 means unordered. generation is the client's
+// X-G request-set generation and genBase its first X-S. Returns false when no
 // link with that Seq exists.
-func (m *P2PManager) MeshLegPush(seq uint16, writeSeq uint64, frames []frame.Frame) bool {
+func (m *P2PManager) MeshLegPush(seq uint16, writeSeq, generation, genBase uint64, frames []frame.Frame) bool {
 	c := m.meshLegCarrier(seq)
 	if c == nil {
 		return false
 	}
-	return c.PushBatch(writeSeq, frames) == nil
+	return c.PushBatch(writeSeq, generation, genBase, frames) == nil
 }
 
 // MeshLegNext returns the next GET batch for the link's MESH leg. ok=false

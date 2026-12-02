@@ -653,12 +653,12 @@ type Peer struct {
 	drrOutput       chan writeReq // DRR scheduler output channel
 	controlCh       chan writeReq // gossip/ping/pong priority queue
 	stopCh          chan struct{}
-	stopOnce        sync.Once        // ensures stopCh is closed exactly once
-	sessionDone     chan struct{}    // closed when session fully ends (including LinkNIC cleanup)
-	proxy           *config.Proxy    // proxy config this peer was started with
-	leg             *udpLegTransport // optional UDP data leg (nil when p2p_udp off)
+	stopOnce        sync.Once         // ensures stopCh is closed exactly once
+	sessionDone     chan struct{}     // closed when session fully ends (including LinkNIC cleanup)
+	proxy           *config.Proxy     // proxy config this peer was started with
+	leg             *udpLegTransport  // optional UDP data leg (nil when p2p_udp off)
 	meshLeg         *meshLegTransport // optional MESH data leg over a BIND base
-	stripe          *stripeTransport // session data-leg multiplexer (always set on new peers)
+	stripe          *stripeTransport  // session data-leg multiplexer (always set on new peers)
 	// meshCapable is set at session creation from the carrier that accepted the
 	// session: only a BIND base can serve the X-L POST/GET data leg, so a WS
 	// session never advertises it. remoteMesh is the peer's advertisement.
@@ -2139,8 +2139,8 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 		meshDialer, meshOK := p2pDialer.(dialer.P2PMeshLegDialer)
 		meshLeg := newMeshLegTransport(stripe, true, meshOK)
 		if meshOK {
-			meshLeg.SetDialer(func(seq uint16) (frame.FrameTransport, error) {
-				return meshDialer.DialP2PMeshLeg(seq, meshLeg.nextWriteSeq)
+			meshLeg.SetDialer(func(seq uint16, generation uint64) (frame.FrameTransport, error) {
+				return meshDialer.DialP2PMeshLeg(seq, generation, meshLeg.nextWriteSeq)
 			})
 			meshLeg.SetUDPActiveSource(peer.udpRoutingActive)
 		}

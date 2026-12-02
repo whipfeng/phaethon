@@ -23,13 +23,21 @@ const (
 	HeaderTargetPort   = "X-P"
 	HeaderContentSeq   = "X-S"
 	HeaderCommand      = "X-C"
-	HeaderWaitTime     = "X-W" // v0.2.0: client-controlled wait time
-	HeaderBatchSeq     = "X-B" // v0.2.0: server-assigned data-batch sequence
+	HeaderWaitTime     = "X-W"      // v0.2.0: client-controlled wait time
+	HeaderBatchSeq     = "X-B"      // v0.2.0: server-assigned data-batch sequence
 	HeaderStream       = "X-Stream" // persistent chunked GET: length-prefixed batch stream
 	// HeaderMeshLeg addresses a MESH data leg by the passive link's Seq. A
 	// request carrying X-L is a data-leg POST/GET, not a target dial and not a
 	// HEAD channel request; there is no separate establishment step.
 	HeaderMeshLeg = "X-L"
+	// HeaderMeshLegGen identifies the active request set. The passive side resets
+	// its X-S reorder base when the generation changes, so a reopened request set
+	// never waits out a hole left by the previous one.
+	HeaderMeshLegGen = "X-G"
+	// HeaderMeshLegGenBase carries the first X-S of the request set. Concurrent
+	// POSTs of one set can arrive out of order; the passive side must reset to
+	// the set's first sequence, not to whichever POST happened to land first.
+	HeaderMeshLegGenBase = "X-G0"
 )
 
 // HTunnelDialer connects through an HTTP tunnel proxy
@@ -255,9 +263,10 @@ func (d *HTunnelDialer) DialP2P() (frame.FrameTransport, error) {
 }
 
 // DialP2PMeshLeg opens the X-L data leg addressed to the passive link Seq. No
-// HEAD and no channel id: the first POST/GET already carries frames.
-func (d *HTunnelDialer) DialP2PMeshLeg(seq uint16, nextWriteSeq func() uint64) (frame.FrameTransport, error) {
-	return dialHTMeshLeg(d.Proxy, seq, nextWriteSeq)
+// HEAD and no channel id: the first POST/GET already carries frames. generation
+// names this request set so the passive reorder base can be reset on reopen.
+func (d *HTunnelDialer) DialP2PMeshLeg(seq uint16, generation uint64, nextWriteSeq func() uint64) (frame.FrameTransport, error) {
+	return dialHTMeshLeg(d.Proxy, seq, generation, nextWriteSeq)
 }
 
 // DialReverse establishes a reverse data connection through this HTunnel proxy.

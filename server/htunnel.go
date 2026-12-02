@@ -440,11 +440,17 @@ func (s *HTunnelServer) handleMeshLegRequest(w http.ResponseWriter, r *http.Requ
 			w.WriteHeader(410)
 			return
 		}
-		var writeSeq uint64
+		var writeSeq, generation, genBase uint64
 		if v := r.Header.Get(dialer.HeaderContentSeq); v != "" {
 			writeSeq, _ = strconv.ParseUint(v, 10, 64)
 		}
-		if !mgr.MeshLegPush(uint16(seq), writeSeq, frames) {
+		if v := r.Header.Get(dialer.HeaderMeshLegGen); v != "" {
+			generation, _ = strconv.ParseUint(v, 10, 64)
+		}
+		if v := r.Header.Get(dialer.HeaderMeshLegGenBase); v != "" {
+			genBase, _ = strconv.ParseUint(v, 10, 64)
+		}
+		if !mgr.MeshLegPush(uint16(seq), writeSeq, generation, genBase, frames) {
 			w.WriteHeader(410)
 			return
 		}

@@ -1,7 +1,6 @@
 package admin
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -19,24 +18,27 @@ import (
 	"phaethon/mesh"
 	"phaethon/p2p"
 	"phaethon/pkg/signing"
+	"phaethon/task"
 	"phaethon/util"
 )
 
-// 批量包操作：全网包清单（方案 A 按需查询）、批量拉取、批量激活。
-// 设计与两阶段语义见 docs/plans/batch-package-operations.md：
-// P1 预检投票是严格门禁（有 no 一个未开始）；P2 逐节点异步激活、失败隔离。
+// 批量包操作（架构归位 2026-12-02）：协调器零持久化状态，批量拉取/激活由
+// 节点任务编排系统承载（docs/plans/batch-package-operations.md §4）：
+//   - 协调器经控制台通道在目标节点创建任务（幂等键防重投），建成功即返回；
+//   - 激活波次 = 跨节点依赖编码：波 N 的任务 DependsOn 波 N-1 全部任务的
+//     "nodeID/taskID" 引用，由各节点调度器求解依赖自行推进——上游失败级联
+//     skipped（失败隔离），对端不可达原地等待；
+//   - 权威状态 = 各节点任务表 + pin；协调器仅持内存 op 视图（聚合展示），
+//     重启即失（控制台对 404 静默，节点侧任务不受影响）。
+//
+// 节点侧端点（pull/validate-activate/network 清单）保持不变。
 
 const (
-	batchTargetConcurrency = 4                 // 目标级并发
-	batchActivateTimeout   = 120 * time.Second // 单目标激活收敛上限
-	batchVoteTimeout       = 15 * time.Second
-	batchPullTimeout       = 300 * time.Second
-	batchPinPollInterval   = 10 * time.Second
+	batchCreateConcurrency = 4               // 任务创建并发
+	batchRefreshInterval   = 5 * time.Second // op 视图刷新周期
+	batchOpKeep            = 50              // 内存 op 视图保留上限（超出裁剪最旧）
 	batchMaxFetchBytes     = 256 << 20
 )
-
-// batchJobsMu 串行化 Job 的读取-变更-落库，避免并发目标更新互相覆盖。
-var batchJobsMu sync.Mutex
 
 // peerTokenFor 返回调用目标节点 admin API 所需的 token。
 // 语义：token 由目标节点管理员生成、手动分发给本协调器——拿到 token = 目标
@@ -72,35 +74,485 @@ func (s *AdminServer) authedRequest(ctx context.Context, method, url string, bod
 	return req, node, nil
 }
 
-// saveBatchJob 落库（持锁）并 bump batch topic。
-func saveBatchJob(job *db.BatchJob) {
-	batchJobsMu.Lock()
-	defer batchJobsMu.Unlock()
-	if err := db.PutBatchJob(job); err != nil {
-		util.LogModuleError("admin", "batch job %s save failed: %v", job.ID, err)
+// ---------- 内存 op 视图（展示缓存，不落库） ----------
+
+// batchTargetState 单个目标的展示状态。
+type batchTargetState struct {
+	Node      string    `json:"node"`
+	TaskID    string    `json:"task_id,omitempty"`
+	DependsOn []string  `json:"-"`
+	State     string    `json:"state"`
+	Reason    string    `json:"reason,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
+}
+
+// batchOp 一次批量操作的聚合展示视图（纯内存）。
+type batchOp struct {
+	mu      sync.Mutex
+	ID      string
+	Kind    string // pull | activate
+	Version string
+	Source  string
+	Phase   string
+	Targets []*batchTargetState
+	retry   int
+	stop    chan struct{}
+}
+
+var (
+	batchOpsMu sync.Mutex
+	batchOps   = map[string]*batchOp{}
+)
+
+func newBatchOpID() string {
+	b := make([]byte, 4)
+	rand.Read(b)
+	return "op-" + time.Now().UTC().Format("20060102-150405") + "-" + hex.EncodeToString(b)
+}
+
+// registerBatchOp 登记视图并裁剪容量（超出保留数关停并删除最旧）。
+func registerBatchOp(op *batchOp) {
+	batchOpsMu.Lock()
+	defer batchOpsMu.Unlock()
+	batchOps[op.ID] = op
+	if len(batchOps) <= batchOpKeep {
+		return
 	}
-	db.BumpRuntimeVersion("batch")
-}
-
-// setBatchTarget 带锁更新目标子状态并落库，同时 bump batch topic
-// （控制台经 SSE 收到版本变化后重拉 Job 进度）。
-func setBatchTarget(job *db.BatchJob, node, state, reason string) {
-	batchJobsMu.Lock()
-	defer batchJobsMu.Unlock()
-	job.SetTarget(node, state, reason)
-	if err := db.PutBatchJob(job); err != nil {
-		util.LogModuleError("admin", "batch job %s target %s save failed: %v", job.ID, node, err)
+	var oldest *batchOp
+	for _, o := range batchOps {
+		if oldest == nil || o.ID < oldest.ID {
+			oldest = o
+		}
 	}
-	db.BumpRuntimeVersion("batch")
+	if oldest != nil && oldest != op && oldest.stop != nil {
+		close(oldest.stop)
+	}
+	delete(batchOps, oldest.ID)
 }
 
-func loadBatchJob(id string) (*db.BatchJob, error) {
-	batchJobsMu.Lock()
-	defer batchJobsMu.Unlock()
-	return db.GetBatchJob(id)
+func lookupBatchOp(id string) *batchOp {
+	batchOpsMu.Lock()
+	defer batchOpsMu.Unlock()
+	return batchOps[id]
 }
 
-// ---------- 节点侧端点 ----------
+// ---------- 任务投递（测试注入点：nil 时走 consolePost/consoleGet） ----------
+
+func (s *AdminServer) createTaskRelay(target string, req task.CreateRequest) (string, error) {
+	if s.batchRelayCreate != nil {
+		return s.batchRelayCreate(target, req)
+	}
+	payload := map[string]interface{}{
+		"type": req.Type, "params": req.Params,
+		"depends_on": req.DependsOn, "group": req.Group,
+		"idempotency_key": req.IdempotencyKey, "max_attempts": req.MaxAttempts,
+	}
+	if !req.NotBefore.IsZero() {
+		payload["not_before"] = req.NotBefore
+	}
+	var ack struct {
+		ID string `json:"id"`
+	}
+	if err := s.consolePost(target, "/api/tasks", payload, &ack); err != nil {
+		return "", err
+	}
+	if ack.ID == "" {
+		return "", fmt.Errorf("目标 %s 建任务应答缺少 id", target)
+	}
+	return ack.ID, nil
+}
+
+func (s *AdminServer) taskStateRelay(node, taskID string) (state, lastErr string, err error) {
+	if s.batchRelayState != nil {
+		return s.batchRelayState(node, taskID)
+	}
+	var out struct {
+		State     string `json:"state"`
+		LastError string `json:"last_error"`
+	}
+	if err := s.consoleGet(node, "/api/tasks/"+taskID, &out); err != nil {
+		return "", "", err
+	}
+	return out.State, out.LastError, nil
+}
+
+// batchTaskStateView 把节点任务状态映射为 op 视图状态。
+func batchTaskStateView(kind, taskState, lastErr string) (state, reason string) {
+	reason = strings.SplitN(lastErr, "\n", 2)[0]
+	switch taskState {
+	case task.StateRunning:
+		if kind == "pull" {
+			return "pulling", ""
+		}
+		return "activating", ""
+	case task.StateSucceeded:
+		if kind == "pull" {
+			return "pulled", ""
+		}
+		return "done", ""
+	case task.StateFailed:
+		return "failed", reason
+	case task.StateSkipped:
+		return "skipped", "依赖失败级联跳过"
+	case task.StateCancelled:
+		return "failed", "任务已取消"
+	default: // scheduled 及未知态：等待中
+		return "pending", ""
+	}
+}
+
+func batchTargetTerminal(state string) bool {
+	return state == "done" || state == "pulled" || state == "failed" || state == "skipped"
+}
+
+func (op *batchOp) derivePhase() string {
+	done, failed := 0, 0
+	for _, t := range op.Targets {
+		switch t.State {
+		case "done", "pulled":
+			done++
+		case "failed", "skipped":
+			failed++
+		}
+	}
+	if failed > 0 {
+		return "partial"
+	}
+	if len(op.Targets) > 0 && done == len(op.Targets) {
+		return "done"
+	}
+	if op.Kind == "pull" {
+		return "pulling"
+	}
+	return "activating"
+}
+
+func (op *batchOp) view() map[string]interface{} {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	targets := make([]map[string]interface{}, 0, len(op.Targets))
+	for _, t := range op.Targets {
+		targets = append(targets, map[string]interface{}{
+			"node": t.Node, "state": t.State, "reason": t.Reason,
+			"task_id": t.TaskID, "updated_at": t.UpdatedAt,
+		})
+	}
+	return map[string]interface{}{
+		"id": op.ID, "kind": op.Kind, "version": op.Version, "source": op.Source,
+		"phase": op.Phase, "targets": targets,
+	}
+}
+
+// ---------- 批量协调端点 ----------
+
+// apiBatchPull handles POST /api/batch/pull {version, source, targets[]} —
+// 逐目标在其节点上创建 pull 任务（节点自主拉取），协调器零状态。
+func (s *AdminServer) apiBatchPull(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Version string   `json:"version"`
+		Source  string   `json:"source"`
+		Targets []string `json:"targets"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		httpError(w, "decode fail", http.StatusBadRequest)
+		return
+	}
+	if body.Source == "" || body.Version == "" || len(body.Targets) == 0 {
+		httpError(w, "source, version and targets required", http.StatusBadRequest)
+		return
+	}
+
+	op := &batchOp{
+		ID: newBatchOpID(), Kind: "pull", Version: body.Version, Source: body.Source,
+		Phase: "pulling",
+	}
+	params, _ := json.Marshal(map[string]string{"version": body.Version, "source": body.Source})
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, batchCreateConcurrency)
+	var mu sync.Mutex
+	for _, node := range body.Targets {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(node string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			ts := &batchTargetState{Node: node, State: "pending"}
+			taskID, err := s.createTaskRelay(node, task.CreateRequest{
+				Type:           "pull",
+				Params:         params,
+				IdempotencyKey: "batchpull-" + op.ID + "-" + node,
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				ts.State, ts.Reason = "failed", fmt.Sprintf("建任务失败: %v", err)
+			} else {
+				ts.TaskID = taskID
+			}
+			ts.UpdatedAt = time.Now()
+			op.Targets = append(op.Targets, ts)
+		}(node)
+	}
+	wg.Wait()
+	registerBatchOp(op)
+	s.startBatchRefresher(op)
+	util.LogModuleInfo("admin", "batch pull %s: version=%s source=%s targets=%d (任务已投递至各目标节点)",
+		op.ID, body.Version, body.Source, len(op.Targets))
+	jsonResponse(w, map[string]interface{}{"id": op.ID, "phase": op.Phase, "targets": len(op.Targets)})
+}
+
+// apiBatchActivate handles POST /api/batch/activate {version, waves [][]string} —
+// 全波次任务一次性预创建，波次推进由跨节点依赖求解，协调器无波次循环。
+func (s *AdminServer) apiBatchActivate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Version string     `json:"version"`
+		Waves   [][]string `json:"waves"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		httpError(w, "decode fail", http.StatusBadRequest)
+		return
+	}
+	if body.Version == "" || len(body.Waves) == 0 {
+		httpError(w, "version and waves required", http.StatusBadRequest)
+		return
+	}
+	seen := map[string]bool{}
+	for wi, wave := range body.Waves {
+		if len(wave) == 0 {
+			httpError(w, fmt.Sprintf("wave %d empty", wi+1), http.StatusBadRequest)
+			return
+		}
+		for _, t := range wave {
+			if seen[t] {
+				httpError(w, fmt.Sprintf("target %s appears in multiple waves", t), http.StatusBadRequest)
+				return
+			}
+			seen[t] = true
+		}
+	}
+
+	op := &batchOp{ID: newBatchOpID(), Kind: "activate", Version: body.Version, Phase: "activating"}
+	params, _ := json.Marshal(map[string]string{"version": body.Version})
+	// 逐波创建：波 N 依赖波 N-1 全部任务（含创建失败的目标——缺失依赖会被
+	// 节点侧调度器按失败依赖级联 skip，语义与失败隔离一致）。
+	prevRefs := []string(nil)
+	for _, wave := range body.Waves {
+		var waveRefs []string
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, batchCreateConcurrency)
+		for _, node := range wave {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(node string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				deps := append([]string(nil), prevRefs...)
+				ts := &batchTargetState{Node: node, State: "pending", DependsOn: deps}
+				taskID, err := s.createTaskRelay(node, task.CreateRequest{
+					Type:           "activate",
+					Params:         params,
+					DependsOn:      deps,
+					IdempotencyKey: "batchact-" + op.ID + "-" + node,
+				})
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil {
+					ts.State, ts.Reason = "failed", fmt.Sprintf("建任务失败: %v", err)
+				} else {
+					ts.TaskID = taskID
+					waveRefs = append(waveRefs, node+"/"+taskID)
+				}
+				ts.UpdatedAt = time.Now()
+				op.Targets = append(op.Targets, ts)
+			}(node)
+		}
+		wg.Wait()
+		prevRefs = waveRefs
+	}
+	registerBatchOp(op)
+	s.startBatchRefresher(op)
+	util.LogModuleInfo("admin", "batch activate %s: version=%s waves=%d targets=%d (波次经跨节点依赖编码)",
+		op.ID, body.Version, len(body.Waves), len(op.Targets))
+	jsonResponse(w, map[string]interface{}{"id": op.ID, "phase": op.Phase, "targets": len(op.Targets)})
+}
+
+// startBatchRefresher op 视图刷新循环：查各目标任务状态，变化时 bump batch
+// topic。终态后自停。纯内存 goroutine，进程重启即失。
+func (s *AdminServer) startBatchRefresher(op *batchOp) {
+	stop := make(chan struct{})
+	op.stop = stop
+	go func() {
+		ticker := time.NewTicker(batchRefreshInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				if s.refreshBatchOp(op) {
+					return
+				}
+			}
+		}
+	}()
+}
+
+// refreshBatchOp 拉取未终态目标任务的状态并更新视图；返回 true 表示 op 已到
+// 终态（刷新循环可退出）。
+func (s *AdminServer) refreshBatchOp(op *batchOp) bool {
+	type result struct {
+		idx    int
+		state  string
+		reason string
+	}
+	results := make(chan result, len(op.Targets))
+	var wg sync.WaitGroup
+	op.mu.Lock()
+	pending := make([]*batchTargetState, 0, len(op.Targets))
+	for _, t := range op.Targets {
+		if t.TaskID != "" && !batchTargetTerminal(t.State) {
+			pending = append(pending, t)
+		}
+	}
+	op.mu.Unlock()
+	for i, t := range pending {
+		wg.Add(1)
+		go func(idx int, tg *batchTargetState) {
+			defer wg.Done()
+			ts, lastErr, err := s.taskStateRelay(tg.Node, tg.TaskID)
+			if err != nil {
+				// 查询失败 = 节点暂不可达：原地等待，不产生级联失败
+				results <- result{idx: idx}
+				return
+			}
+			st, rs := batchTaskStateView(op.Kind, ts, lastErr)
+			results <- result{idx: idx, state: st, reason: rs}
+		}(i, t)
+	}
+	wg.Wait()
+	close(results)
+
+	op.mu.Lock()
+	changed := false
+	for res := range results {
+		if res.idx >= len(pending) || res.state == "" {
+			continue
+		}
+		tg := pending[res.idx]
+		if tg.State != res.state || tg.Reason != res.reason {
+			tg.State, tg.Reason, tg.UpdatedAt = res.state, res.reason, time.Now()
+			changed = true
+		}
+	}
+	op.Phase = op.derivePhase()
+	phase := op.Phase
+	op.mu.Unlock()
+	if changed {
+		db.BumpRuntimeVersion("batch")
+	}
+	return phase == "done" || phase == "partial"
+}
+
+// apiBatchItem handles /api/batch/{id}[/retry].
+func (s *AdminServer) apiBatchItem(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/api/batch/")
+	parts := strings.Split(path, "/")
+	if parts[0] == "" {
+		httpError(w, "job id required", http.StatusBadRequest)
+		return
+	}
+	id := parts[0]
+	op := lookupBatchOp(id)
+	if op == nil {
+		// 协调器重启后视图即失：404，控制台静默（节点实际状态见全网包清单）
+		httpError(w, "batch op not found (coordinator restarted or expired)", http.StatusNotFound)
+		return
+	}
+	if len(parts) == 1 {
+		if r.Method != http.MethodGet {
+			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.refreshBatchOp(op) // 同步刷新一次，保证展示新鲜
+		jsonResponse(w, op.view())
+		return
+	}
+
+	if parts[1] != "retry" {
+		httpError(w, "unknown action", http.StatusBadRequest)
+		return
+	}
+	if r.Method != http.MethodPost {
+		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Targets []string `json:"targets"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	op.mu.Lock()
+	retryable := make([]*batchTargetState, 0, len(body.Targets))
+	for _, node := range body.Targets {
+		for _, t := range op.Targets {
+			if t.Node == node && (t.State == "failed" || t.State == "skipped") {
+				retryable = append(retryable, t)
+			}
+		}
+	}
+	if len(retryable) == 0 {
+		op.mu.Unlock()
+		httpError(w, "no retryable targets", http.StatusBadRequest)
+		return
+	}
+	op.retry++
+	params, _ := json.Marshal(map[string]string{"version": op.Version})
+	var createErrs []string
+	prevPhase := op.Phase
+	for _, t := range retryable {
+		req := task.CreateRequest{
+			Params:         params,
+			DependsOn:      append([]string(nil), t.DependsOn...),
+			IdempotencyKey: fmt.Sprintf("batch-%s-%s-r%d", op.Kind, op.ID+"-"+t.Node, op.retry),
+		}
+		if op.Kind == "pull" {
+			req.Type = "pull"
+			params2, _ := json.Marshal(map[string]string{"version": op.Version, "source": op.Source})
+			req.Params = params2
+		} else {
+			req.Type = "activate"
+		}
+		taskID, err := s.createTaskRelay(t.Node, req)
+		if err != nil {
+			t.Reason = fmt.Sprintf("重试建任务失败: %v", err)
+			createErrs = append(createErrs, t.Node+": "+err.Error())
+			continue
+		}
+		t.TaskID, t.State, t.Reason, t.UpdatedAt = taskID, "pending", "", time.Now()
+	}
+	op.Phase = op.derivePhase()
+	retrySeq := op.retry
+	op.mu.Unlock()
+	util.LogModuleInfo("admin", "batch %s retry #%d: targets=%d createFailures=%d", op.ID, retrySeq, len(retryable), len(createErrs))
+	// 旧刷新循环只在非终态存活：prevPhase 终态（done/partial）时它已退出，
+	// 这里补起新循环；否则复用存活的循环即可，避免叠两个都无法停止。
+	if prevPhase == "done" || prevPhase == "partial" {
+		s.startBatchRefresher(op)
+	}
+	jsonResponse(w, op.view())
+}
+
+// ---------- 节点侧端点（不变） ----------
 
 // apiPackagePull handles POST /api/packages/pull {source, id} —
 // 本节点自己从源节点拉取升级包：mesh download → 验签 → 落 data/packages。
@@ -165,7 +617,7 @@ func (s *AdminServer) pullPackageFromPeer(source, version, platform, arch string
 		return "", nil, err
 	}
 	url := fmt.Sprintf("https://%s/api/packages/%s/download", mesh.NodeDomain(source), pkgID)
-	ctx, cancel := context.WithTimeout(context.Background(), batchPullTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -299,7 +751,7 @@ func (s *AdminServer) resolvePeerPackageID(source, version, platform, arch strin
 }
 
 // apiPackageValidateActivate handles POST /api/packages/validate-activate {version, platform, arch} —
-// P1 预检投票：本节点能否激活该包。
+// 预检投票：本节点能否激活该包（任务路径外的独立预检入口）。
 func (s *AdminServer) apiPackageValidateActivate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -467,457 +919,4 @@ func (s *AdminServer) apiPackagesNetwork(w http.ResponseWriter, r *http.Request)
 		wg.Wait()
 	}
 	jsonResponse(w, map[string]interface{}{"nodes": nodes})
-}
-
-// ---------- 批量协调端点 ----------
-
-// apiBatchPull handles POST /api/batch/pull {id, source, targets[]} —
-// 批量拉取：逐目标通知其自己执行拉取（节点自主），异步 Job 跟踪。
-func (s *AdminServer) apiBatchPull(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if s.meshHTTPClient == nil {
-		httpError(w, "mesh http client unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	var body struct {
-		Version string   `json:"version"`
-		Source  string   `json:"source"`
-		Targets []string `json:"targets"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		httpError(w, "decode fail", http.StatusBadRequest)
-		return
-	}
-	if body.Source == "" || body.Version == "" || len(body.Targets) == 0 {
-		httpError(w, "source, version and targets required", http.StatusBadRequest)
-		return
-	}
-
-	job := &db.BatchJob{
-		ID:        db.NewBatchJobID(),
-		Type:      db.BatchTypePull,
-		PackageID: "",
-		Version:   body.Version,
-		Source:    body.Source,
-		Phase:     db.BatchPhasePreparing,
-		CreatedAt: time.Now(),
-	}
-	for _, t := range body.Targets {
-		job.Targets = append(job.Targets, db.BatchTarget{Node: t, State: db.BatchTargetPending})
-	}
-	saveBatchJob(job)
-	util.LogModuleInfo("admin", "batch pull job %s: package=%s source=%s targets=%d", job.ID, body.Version, body.Source, len(body.Targets))
-	go s.runPullJob(job.ID)
-	jsonResponse(w, map[string]interface{}{"id": job.ID, "phase": job.Phase, "targets": len(job.Targets)})
-}
-
-// runPullJob 执行批量拉取：逐目标通知其自己拉取（不重启，无需独立 P1）。
-func (s *AdminServer) runPullJob(jobID string) {
-	job, err := loadBatchJob(jobID)
-	if err != nil || job == nil {
-		util.LogModuleError("admin", "batch pull %s: load failed: %v", jobID, err)
-		return
-	}
-	sem := make(chan struct{}, batchTargetConcurrency)
-	var wg sync.WaitGroup
-	for i := range job.Targets {
-		node := job.Targets[i].Node
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(node string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			setBatchTarget(job, node, db.BatchTargetPulling, "")
-			if err := s.instructPull(node, job.Source, job.Version); err != nil {
-				setBatchTarget(job, node, db.BatchTargetFailed, err.Error())
-			} else {
-				setBatchTarget(job, node, db.BatchTargetPulled, "")
-			}
-		}(node)
-	}
-	wg.Wait()
-	batchJobsMu.Lock()
-	job.Phase = batchFinalPhase(job)
-	if err := db.PutBatchJob(job); err != nil {
-		util.LogModuleError("admin", "batch job %s save failed: %v", job.ID, err)
-	}
-	batchJobsMu.Unlock()
-	util.LogModuleInfo("admin", "batch pull job %s finished: %s", job.ID, job.Phase)
-}
-
-// instructPull 通知目标节点自己从源拉包。
-func (s *AdminServer) instructPull(target, source, version string) error {
-	url := fmt.Sprintf("https://%s/api/packages/pull", mesh.NodeDomain(target))
-	payload, _ := json.Marshal(map[string]string{"source": source, "version": version})
-	ctx, cancel := context.WithTimeout(context.Background(), batchPullTimeout)
-	defer cancel()
-	req, _, err := s.authedRequest(ctx, http.MethodPost, url, strings.NewReader(string(payload)))
-	if err != nil {
-		return err
-	}
-	resp, err := s.meshHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return fmt.Errorf("target status %d: %s", resp.StatusCode, string(body))
-	}
-	return nil
-}
-
-// apiBatchActivate handles POST /api/batch/activate {id, waves [][]string} —
-// 批量激活：P1 逐目标预检投票 → 全 yes 自动 P2 按波激活；有 no 进 blocked 待裁决。
-func (s *AdminServer) apiBatchActivate(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var body struct {
-		Version string     `json:"version"`
-		Waves   [][]string `json:"waves"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		httpError(w, "decode fail", http.StatusBadRequest)
-		return
-	}
-	if body.Version == "" || len(body.Waves) == 0 {
-		httpError(w, "version and waves required", http.StatusBadRequest)
-		return
-	}
-
-	job := &db.BatchJob{
-		ID:        db.NewBatchJobID(),
-		Type:      db.BatchTypeActivate,
-		PackageID: "",
-		Version:   body.Version,
-		Waves:     body.Waves,
-		Phase:     db.BatchPhasePreparing,
-		CreatedAt: time.Now(),
-	}
-	seen := map[string]bool{}
-	for wi, wave := range body.Waves {
-		if len(wave) == 0 {
-			httpError(w, fmt.Sprintf("wave %d empty", wi+1), http.StatusBadRequest)
-			return
-		}
-		for _, t := range wave {
-			if seen[t] {
-				httpError(w, fmt.Sprintf("target %s appears in multiple waves", t), http.StatusBadRequest)
-				return
-			}
-			seen[t] = true
-			job.Targets = append(job.Targets, db.BatchTarget{Node: t, State: db.BatchTargetPending})
-		}
-	}
-	saveBatchJob(job)
-	util.LogModuleInfo("admin", "batch activate job %s: package=%s waves=%d targets=%d", job.ID, body.Version, len(body.Waves), len(job.Targets))
-	go s.runActivateJob(job.ID)
-	jsonResponse(w, map[string]interface{}{"id": job.ID, "phase": job.Phase, "targets": len(job.Targets)})
-}
-
-// runActivateJob 驱动激活 Job：从 job.WaveIndex 起逐波执行。
-// 无独立预检门禁阶段：版本寻址拉取成功即证明对应平台包已就位，预检内联在
-// 每个目标的前置步骤里，失败按目标隔离、可单独重试。
-func (s *AdminServer) runActivateJob(jobID string) {
-	job, err := loadBatchJob(jobID)
-	if err != nil || job == nil {
-		util.LogModuleError("admin", "batch activate %s: load failed: %v", jobID, err)
-		return
-	}
-	s.runActivateWaves(job, nil)
-}
-
-// runActivateWaves 执行波次循环。filter 非 nil 时只驱动其中的目标
-// （partial 后重试），其余目标保持现状态。
-func (s *AdminServer) runActivateWaves(job *db.BatchJob, filter map[string]bool) {
-	selected := func(node string) bool {
-		return filter == nil || filter[node]
-	}
-	for w := job.WaveIndex; w < len(job.Waves); w++ {
-		wave := job.Waves[w]
-
-		sem := make(chan struct{}, batchTargetConcurrency)
-		var wg sync.WaitGroup
-		var failMu sync.Mutex
-		var failures []string
-		for _, node := range wave {
-			if !selected(node) {
-				continue
-			}
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(node string) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				setBatchTarget(job, node, db.BatchTargetActivating, "")
-				if err := s.instructAndVerifyActivate(node, job.Version); err != nil {
-					setBatchTarget(job, node, db.BatchTargetFailed, err.Error())
-					failMu.Lock()
-					failures = append(failures, fmt.Sprintf("%s: %s", node, err.Error()))
-					failMu.Unlock()
-				} else {
-					setBatchTarget(job, node, db.BatchTargetDone, "")
-				}
-			}(node)
-		}
-		wg.Wait()
-
-		// 波内有失败：暂停（失败隔离），剩余波次由操作员决定
-		if len(failures) > 0 {
-			batchJobsMu.Lock()
-			job.Phase = db.BatchPhasePartial
-			job.WaveIndex = w + 1
-			if err := db.PutBatchJob(job); err != nil {
-				util.LogModuleError("admin", "batch job %s save failed: %v", job.ID, err)
-			}
-			db.BumpRuntimeVersion("batch")
-			batchJobsMu.Unlock()
-			util.LogModuleWarn("admin", "batch activate %s wave %d partial: %s",
-				job.ID, w+1, strings.Join(failures, "; "))
-			return
-		}
-		batchJobsMu.Lock()
-		job.WaveIndex = w + 1
-		if err := db.PutBatchJob(job); err != nil {
-			util.LogModuleError("admin", "batch job %s save failed: %v", job.ID, err)
-		}
-		batchJobsMu.Unlock()
-	}
-	phase := batchFinalPhase(job)
-	batchJobsMu.Lock()
-	job.Phase = phase
-	if err := db.PutBatchJob(job); err != nil {
-		util.LogModuleError("admin", "batch job %s save failed: %v", job.ID, err)
-	}
-	batchJobsMu.Unlock()
-	util.LogModuleInfo("admin", "batch activate job %s finished: %s", job.ID, job.Phase)
-}
-
-// instructAndVerifyActivate 通知目标激活指定版本并轮询其 pin 至目标版本。
-// 目标侧流程：预查 pin（已在目标版本=上轮超时但实际成功，直接完成）→
-// 校验本地包（按版本+本机平台解析 local_id）→ 激活 → pin 收敛。
-func (s *AdminServer) instructAndVerifyActivate(target, version string) error {
-	if cur, err := s.fetchTargetPin(target); err == nil && cur == version {
-		util.LogModuleInfo("admin", "batch activate %s: already at %s, skip activation", target, version)
-		return nil
-	}
-	vurl := fmt.Sprintf("https://%s/api/packages/validate-activate", mesh.NodeDomain(target))
-	payload, _ := json.Marshal(map[string]string{"version": version})
-	vctx, vcancel := context.WithTimeout(context.Background(), batchVoteTimeout)
-	defer vcancel()
-	// validate 与 pin/pull 同源认证：目标强制 token 时裸请求会被 401 拒绝，
-	// 且 {"error":...} 解码后 ok=false、reason 为空，故障被吞成 "target rejected: "。
-	vreq, _, err := s.authedRequest(vctx, http.MethodPost, vurl, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	vresp, err := s.meshHTTPClient.Do(vreq)
-	if err != nil {
-		return err
-	}
-	defer vresp.Body.Close()
-	var vr struct {
-		OK      bool   `json:"ok"`
-		Reason  string `json:"reason"`
-		LocalID string `json:"local_id"`
-	}
-	if err := json.NewDecoder(io.LimitReader(vresp.Body, 4096)).Decode(&vr); err != nil {
-		return err
-	}
-	if !vr.OK || vr.LocalID == "" {
-		// Idempotent success: the target is already at the requested version.
-		// The cheap pin precheck can fail transiently (mesh blip) and fall
-		// through to validate, which then reports "already running" — that is
-		// convergence, not rejection (real case: edge-b wave retry).
-		if strings.Contains(vr.Reason, "already running") {
-			util.LogModuleInfo("admin", "batch activate %s: validate says already running %s, treat as converged", target, version)
-			return nil
-		}
-		return fmt.Errorf("target rejected: %s", vr.Reason)
-	}
-	url := fmt.Sprintf("https://%s/api/packages/%s/activate", mesh.NodeDomain(target), vr.LocalID)
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-	// activate 与 validate 同源认证：裸请求在强制 token 的目标上是 401。
-	req, _, err := s.authedRequest(ctx, http.MethodPost, url, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := s.meshHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("activate status %d: %s", resp.StatusCode, string(body))
-	}
-	util.LogModuleInfo("admin", "batch activate %s: activation requested, polling pin", target)
-
-	deadline := time.Now().Add(batchActivateTimeout)
-	for {
-		time.Sleep(batchPinPollInterval)
-		cur, err := s.fetchTargetPin(target)
-		if err == nil && cur == version {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			if err != nil {
-				return fmt.Errorf("pin poll failed: %v", err)
-			}
-			return fmt.Errorf("pin still %s after %v", cur, batchActivateTimeout)
-		}
-	}
-}
-
-// fetchTargetPin 读取目标节点当前版本。
-func (s *AdminServer) fetchTargetPin(target string) (string, error) {
-	url := fmt.Sprintf("https://%s/api/packages/pin", mesh.NodeDomain(target))
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	req, _, err := s.authedRequest(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := s.meshHTTPClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	var pr struct {
-		Current string `json:"current"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&pr); err != nil {
-		return "", err
-	}
-	return pr.Current, nil
-}
-
-// apiBatchItem handles /api/batch/{id}[/retry].
-func (s *AdminServer) apiBatchItem(w http.ResponseWriter, r *http.Request) {
-	path := strings.TrimPrefix(r.URL.Path, "/api/batch/")
-	parts := strings.Split(path, "/")
-	if parts[0] == "" {
-		httpError(w, "job id required", http.StatusBadRequest)
-		return
-	}
-	id := parts[0]
-	if len(parts) == 1 {
-		if r.Method != http.MethodGet {
-			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		job, err := loadBatchJob(id)
-		if err != nil || job == nil {
-			httpError(w, "job not found", http.StatusNotFound)
-			return
-		}
-		jsonResponse(w, job)
-		return
-	}
-
-	job, err := loadBatchJob(id)
-	if err != nil || job == nil {
-		httpError(w, "job not found", http.StatusNotFound)
-		return
-	}
-	var body struct {
-		Targets []string `json:"targets"`
-	}
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&body)
-	}
-
-	switch parts[1] {
-	case "retry":
-		if r.Method != http.MethodPost || job.Phase != db.BatchPhasePartial {
-			httpError(w, "retry requires partial phase", http.StatusConflict)
-			return
-		}
-		filter := map[string]bool{}
-		batchJobsMu.Lock()
-		for _, t := range body.Targets {
-			if tt := job.Target(t); tt != nil && tt.State == db.BatchTargetFailed {
-				tt.State = db.BatchTargetPending
-				tt.Reason = ""
-				filter[t] = true
-			}
-		}
-		if len(filter) == 0 {
-			batchJobsMu.Unlock()
-			httpError(w, "no retryable targets", http.StatusBadRequest)
-			return
-		}
-		if job.Type == db.BatchTypePull {
-			job.Phase = db.BatchPhasePreparing
-			err := db.PutBatchJob(job)
-			batchJobsMu.Unlock()
-			if err != nil {
-				httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-			go s.runPullTargets(job, filter)
-			jsonResponse(w, map[string]interface{}{"id": job.ID, "phase": job.Phase})
-			return
-		}
-		job.Phase = db.BatchPhasePreparing
-		job.WaveIndex = 0 // 重试目标可能分布在不同波，重走波循环（filter 控制实际驱动）
-		err := db.PutBatchJob(job)
-		batchJobsMu.Unlock()
-		if err != nil {
-			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		go s.runActivateWaves(job, filter)
-		jsonResponse(w, map[string]interface{}{"id": job.ID, "phase": job.Phase})
-
-	default:
-		httpError(w, "unknown action", http.StatusBadRequest)
-	}
-}
-
-// runPullTargets 重试拉取子集。
-func (s *AdminServer) runPullTargets(job *db.BatchJob, filter map[string]bool) {
-	sem := make(chan struct{}, batchTargetConcurrency)
-	var wg sync.WaitGroup
-	for i := range job.Targets {
-		t := &job.Targets[i]
-		if !filter[t.Node] {
-			continue
-		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(t *db.BatchTarget) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			setBatchTarget(job, t.Node, db.BatchTargetPulling, "")
-			if err := s.instructPull(t.Node, job.Source, job.Version); err != nil {
-				setBatchTarget(job, t.Node, db.BatchTargetFailed, err.Error())
-			} else {
-				setBatchTarget(job, t.Node, db.BatchTargetPulled, "")
-			}
-		}(t)
-	}
-	wg.Wait()
-	batchJobsMu.Lock()
-	job.Phase = batchFinalPhase(job)
-	if err := db.PutBatchJob(job); err != nil {
-		util.LogModuleError("admin", "batch job %s save failed: %v", job.ID, err)
-	}
-	batchJobsMu.Unlock()
-}
-
-// batchFinalPhase 依目标状态归纳 Job 终态。
-func batchFinalPhase(job *db.BatchJob) string {
-	for _, t := range job.Targets {
-		if t.State == db.BatchTargetFailed {
-			return db.BatchPhasePartial
-		}
-	}
-	return db.BatchPhaseDone
 }

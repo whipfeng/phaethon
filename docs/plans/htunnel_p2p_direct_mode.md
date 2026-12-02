@@ -15,6 +15,7 @@
 | v0.2.0 | 2026-09-30 | 连接池与心跳优化：独立心跳、GET 从 16 减到 2（动态扩展）、帧批次可配置、客户端控制等待时间 |
 | v0.3.0 | 2026-10-08 | **V2 全局回退到 V1**：客户端 BindModeP2P 强制走 V1 BIND-stream（`dialer/htunnel_bind.go:47-68` 注释掉 MESH 分支）；服务端 `connectHTTarget` 从 `dialer.MeshDial` 改回 `net.DialTimeout` 直连。原因见附录 A。 |
 | v0.4.0 | 2026-10-12 | **peer.ID 重构**：统一使用 localSeq 作为 peer.ID（主动端和被动端一致），新增 peer.ProxyName 字段和 proxyPeers map，修复 h_tunnel 被动端 peer.ID 为 ":0" 的问题。详见 §8.4。 |
+| v0.5.0 | 2026-12-02 | **v2 开关特例被取代**：WS 不可用时 base 恒为 BIND 控制面，MESH 改为 stripe 数据腿（可多条、可回退 BIND）；v1/v2 仅表示代理出网走 mesh 还是 OS。见 `docs/plans/htunnel-p2p-control-data-planes.md`。 |
 
 ## 一、背景
 

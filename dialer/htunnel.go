@@ -250,6 +250,23 @@ func (d *HTunnelDialer) DialP2P() (frame.FrameTransport, error) {
 	return r.Frame, nil
 }
 
+// DialP2PDataLane dials one extra data leg for the session's stripe wrapper.
+// The base carrier decides the leg type: a WS session keeps dialing WS legs
+// (unchanged), while a BIND session prefers the MESH data plane and falls back
+// to a BIND leg when MESH is unreachable. The BIND fallback dials the P2P BIND
+// stream directly so a failed WS handshake is not retried for every lane.
+func (d *HTunnelDialer) DialP2PDataLane() (frame.FrameTransport, error) {
+	if htP2PBaseIsWS(d.Proxy.Name) {
+		return d.DialP2P()
+	}
+	tr, err := d.dialP2PDirect()
+	if err == nil {
+		return tr, nil
+	}
+	util.LogModuleWarn("htunnel", "mesh data lane unavailable, falling back to bind lane: proxy=%s err=%v", d.Proxy.Name, err)
+	return dialHTP2PHTTP(d.Proxy)
+}
+
 // DialReverse establishes a reverse data connection through this HTunnel proxy.
 // It connects to proxy.Server with BIND PORT=0 to match with a client's BIND.
 // dstAddr is the reverse address sent in the BIND request for server validation.

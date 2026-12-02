@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"context"
 	"errors"
 	"io"
 	"sync"
@@ -219,13 +220,12 @@ func TestMeshLegTransportPassive(t *testing.T) {
 	if err := tr.Send(frame.FrameMeshPacket, []byte("out"), false); err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	select {
-	case fr := <-c.Outbound():
-		if fr.Type != frame.FrameMeshPacket || string(fr.Payload) != "out" {
-			t.Fatalf("outbound = %#x %q", fr.Type, fr.Payload)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timeout waiting for outbound frame")
+	batch, ok, retired := c.nextBatch(context.Background(), 1, 2*time.Second)
+	if !ok || retired || len(batch.Frames) != 1 {
+		t.Fatalf("nextBatch ok=%v retired=%v frames=%d", ok, retired, len(batch.Frames))
+	}
+	if fr := batch.Frames[0]; fr.Type != frame.FrameMeshPacket || string(fr.Payload) != "out" {
+		t.Fatalf("outbound = %#x %q", fr.Type, fr.Payload)
 	}
 
 	// POSTed frames surface through Recv.
@@ -360,5 +360,139 @@ func TestPassiveMeshLegGenerationKeepsSetOrder(t *testing.T) {
 		if fr := recvPassiveFrame(t, c); string(fr.Payload) != want {
 			t.Fatalf("got %q, want %q", fr.Payload, want)
 		}
+	}
+}
+
+// A GET of the previous request set must be retired the moment a newer set
+// starts, so its abandoned response can never consume a batch.
+func TestPassiveMeshLegGetRetiresPreviousSet(t *testing.T) {
+	c := newPassiveMeshLegCarrier()
+	defer c.Close()
+
+	retiredCh := make(chan bool, 1)
+	go func() {
+		_, _, retired := c.nextBatch(context.Background(), 1, 10*time.Second)
+		retiredCh <- retired
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	if _, _, retired := c.nextBatch(context.Background(), 2, 50*time.Millisecond); retired {
+		t.Fatal("set-2 GET unexpectedly retired")
+	}
+	select {
+	case retired := <-retiredCh:
+		if !retired {
+			t.Fatal("set-1 GET was not retired by the new generation")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("set-1 GET did not return after retire")
+	}
+}
+
+// Batches queued before the first GET belong to the new request set: the base
+// anchors at the oldest one so nothing is dropped as stale.
+func TestPassiveMeshLegGetCarriesQueuedBatches(t *testing.T) {
+	c := newPassiveMeshLegCarrier()
+	defer c.Close()
+
+	for _, p := range []string{"a", "b"} {
+		if err := c.Send(frame.FrameMeshPacket, []byte(p), false); err != nil {
+			t.Fatalf("send %q: %v", p, err)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	var got []string
+	var base, lastSeq uint64
+	for len(got) < 2 {
+		batch, ok, retired := c.nextBatch(context.Background(), 7, time.Second)
+		if !ok || retired {
+			t.Fatalf("nextBatch ok=%v retired=%v", ok, retired)
+		}
+		if base == 0 {
+			base = batch.Base
+		}
+		if batch.Seq != 0 {
+			if batch.Seq <= lastSeq {
+				t.Fatalf("X-B went backwards: %d after %d", batch.Seq, lastSeq)
+			}
+			lastSeq = batch.Seq
+		}
+		for _, f := range batch.Frames {
+			got = append(got, string(f.Payload))
+		}
+	}
+	if base != 1 {
+		t.Fatalf("base = %d, want 1 (oldest queued batch)", base)
+	}
+	if got[0] != "a" || got[1] != "b" {
+		t.Fatalf("order = %v, want [a b]", got)
+	}
+}
+
+// A batch still in deliver's hand-off when the set switches is not visible in
+// the retired channel, yet the new base must include it: otherwise the client
+// anchors past it and drops the first post-reconnect batch.
+func TestPassiveMeshLegGetBaseIncludesInFlightBatch(t *testing.T) {
+	c := newPassiveMeshLegCarrier()
+	defer c.Close()
+
+	c.beginGetGen(1)
+	c.getMu.Lock()
+	c.pendingSeq = 5
+	c.getMu.Unlock()
+
+	base, _, _ := c.beginGetGen(2)
+	if base != 5 {
+		t.Fatalf("base = %d, want 5 (in-flight batch)", base)
+	}
+}
+
+// If the switch drains the batch mid-hand-off it must be carried exactly once;
+// if the drain missed it, deliver re-hands it. Either way the new set sees one
+// copy, never zero and never two.
+func TestPassiveMeshLegDeliverHandsOffOnce(t *testing.T) {
+	c := newPassiveMeshLegCarrier()
+	defer c.Close()
+
+	c.beginGetGen(1)
+	c.getMu.Lock()
+	ch := c.getCh
+	c.getMu.Unlock()
+	for i := 1; i <= cap(ch); i++ {
+		ch <- meshLegDispatch{seq: uint64(i)}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		c.deliver(meshLegDispatch{seq: 100})
+		close(done)
+	}()
+	time.Sleep(20 * time.Millisecond) // deliver is blocked on the full channel
+	c.beginGetGen(2)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deliver did not finish after the generation switch")
+	}
+
+	c.getMu.Lock()
+	cur := c.getCh
+	c.getMu.Unlock()
+	count := 0
+	for {
+		select {
+		case d := <-cur:
+			if d.seq == 100 {
+				count++
+			}
+			continue
+		default:
+		}
+		break
+	}
+	if count != 1 {
+		t.Fatalf("batch 100 handed off %d times, want 1", count)
 	}
 }

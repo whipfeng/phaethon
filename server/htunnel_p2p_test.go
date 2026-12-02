@@ -82,10 +82,10 @@ func (h *meshTestHandler) BuildGossipInfo() *mesh.GossipInfo {
 
 func (h *meshTestHandler) TriggerGossip() {}
 
-// TestHTunnelMeshChannel_E2E runs a full loopback: client direct transport →
-// server mesh channel → real P2P session → stub mesh handler, verifying v8
-// gossip-based registration, mesh packet echo and channel teardown.
-func TestHTunnelMeshChannel_E2E(t *testing.T) {
+// TestHTunnelP2P_E2E runs a full loopback: client P2P transport → real P2P
+// session → stub mesh handler, verifying v8 gossip-based registration, mesh
+// packet echo and transport teardown.
+func TestHTunnelP2P_E2E(t *testing.T) {
 	handler := &meshTestHandler{
 		regCh:   make(chan string, 4),
 		meshGot: make(chan []byte, 4),

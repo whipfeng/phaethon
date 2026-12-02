@@ -6,7 +6,6 @@ import (
 	"net"
 
 	"phaethon/config"
-	"phaethon/frame"
 )
 
 // htunnelBindStrategy implements BindStrategy for the h_tunnel protocol.
@@ -71,10 +70,4 @@ func init() {
 func dialHTunnelBIND(p *config.Proxy, dstAddr string, dstPort int) (net.Conn, error) {
 	d := &HTunnelDialer{BaseDialer: BaseDialer{Proxy: p}}
 	return d.dialHTunnel("BIND", dstAddr, dstPort)
-}
-
-// dialHTunnelMeshDirect is the v2 single-step MESH dial helper.
-func dialHTunnelMeshDirect(p *config.Proxy) (frame.FrameTransport, error) {
-	d := &HTunnelDialer{BaseDialer: BaseDialer{Proxy: p}}
-	return d.dialP2PDirect()
 }

@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"context"
 	"errors"
 	"io"
 	"sync"
@@ -558,9 +559,34 @@ type passiveMeshLegCarrier struct {
 	postGapAt   time.Time
 	postWake    chan struct{}
 
-	// dispatchSeq numbers GET batches at dequeue time so concurrent GET loops
-	// can restore production order with X-B.
-	dispatchSeq uint64 // atomic
+	// dispatchSeq numbers GET batches in true dequeue order. Only dispatchLoop
+	// assigns it, so X-B follows production order even with several GET loops.
+	dispatchSeq uint64 // atomic, dispatchLoop only
+
+	// getMu guards the GET request-set state. Each request set gets its own
+	// batch channel and retirement signal, so an in-flight GET of a previous set
+	// can never consume a batch meant for the new one. getBase is the first X-B
+	// the current set will deliver (carried-over batches can predate the next
+	// sequence); the client adopts it via X-B0 as its exact reorder base.
+	getMu     sync.Mutex
+	getGen    uint64
+	getBase   uint64
+	getCh     chan meshLegDispatch
+	getRetire chan struct{}
+	// pendingSeq is the X-B of the batch deliver is currently handing over. It
+	// may land in a channel that a switch is draining, so the new base must
+	// include it; 0 means no hand-off is in flight.
+	pendingSeq uint64
+	// getDrained is the highest X-B the last generation switch moved out of the
+	// retired channel. deliver compares its batch against it to tell "already
+	// carried by the switch" from "left behind, must re-hand".
+	getDrained uint64
+}
+
+// meshLegDispatch is one GET response batch stamped with its X-B sequence.
+type meshLegDispatch struct {
+	frames []frame.Frame
+	seq    uint64
 }
 
 const (
@@ -569,6 +595,8 @@ const (
 	meshLegPostGap = 2 * time.Second
 	// meshLegPostMaxBytes caps the reorder buffer.
 	meshLegPostMaxBytes = 16 << 20
+	// meshLegDispatchMaxBytes caps one GET response batch.
+	meshLegDispatchMaxBytes = 64 << 10
 )
 
 func newPassiveMeshLegCarrier() *passiveMeshLegCarrier {
@@ -579,9 +607,172 @@ func newPassiveMeshLegCarrier() *passiveMeshLegCarrier {
 		postNext:    1,
 		postPending: make(map[uint64][]frame.Frame),
 		postWake:    make(chan struct{}, 1),
+		getCh:       make(chan meshLegDispatch, 16),
+		getRetire:   make(chan struct{}),
 	}
 	go c.postDeliveryLoop()
+	go c.dispatchLoop()
 	return c
+}
+
+// beginGetGen binds one GET to the client's request set. A generation change
+// retires every in-flight GET of the previous set and hands its channel over to
+// the new set: batches already queued there are carried over, and the new base
+// is the first such batch so the client neither stalls nor drops them. Returns
+// the base, the set's batch channel and its retirement signal. Base 0 means the
+// client sent no generation and keeps sync-to-first semantics.
+func (c *passiveMeshLegCarrier) beginGetGen(gen uint64) (uint64, <-chan meshLegDispatch, <-chan struct{}) {
+	c.getMu.Lock()
+	defer c.getMu.Unlock()
+	if gen != 0 && gen != c.getGen {
+		c.getGen = gen
+		old := c.getCh
+		carry := make([]meshLegDispatch, 0, cap(old))
+		var drained uint64
+		for {
+			select {
+			case d := <-old:
+				carry = append(carry, d)
+				if d.seq > drained {
+					drained = d.seq
+				}
+				continue
+			default:
+			}
+			break
+		}
+		close(c.getRetire)
+		c.getCh = make(chan meshLegDispatch, cap(old)+1)
+		c.getRetire = make(chan struct{})
+		c.getDrained = drained
+		for _, d := range carry {
+			c.getCh <- d
+		}
+		switch {
+		case len(carry) > 0:
+			c.getBase = carry[0].seq
+		case c.pendingSeq != 0:
+			// deliver holds a batch that has not reached a visible channel yet.
+			// Anchoring here keeps the client from discarding it as stale.
+			c.getBase = c.pendingSeq
+		default:
+			c.getBase = atomic.LoadUint64(&c.dispatchSeq) + 1
+		}
+		util.LogModuleInfo("p2p", "[MESH-LEG] GET generation switch: gen=%d base=%d carried=%d drained=%d pending=%d",
+			gen, c.getBase, len(carry), c.getDrained, c.pendingSeq)
+	}
+	return c.getBase, c.getCh, c.getRetire
+}
+
+// nextBatch waits for the next batch of the given request set. ok=false means
+// the carrier is closed; retired=true means a newer request set took over, so
+// the caller must discard the result instead of treating it as data. A batch
+// with no frames and ok=true is a poll timeout.
+func (c *passiveMeshLegCarrier) nextBatch(ctx context.Context, gen uint64, wait time.Duration) (MeshLegBatch, bool, bool) {
+	base, ch, retire := c.beginGetGen(gen)
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	// Prefer an already-cancelled request over consuming a batch: a canceled
+	// response can never deliver its frames.
+	select {
+	case <-ctx.Done():
+		return MeshLegBatch{Base: base}, true, false
+	default:
+	}
+
+	select {
+	case d := <-ch:
+		c.getMu.Lock()
+		stale := c.getGen != gen || c.getCh != ch
+		c.getMu.Unlock()
+		if gen != 0 && stale {
+			// deliver() re-hands this batch to the newer set, so drop the
+			// orphan copy read by this retired GET.
+			return MeshLegBatch{}, true, true
+		}
+		if ctx.Err() != nil {
+			return MeshLegBatch{Base: base}, true, true
+		}
+		return MeshLegBatch{Frames: d.frames, Seq: d.seq, Base: base}, true, false
+	case <-retire:
+		return MeshLegBatch{}, true, true
+	case <-timer.C:
+		return MeshLegBatch{Base: base}, true, false
+	case <-ctx.Done():
+		return MeshLegBatch{Base: base}, true, false
+	case <-c.closed:
+		return MeshLegBatch{}, false, false
+	}
+}
+
+// dispatchLoop is the only reader of out. It groups contiguous frames into one
+// GET batch and stamps it with the next X-B in true production order, so
+// concurrent GET loops can always restore that order.
+func (c *passiveMeshLegCarrier) dispatchLoop() {
+	for {
+		var first frame.Frame
+		select {
+		case first = <-c.out:
+		case <-c.closed:
+			return
+		}
+		batch := []frame.Frame{first}
+		size := 3 + len(first.Payload)
+		for size < meshLegDispatchMaxBytes {
+			select {
+			case f := <-c.out:
+				batch = append(batch, f)
+				size += 3 + len(f.Payload)
+				continue
+			default:
+			}
+			break
+		}
+		c.deliver(meshLegDispatch{frames: batch, seq: atomic.AddUint64(&c.dispatchSeq, 1)})
+	}
+}
+
+// deliver hands a batch to the current request set, re-reading the target when
+// a switch retires it mid-hand-off so no batch is lost or delivered twice.
+func (c *passiveMeshLegCarrier) deliver(d meshLegDispatch) {
+	c.getMu.Lock()
+	c.pendingSeq = d.seq
+	c.getMu.Unlock()
+	for {
+		c.getMu.Lock()
+		ch, retire := c.getCh, c.getRetire
+		c.getMu.Unlock()
+		select {
+		case ch <- d:
+			c.getMu.Lock()
+			switch {
+			case c.getCh == ch:
+				c.pendingSeq = 0
+				c.getMu.Unlock()
+				return
+			case d.seq <= c.getDrained:
+				// The switch drained this batch into the new set's channel;
+				// re-handing it would duplicate it.
+				c.pendingSeq = 0
+				c.getMu.Unlock()
+				return
+			}
+			c.getMu.Unlock()
+			// Retired before the send completed; the copy has no live reader,
+			// so retry on the new channel.
+		case <-retire:
+			// Switched before the send completed; retry on the new channel.
+		case <-c.closed:
+			c.getMu.Lock()
+			if c.pendingSeq == d.seq {
+				c.pendingSeq = 0
+			}
+			c.getMu.Unlock()
+			return
+		}
+	}
 }
 
 // Send enqueues a frame for the peer; the GET handler drains it. Never blocks.
@@ -786,15 +977,6 @@ func (c *passiveMeshLegCarrier) skipStalePostGap() {
 	}
 	c.postNext = min
 	c.postGapAt = time.Time{}
-}
-
-// Outbound is the GET handler's frame source.
-func (c *passiveMeshLegCarrier) Outbound() <-chan frame.Frame { return c.out }
-
-// nextDispatchSeq numbers one dequeue batch. Atomic: GET handlers run
-// concurrently, and the value assigned at dequeue time is production order.
-func (c *passiveMeshLegCarrier) nextDispatchSeq() uint64 {
-	return atomic.AddUint64(&c.dispatchSeq, 1)
 }
 
 func (c *passiveMeshLegCarrier) Close() error {

@@ -25,6 +25,7 @@ const (
 	HeaderCommand      = "X-C"
 	HeaderWaitTime     = "X-W"      // v0.2.0: client-controlled wait time
 	HeaderBatchSeq     = "X-B"      // v0.2.0: server-assigned data-batch sequence
+	HeaderBatchSeqBase = "X-B0"     // first X-B of the current request set
 	HeaderStream       = "X-Stream" // persistent chunked GET: length-prefixed batch stream
 	// HeaderMeshLeg addresses a MESH data leg by the passive link's Seq. A
 	// request carrying X-L is a data-leg POST/GET, not a target dial and not a

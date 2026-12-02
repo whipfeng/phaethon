@@ -3,7 +3,9 @@ package server
 import (
 	"net"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +21,16 @@ import (
 // wsRawConnKey carries the accepted net.Conn from http.Server.ConnContext into
 // the WebSocket handler so the WS carrier can tune TCP_NOTSENT_LOWAT.
 type wsRawConnKey struct{}
+
+// htServerWSDisabled reports whether the htunnel server must refuse WebSocket
+// upgrades: test switch PHAETHON_HT_SERVER_NO_WS=1. The client's WS probe then
+// fails against an otherwise unchanged server, so the full degradation chain
+// (WS probe fail → HTTP(BIND) control plane → mesh:true gossip → MESH data
+// leg) can be exercised end to end.
+func htServerWSDisabled() bool {
+	v := strings.TrimSpace(os.Getenv("PHAETHON_HT_SERVER_NO_WS"))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
+}
 
 // handleMeshWebSocket upgrades an h_tunnel HTTP request to a persistent
 // WebSocket. Three modes share the same carrier, dispatched by headers:

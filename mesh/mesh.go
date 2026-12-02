@@ -1453,7 +1453,14 @@ func (m *MeshManager) tryTransitFastPath(fromNodeID string, linkNIC *LinkNIC, ds
 	// Each downstream forwarder enforces its own next hop's constraint in turn,
 	// so checking only our outbound leg here is architecturally sufficient.
 	nextHopBudget := uint16(0)
-	if nhLinkNIC := sender.GetLinkNIC(); nhLinkNIC != nil {
+	if transitGateLegacy() {
+		// A/B 测试开关（PHAETHON_TRANSIT_GATE_LEGACY=1）：复现 db35c487 之前的
+		// 路径级基线行为，用于对照验证修复价值（预期满尺寸转发段落入 netstack
+		// 慢速转发、transitMTUBypass 攀升）。
+		if bp.PathMTU != 0 {
+			nextHopBudget = bp.PathMTU
+		}
+	} else if nhLinkNIC := sender.GetLinkNIC(); nhLinkNIC != nil {
 		nextHopBudget = nhLinkNIC.LegMTU() // 0 = TCP 隧道未声明 → 不限，直通
 	}
 	if nextHopBudget != 0 {

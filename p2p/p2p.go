@@ -657,7 +657,13 @@ type Peer struct {
 	sessionDone     chan struct{}    // closed when session fully ends (including LinkNIC cleanup)
 	proxy           *config.Proxy    // proxy config this peer was started with
 	leg             *udpLegTransport // optional UDP data leg (nil when p2p_udp off)
+	meshLeg         *meshLegTransport // optional MESH data leg over a BIND base
 	stripe          *stripeTransport // session data-leg multiplexer (always set on new peers)
+	// meshCapable is set at session creation from the carrier that accepted the
+	// session: only a BIND base can serve the X-L POST/GET data leg, so a WS
+	// session never advertises it. remoteMesh is the peer's advertisement.
+	meshCapable bool
+	remoteMesh  atomic.Bool
 
 	// Snapshot diagnostics filled by GetPeers (never set on the live peer).
 	LegPhase string `json:"legPhase,omitempty"`
@@ -669,6 +675,12 @@ type Peer struct {
 	// MTU clamp was bypassed — the PMTU black-hole precondition.
 	LegOversize uint64 `json:"legOversize,omitempty"`
 	LegPort     int    `json:"legPort,omitempty"`
+
+	// MESH leg snapshot diagnostics (X-L data leg over the BIND base).
+	MeshLegPhase string `json:"meshLegPhase,omitempty"`
+	MeshLegIn    uint64 `json:"meshLegIn,omitempty"`
+	MeshLegOut   uint64 `json:"meshLegOut,omitempty"`
+	MeshLegDrops uint64 `json:"meshLegDrops,omitempty"`
 
 	// flowNotify wakes peerWriteLoop to re-check its in-flight credit after
 	// a LaneAck/cap adjustment (§3.4 write gate). Buffered 1, drop-on-full.
@@ -1627,7 +1639,7 @@ func channelPriorityName(ch chan writeReq, peer *Peer) string {
 // (server side). legSecret is the accepting proxy's own credential; it keys
 // the optional UDP leg for this link. The transport is owned by the manager
 // and closed when the session ends.
-func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecret string) {
+func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecret string, meshCapable bool) {
 	// Peek the first frame. A StripeAttach (design §5.2) binds this connection
 	// to an existing session as an extra data leg — it is not a new session
 	// and must not consume a session slot. Anything else is a primary
@@ -1674,6 +1686,7 @@ func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecr
 		flowNotify:  make(chan struct{}, 1),
 		stopCh:      make(chan struct{}),
 		Seq:         seq,
+		meshCapable: meshCapable,
 		pingTracker: newPingTracker(),
 	}
 	peer.drrScheduler = newDRRScheduler(nil, &peer.dataBudget)
@@ -1717,12 +1730,17 @@ func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecr
 	})
 	peer.stripe = stripe
 
+	// Passive-side MESH leg: stateless. It has no FSM; the X-L HTTP handler
+	// attaches the carrier on the first request and pushes/drains frames there.
+	meshLeg := newMeshLegTransport(stripe, false, false)
+	peer.meshLeg = meshLeg
+
 	// Passive-side UDP leg: always wrapped. It stays idle until the active
 	// peer's gossip advertises udp:true, so the active side's console switch
 	// alone decides whether a leg is attempted for this link. The declared
 	// path MTU starts at 0 (no local proxy config); handleGossip inherits the
 	// active side's declaration once it arrives.
-	wrapped := newUDPLegTransport(stripe, false, legSecret, nil, 0)
+	wrapped := newUDPLegTransport(meshLeg, false, legSecret, nil, 0)
 	wrapped.SetPMTUProbeGate(peer.SupportsMTUProbe)
 	peer.leg = wrapped
 	peer.transport = wrapped
@@ -1815,18 +1833,10 @@ func (m *P2PManager) dialStripeLane(peer *Peer, p2pDialer dialer.P2PDialer) (uin
 		return 0, nil, fmt.Errorf("stripe: peer %s does not support dynamic lanes (version=%d caps=%v)",
 			peer.ID, peer.GetNegotiatedVersion(), peer.CapabilityList())
 	}
-	// Prefer the dialer's data-plane leg (h_tunnel: MESH with BIND fallback).
-	// Protocols without a split plane fall back to their base P2P dial.
-	var transport frame.FrameTransport
-	var err error
-	if ld, ok := p2pDialer.(dialer.P2PDataLaneDialer); ok {
-		transport, err = ld.DialP2PDataLane()
-	} else {
-		transport, err = p2pDialer.DialP2P()
-	}
-	if err != nil {
-		transport, err = p2pDialer.DialP2P()
-	}
+	// Extra lanes always use the protocol's base P2P dial. The MESH data leg
+	// is a session-level carrier (meshLegTransport), not a stripe lane, so it
+	// never appears here (design §2, §五.1).
+	transport, err := p2pDialer.DialP2P()
 	if err != nil {
 		util.LogModuleInfo("p2p", "[STRIPE] lane dial via proxy %s failed: %v", peer.ProxyNameSafe(), err)
 		return 0, nil, err
@@ -2122,7 +2132,18 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 			name:        "active:" + peer.ID,
 		})
 		peer.stripe = stripe
-		peer.transport = stripe
+
+		// MESH leg over the session base. Only a dialer whose base can serve
+		// the X-L request set enables the FSM; a peer that never advertises
+		// mesh:true keeps it in `none`, so the leg stays dormant.
+		meshDialer, meshOK := p2pDialer.(dialer.P2PMeshLegDialer)
+		meshLeg := newMeshLegTransport(stripe, true, meshOK)
+		if meshOK {
+			meshLeg.SetDialer(meshDialer.DialP2PMeshLeg)
+			meshLeg.SetUDPActiveSource(peer.udpRoutingActive)
+		}
+		peer.meshLeg = meshLeg
+		peer.transport = meshLeg
 		peer.transportMu.Unlock()
 
 		// Active-side UDP leg wrap: a local datagram socket targeting the same
@@ -2133,7 +2154,7 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 			if peerIP == nil {
 				util.LogModuleWarn("p2p", "[P2P] proxy %s: p2p_udp on but cannot resolve the peer IP", proxy.Name)
 			} else {
-				wrapped := newUDPLegTransport(stripe, true, p2pLegSecret(proxy), peerIP, uint16(proxy.PathMTUValue()))
+				wrapped := newUDPLegTransport(meshLeg, true, p2pLegSecret(proxy), peerIP, uint16(proxy.PathMTUValue()))
 				wrapped.SetPMTUProbeGate(peer.SupportsMTUProbe)
 				// The proxy snapshot passed to StartPeer is not refreshed on a
 				// path-mtu PATCH, so poll the live config instead.
@@ -2517,6 +2538,14 @@ func (m *P2PManager) handleGossip(peer *Peer, payload []byte) {
 	// UDP leg negotiation fields feed the per-link FSM (design §3).
 	if peer.leg != nil {
 		peer.leg.onPeerGossip(info.UDP, info.UDPPort)
+	}
+
+	// MESH willingness bit (htunnel design §3.3): the peer saying mesh:true
+	// means it accepts X-L POST/GET data legs on this link. The FSM consumes
+	// it together with the nonzero RemoteSeq learned at establishment.
+	peer.remoteMesh.Store(info.Mesh)
+	if peer.meshLeg != nil {
+		peer.meshLeg.OnPeerGossip(info.Mesh, peer.RemoteSeq)
 	}
 
 	// Passive-side legs carry no local proxy config, so their declared budget
@@ -3421,6 +3450,7 @@ func (m *P2PManager) broadcastGossipToPeer(peer *Peer) {
 		MinProtocolVersion: mesh.P2PProtocolVersionMin,
 		Capabilities:       localCapabilities,
 		Seq:                peer.Seq,
+		Mesh:               peer.meshCapable,
 	}
 
 	// Set friendly name if this is an active (outbound) connection
@@ -3725,7 +3755,7 @@ var GlobalP2PManager *P2PManager
 
 // HandleP2PConnection is called from server/p2p_server.go. legSecret is the
 // accepting proxy's own credential, used to key the link's UDP leg.
-func HandleP2PConnection(conn net.Conn, address, legSecret string) {
+func HandleP2PConnection(conn net.Conn, address, legSecret string, meshCapable bool) {
 	// Unwrap ReverseFramedConn if present: P2P runs its own frame protocol
 	// (ReadFrame/WriteFrame) and must operate on the raw TCP connection.
 	// Without unwrapping, WriteFrame would double-wrap inside FrameData,
@@ -3735,7 +3765,7 @@ func HandleP2PConnection(conn net.Conn, address, legSecret string) {
 	}
 	if GlobalP2PManager != nil {
 		util.LogModuleInfo("p2p", "[P2P] incoming connection from %s (address=%s)", conn.RemoteAddr(), address)
-		GlobalP2PManager.HandleP2PTransport(frame.NewStreamTransport(conn), address, legSecret)
+		GlobalP2PManager.HandleP2PTransport(frame.NewStreamTransport(conn), address, legSecret, meshCapable)
 	} else {
 		util.LogModuleDebug("p2p", "[P2P] no P2PManager initialized, closing conn from %s", conn.RemoteAddr())
 		conn.Close()
@@ -3743,10 +3773,10 @@ func HandleP2PConnection(conn net.Conn, address, legSecret string) {
 }
 
 // HandleP2PTransport is called from server-side mesh channel handlers.
-func HandleP2PTransport(t frame.FrameTransport, address, legSecret string) {
+func HandleP2PTransport(t frame.FrameTransport, address, legSecret string, meshCapable bool) {
 	if GlobalP2PManager != nil {
-		util.LogModuleInfo("p2p", "[P2P] incoming mesh transport from %s", address)
-		GlobalP2PManager.HandleP2PTransport(t, address, legSecret)
+		util.LogModuleInfo("p2p", "[P2P] incoming mesh transport from %s (meshLeg=%v)", address, meshCapable)
+		GlobalP2PManager.HandleP2PTransport(t, address, legSecret, meshCapable)
 	} else {
 		util.LogModuleDebug("p2p", "[P2P] no P2PManager initialized, dropping transport from %s", address)
 		t.Close()

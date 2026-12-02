@@ -26,6 +26,10 @@ const (
 	HeaderWaitTime     = "X-W" // v0.2.0: client-controlled wait time
 	HeaderBatchSeq     = "X-B" // v0.2.0: server-assigned data-batch sequence
 	HeaderStream       = "X-Stream" // persistent chunked GET: length-prefixed batch stream
+	// HeaderMeshLeg addresses a MESH data leg by the passive link's Seq. A
+	// request carrying X-L is a data-leg POST/GET, not a target dial and not a
+	// HEAD channel request; there is no separate establishment step.
+	HeaderMeshLeg = "X-L"
 )
 
 // HTunnelDialer connects through an HTTP tunnel proxy
@@ -250,21 +254,10 @@ func (d *HTunnelDialer) DialP2P() (frame.FrameTransport, error) {
 	return r.Frame, nil
 }
 
-// DialP2PDataLane dials one extra data leg for the session's stripe wrapper.
-// The base carrier decides the leg type: a WS session keeps dialing WS legs
-// (unchanged), while a BIND session prefers the MESH data plane and falls back
-// to a BIND leg when MESH is unreachable. The BIND fallback dials the P2P BIND
-// stream directly so a failed WS handshake is not retried for every lane.
-func (d *HTunnelDialer) DialP2PDataLane() (frame.FrameTransport, error) {
-	if htP2PBaseIsWS(d.Proxy.Name) {
-		return d.DialP2P()
-	}
-	tr, err := d.dialP2PDirect()
-	if err == nil {
-		return tr, nil
-	}
-	util.LogModuleWarn("htunnel", "mesh data lane unavailable, falling back to bind lane: proxy=%s err=%v", d.Proxy.Name, err)
-	return dialHTP2PHTTP(d.Proxy)
+// DialP2PMeshLeg opens the X-L data leg addressed to the passive link Seq. No
+// HEAD and no channel id: the first POST/GET already carries frames.
+func (d *HTunnelDialer) DialP2PMeshLeg(seq uint16) (frame.FrameTransport, error) {
+	return dialHTMeshLeg(d.Proxy, seq)
 }
 
 // DialReverse establishes a reverse data connection through this HTunnel proxy.

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"sync"
 
 	"phaethon/config"
 	"phaethon/frame"
@@ -87,41 +86,23 @@ func (c *wsCarrier) DialBIND(ctx context.Context, mode BindMode, dstAddr string)
 }
 
 // dialHTP2PHTTP is the HTTP P2P handshake: always the v1 BIND stream wrapped
-// as a frame transport. MESH is not a session base — it is an extra data lane
-// dialed on demand (see HTunnelDialer.DialP2PDataLane), so v2 no longer picks
-// the P2P stream shape.
+// as a frame transport. MESH is not a session base — it is a session-level
+// data leg (meshLegTransport) layered above the base, so the P2P stream shape
+// is always BIND regardless of v1/v2.
 func dialHTP2PHTTP(p *config.Proxy) (frame.FrameTransport, error) {
 	conn, err := dialHTunnelBIND(p, p.Server, reverse.BindPortP2P)
 	if err != nil {
 		return nil, err
 	}
-	return frame.NewStreamTransport(conn), nil
+	return meshLegBaseTransport{frame.NewStreamTransport(conn)}, nil
 }
 
-// htP2PBaseState records which carrier the P2P session base was actually
-// established on, per proxy. Data-lane dialing keys off it: a WS session adds
-// WS lanes (unchanged behaviour), a BIND session adds MESH lanes with a BIND
-// fallback.
-var htP2PBaseState sync.Map // proxy name -> bool (true = WebSocket base)
+// meshLegBaseTransport marks a P2P base dialed over the HTTP/BIND carrier. Only
+// this base can serve X-L POST/GET data legs; the WS carrier already carries
+// control and data on one socket, so it deliberately does not set the marker.
+type meshLegBaseTransport struct{ frame.FrameTransport }
 
-func markHTP2PBase(proxyName string, ws bool) {
-	if proxyName == "" {
-		return
-	}
-	htP2PBaseState.Store(proxyName, ws)
-}
-
-// htP2PBaseIsWS reports whether the last P2P base dial for this proxy used
-// WebSocket. Unknown proxies default to WS so data-lane dialing keeps the
-// pre-existing carrier choice until a base dial proves otherwise.
-func htP2PBaseIsWS(proxyName string) bool {
-	v, ok := htP2PBaseState.Load(proxyName)
-	if !ok {
-		return true
-	}
-	ws, _ := v.(bool)
-	return ws
-}
+func (meshLegBaseTransport) SupportsMeshLeg() bool { return true }
 
 // dialHTP2PWithFallback selects the carrier for the P2P handshake, falling
 // back to HTTP when the WebSocket handshake fails.
@@ -129,13 +110,9 @@ func dialHTP2PWithFallback(p *config.Proxy) (frame.FrameTransport, error) {
 	c := newHTCarrier(p)
 	tr, err := c.DialP2P()
 	if err == nil || c.Name() != "ws" {
-		if err == nil {
-			markHTP2PBase(p.Name, c.Name() == "ws")
-		}
 		return tr, err
 	}
 	markHTCarrierResult(p.Name, false)
-	markHTP2PBase(p.Name, false)
 	util.LogModuleWarn("htunnel", "websocket mesh handshake failed, falling back to http: proxy=%s err=%v", p.Name, err)
 	return dialHTP2PHTTP(p)
 }

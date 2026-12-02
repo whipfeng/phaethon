@@ -65,16 +65,18 @@ func rateLimitedRequestLog(format string, args ...interface{}) {
 	}
 }
 
-// findPkgForVersion locates a signed package in data/packages that matches this
-// build's platform/arch and the requested version.
+// findPkgForVersion locates a signed package that matches this build's
+// platform/arch and the requested version. Primary location is the single
+// package directory (data/packages). The retired data/packages-pending staging
+// directory is still scanned first as a transition fallback in case the
+// worker's startup migration has not run yet or failed (e.g. Windows file
+// locks) — this was the 2026-12-02 edge-b "no signed package" root cause.
+// Remove the fallback once every node has run a single-directory build for a
+// full cycle.
 func findPkgForVersion(version string) (string, *signing.PkgContents, error) {
-	// 任务系统的 pull 把包落在 data/packages-pending（拉取未激活）；activate 的
-	// 升级请求必须同时扫描两个目录，否则 pending 里的包对 watchdog 不可见，
-	// apply 永远 "no signed package"（2026-12-02 edge-b 卡死根因）。
-	const pendingDir = "data/packages-pending"
+	const legacyPendingDir = "data/packages-pending"
 	const packagesDir = "data/packages"
-	// 先扫 pending（pull 落点），再扫 packages（已激活）
-	if pkgPath, contents, ferr := scanPkgDir(version, pendingDir); ferr == nil {
+	if pkgPath, contents, ferr := scanPkgDir(version, legacyPendingDir); ferr == nil {
 		return pkgPath, contents, nil
 	}
 	return scanPkgDir(version, packagesDir)

@@ -74,12 +74,31 @@
   波完成（全部 done/failed）后进下一波。
 - 失败重试：`retry` 重置目标子状态为 pending 并重入对应阶段。
 
-## 7. 混跑期兼容与 pending 退役
+## 7. 推模式退役与单目录布局（2026-12-02 操作员拍板，提前执行）
 
-1. 本功能为**增量添加**：旧版本节点激活时仍会推（代码即如此），新节点继续接收
-   落 pending，直至全网 ≥ 本版本；
-2. 全网达标后：receive 端点与 pending 目录退役，pending 机制整体删除；
-3. 退役前保留启动清理逻辑（pending 陈旧包按 retention 清理）。
+原 §7 计划"全网 ≥ 拉式版本后再退役 pending/receive"，实际提前执行——全网已达
+v0.8.4-42，拉式批量操作已是唯一分发路径，推模式只剩残留副作用：
+
+1. **删除推模式发送端**：`distributePackage` 及激活时的调用一并删除。激活是
+   本地事务，不再有任何全网副作用；"60s 同步等待分发 vs watchdog 2s 重启"
+   的时序耦合随之消失，N² 推送与去重探针（peerHasPackage）一并删除；
+2. **删除推模式接收端**：`POST /api/packages/receive` 端点（含 mTLS 前的公开
+   豁免）整体删除，顺带消掉一个未认证上传面。混跑窗口内旧版本节点激活时的
+   推送只会收到 404（旧节点日志一条 error，无功能影响）；
+3. **单目录布局**：`data/packages-pending` 退役。所有入口（控制台上传/批量
+   拉取/peer 同步）统一落 `data/packages`，`Published=false` 表示"在位未生效"。
+   **授权门 = upgrade-request + 验签**：watchdog 只在升级请求存在时按版本找包，
+   目录里的包自己永远不会触发升级——目录不再承担安全语义，activate 不再做
+   文件搬移；
+4. **激活语义统一**：手动 API（`/api/packages/{id}/activate`）与任务系统
+   activate handler 共用同一激活函数（置 Published + retention，激活版本受
+   保护），消除"任务激活不置 Published / 不跑 retention"的历史分叉；
+5. **迁移**：worker 启动时把遗留 `data/packages-pending/*` 原子搬入
+   `data/packages` 后删除遗留目录（幂等，可重试）；watchdog 侧
+   `findPkgForVersion` 保留对遗留目录的兜底扫描（迁移失败时的保险），
+   全网 ≥ 本版本一个完整周期后移除；
+6. `syncFromPeer`（peer 上线/周期性自动拉同步**已发布**包）是拉式，保留，
+   落盘位置随单目录调整。
 
 ## 8. 控制台交互（package 页新增卡片）
 
@@ -135,8 +154,8 @@
 - 协调器→目标的指令调用（拉取执行/预检投票/激活/pin 轮询）统一携带
   `X-Admin-Token: <目标自己的 token>`；目标复用现有 verifyAPIToken（哈希校验）。
 - 包文件下载（`GET /api/packages/{id}/download`）与邻居包清单
-  （`GET /api/packages`）保持公开（只读已签名文件/元数据，混跑期 v138 节点的
-  推逻辑也依赖公开 receive）。
+  （`GET /api/packages`）保持公开（只读已签名文件/元数据；receive 接收端点
+  已随推模式退役删除，见 §7）。
 - token 存储：协调器库 `BucketPeerTokens`（明文——协调器库本身含代理凭据，
   同一敏感级别，受 hardenPrivateFile 保护）。
 - 收回授权 = 目标删除自己的 API 密钥，或协调器侧 DELETE 凭据。

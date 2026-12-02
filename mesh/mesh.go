@@ -102,6 +102,11 @@ type PeerSender interface {
 	// injection — same per-link contract as GossipFields (§3.2): declarations
 	// always, rx/gauge content gated by the peer's own want declarations.
 	LaneAckFields() (capable, wantTx, wantGauge bool, rx []GossipLaneRx, gauge int)
+	// MeshCapable reports whether this link's base session accepts the X-L
+	// POST/GET MESH data leg (only a BIND base can). Every gossip build path
+	// must inject it (htunnel design §3.3): a gossip without the bit reads as
+	// "not advertising" and drives the peer's leg FSM back to backoff.
+	MeshCapable() bool
 }
 
 // ErrPeerStopped is returned by a peer's Send when the peer has been
@@ -2812,6 +2817,9 @@ func (m *MeshManager) broadcastGossip() {
 		// LaneAck 门控字段同契约注入（§3.2）：声明恒在，rx/gauge 内容取决于
 		// 对端声明的 wantTx/wantGauge —— 需求即协商，无握手帧。
 		info.Lack, info.WantTx, info.WantGauge, info.LaneRx, info.Gauge = peer.Sender.LaneAckFields()
+		// MESH 数据腿能力位同契约注入（htunnel §3.3）：缺省即"不宣告"，
+		// 会把对端腿 FSM 每个 gossip 周期打回 backoff，永远无法激活。
+		info.Mesh = peer.Sender.MeshCapable()
 		data, err := json.Marshal(info)
 		if err != nil {
 			continue

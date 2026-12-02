@@ -45,6 +45,9 @@ func (p *mockPeerSender) LaneAckFields() (bool, bool, bool, []GossipLaneRx, int)
 	return false, false, false, nil, 0
 }
 
+// MeshCapable mirrors the per-link gossip contract; tests do not use the MESH leg.
+func (p *mockPeerSender) MeshCapable() bool { return false }
+
 func (p *mockPeerSender) GetNodeID() string {
 	return p.nodeID
 }

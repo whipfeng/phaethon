@@ -123,6 +123,9 @@ func (s *hysteresisPeerSender) GossipFields() (bool, int) { return false, 0 }
 func (s *hysteresisPeerSender) LaneAckFields() (bool, bool, bool, []GossipLaneRx, int) {
 	return false, false, false, nil, 0
 }
+
+// MeshCapable mirrors the per-link gossip contract; tests do not use the MESH leg.
+func (s *hysteresisPeerSender) MeshCapable() bool { return false }
 func (s *hysteresisPeerSender) GetNodeID() string       { return s.nodeID }
 func (s *hysteresisPeerSender) GetProxyName() string    { return "" }
 func (s *hysteresisPeerSender) GetLocalSeq() uint16     { return 0 }

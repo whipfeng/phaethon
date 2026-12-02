@@ -496,3 +496,103 @@ func TestPassiveMeshLegDeliverHandsOffOnce(t *testing.T) {
 		t.Fatalf("batch 100 handed off %d times, want 1", count)
 	}
 }
+
+// A gap in X-S only skips sequences that never arrived; batches already
+// received stay buffered and are delivered in order once the gap times out.
+func TestPassiveMeshLegPostGapDeliversReceivedBatches(t *testing.T) {
+	c := newPassiveMeshLegCarrier()
+	defer c.Close()
+
+	mk := func(payload string) []frame.Frame {
+		return []frame.Frame{{Type: frame.FrameMeshPacket, Payload: []byte(payload)}}
+	}
+
+	if err := c.PushBatch(1, 1, 1, mk("s1")); err != nil {
+		t.Fatal(err)
+	}
+	if fr := recvPassiveFrame(t, c); string(fr.Payload) != "s1" {
+		t.Fatalf("got %q, want s1", fr.Payload)
+	}
+	if err := c.PushBatch(3, 1, 1, mk("s3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PushBatch(4, 1, 1, mk("s4")); err != nil {
+		t.Fatal(err)
+	}
+	expectNoPassiveFrame(t, c)
+
+	// Force the gap timeout instead of waiting out meshLegPostGap.
+	c.postMu.Lock()
+	c.postGapAt = time.Now().Add(-2 * meshLegPostGap)
+	c.postMu.Unlock()
+	select {
+	case c.postWake <- struct{}{}:
+	default:
+	}
+
+	for _, want := range []string{"s3", "s4"} {
+		if fr := recvPassiveFrame(t, c); string(fr.Payload) != want {
+			t.Fatalf("got %q, want %q", fr.Payload, want)
+		}
+	}
+}
+
+// A POST from a retired request set that arrives late must not flip the carrier
+// back: doing so would discard the live set's buffered batches.
+func TestPassiveMeshLegPushIgnoresStaleGeneration(t *testing.T) {
+	c := newPassiveMeshLegCarrier()
+	defer c.Close()
+
+	mk := func(payload string) []frame.Frame {
+		return []frame.Frame{{Type: frame.FrameMeshPacket, Payload: []byte(payload)}}
+	}
+
+	if err := c.PushBatch(10, 2, 10, mk("g2-s10")); err != nil {
+		t.Fatal(err)
+	}
+	if fr := recvPassiveFrame(t, c); string(fr.Payload) != "g2-s10" {
+		t.Fatalf("got %q, want g2-s10", fr.Payload)
+	}
+	// s12 waits behind the missing s11.
+	if err := c.PushBatch(12, 2, 10, mk("g2-s12")); err != nil {
+		t.Fatal(err)
+	}
+	// A stale generation-1 POST must be ignored, not reset the reorder state.
+	if err := c.PushBatch(11, 1, 1, mk("g1-s11")); err != nil {
+		t.Fatal(err)
+	}
+	c.postMu.Lock()
+	gen, next, pending := c.postGen, c.postNext, len(c.postPending)
+	c.postMu.Unlock()
+	if gen != 2 || next != 11 || pending != 1 {
+		t.Fatalf("gen=%d next=%d pending=%d, want 2/11/1 (stale POST must not reset)", gen, next, pending)
+	}
+	expectNoPassiveFrame(t, c)
+
+	if err := c.PushBatch(11, 2, 10, mk("g2-s11")); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"g2-s11", "g2-s12"} {
+		if fr := recvPassiveFrame(t, c); string(fr.Payload) != want {
+			t.Fatalf("got %q, want %q", fr.Payload, want)
+		}
+	}
+}
+
+// A GET from a retired request set that arrives late is answered "retired"
+// instead of switching the carrier back and stealing a live batch.
+func TestPassiveMeshLegGetIgnoresStaleGeneration(t *testing.T) {
+	c := newPassiveMeshLegCarrier()
+	defer c.Close()
+
+	c.beginGetGen(2)
+	if _, _, retired := c.nextBatch(context.Background(), 1, time.Second); !retired {
+		t.Fatal("stale generation GET was not retired")
+	}
+	c.getMu.Lock()
+	gen := c.getGen
+	c.getMu.Unlock()
+	if gen != 2 {
+		t.Fatalf("getGen = %d, want 2 (stale GET must not switch back)", gen)
+	}
+}

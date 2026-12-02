@@ -136,14 +136,10 @@ func (o *orderedInbox) drainLocked(now time.Time) {
 			}
 		}
 		if !first && min > o.next {
-			util.LogModuleWarn("htunnel", "inbox gap skip: expected=%d resume=%d waited=%v pending=%d bytes=%d",
-				o.next, min, now.Sub(o.lastAdvance), len(o.pending), o.bytes)
-			for s, b := range o.pending {
-				if s < min {
-					o.bytes -= len(b.body)
-					delete(o.pending, s)
-				}
-			}
+			// Only the never-arrived range [next, min) is skipped; every
+			// buffered batch is >= min and is delivered in order after the jump.
+			util.LogModuleWarn("htunnel", "inbox gap skip: expected=%d resume=%d skipped=%d waited=%v pending=%d bytes=%d",
+				o.next, min, min-o.next, now.Sub(o.lastAdvance), len(o.pending), o.bytes)
 			o.next = min
 			o.lastAdvance = now
 		}

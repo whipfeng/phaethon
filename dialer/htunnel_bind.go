@@ -17,12 +17,13 @@ import (
 //	BindModeData    → carrier.DialBIND(PORT=0), WS when available
 //	BindModeControl → carrier.DialBIND(PORT=1), WS when available
 //	BindModeP2P     → carrier.DialP2P(): WS persistent frames when available,
-//	                  otherwise MESH single-step HEAD (v2) or v1 BIND-stream.
+//	                  otherwise the v1 BIND stream (MESH is a data lane, not a
+//	                  session base).
 //
-// WebSocket availability is decided once per proxy; the v2 flag no longer
-// gates carrier choice, it only selects the non-WS P2P handshake.
+// WebSocket availability is decided once per proxy. v1/v2 only selects the
+// proxy's egress path (OS vs mesh); it never selects the P2P stream shape.
 //
-// SupportsP2P returns true because h_tunnel has a real v2 (MESH) path.
+// SupportsP2P returns true because h_tunnel has a real P2P path.
 type htunnelBindStrategy struct{}
 
 func (s htunnelBindStrategy) Bind(ctx context.Context, p *config.Proxy, mode BindMode, dstAddr string) (*BindResult, error) {

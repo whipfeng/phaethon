@@ -250,6 +250,15 @@ type P2PDialer interface {
 	DialP2P() (frame.FrameTransport, error)
 }
 
+// P2PDataLaneDialer is implemented by dialers whose P2P session separates the
+// control base from the data plane. DialP2PDataLane dials one extra data leg:
+// the "UDP leg" analog (h_tunnel: MESH when reachable, BIND otherwise). The
+// implementation owns its fallback; callers that get an error fall back to
+// DialP2P, which keeps non-implementing protocols unchanged.
+type P2PDataLaneDialer interface {
+	DialP2PDataLane() (frame.FrameTransport, error)
+}
+
 // ReverseDialer establishes a reverse data connection.
 // The connection targets the proxy's own server using BIND PORT=0,
 // matching with a client's BIND on the proxy server.
@@ -451,6 +460,14 @@ func (d *meshAwareDialer) DialP2P() (frame.FrameTransport, error) {
 		return p.DialP2P()
 	}
 	return nil, fmt.Errorf("proxy type '%s' does not support P2P", d.proxy.Type)
+}
+
+// DialP2PDataLane delegates to the underlying dialer's data-plane leg dialer.
+func (d *meshAwareDialer) DialP2PDataLane() (frame.FrameTransport, error) {
+	if p, ok := d.underlying.(P2PDataLaneDialer); ok {
+		return p.DialP2PDataLane()
+	}
+	return nil, fmt.Errorf("proxy type '%s' does not support P2P data lanes", d.proxy.Type)
 }
 
 // DialControl delegates to the underlying v1 dialer. Control connections use

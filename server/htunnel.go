@@ -398,8 +398,6 @@ const (
 	// meshLegMaxWait caps a client-supplied X-W so one request cannot pin a
 	// handler goroutine indefinitely.
 	meshLegMaxWait = 30 * time.Second
-	// meshLegGetMaxBytes caps one GET response batch.
-	meshLegGetMaxBytes = 64 << 10
 )
 
 // handleMeshLegRequest serves one X-L data-leg POST/GET. X-L is the passive
@@ -466,18 +464,28 @@ func (s *HTunnelServer) handleMeshLegRequest(w http.ResponseWriter, r *http.Requ
 		if wait > meshLegMaxWait {
 			wait = meshLegMaxWait
 		}
-		frames, dispatchSeq, ok := mgr.MeshLegNext(uint16(seq), wait, meshLegGetMaxBytes)
+		var generation uint64
+		if v := r.Header.Get(dialer.HeaderMeshLegGen); v != "" {
+			generation, _ = strconv.ParseUint(v, 10, 64)
+		}
+		batch, ok, retired := mgr.MeshLegNext(r.Context(), uint16(seq), generation, wait)
 		if !ok {
 			w.WriteHeader(410)
 			return
 		}
-		if len(frames) == 0 {
-			// Poll timeout: an empty 200 keeps the client GET loop alive.
+		// X-B0 lets the client anchor its reorder base exactly; it is sent on
+		// empty polls too so the base is known before the first batch.
+		if batch.Base > 0 {
+			w.Header().Set(dialer.HeaderBatchSeqBase, strconv.FormatUint(batch.Base, 10))
+		}
+		if retired || len(batch.Frames) == 0 {
+			// A retired GET is answered 200 so the abandoned response is simply
+			// discarded; a poll timeout keeps the client GET loop alive.
 			w.WriteHeader(200)
 			return
 		}
 		var buf bytes.Buffer
-		for _, f := range frames {
+		for _, f := range batch.Frames {
 			if err := frame.WriteFrame(&buf, f.Type, f.Payload); err != nil {
 				w.WriteHeader(410)
 				return
@@ -487,7 +495,7 @@ func (s *HTunnelServer) handleMeshLegRequest(w http.ResponseWriter, r *http.Requ
 		if crypto.IsEnabled() {
 			body = crypto.SealBody(body)
 		}
-		w.Header().Set(dialer.HeaderBatchSeq, strconv.FormatUint(dispatchSeq, 10))
+		w.Header().Set(dialer.HeaderBatchSeq, strconv.FormatUint(batch.Seq, 10))
 		w.WriteHeader(200)
 		w.Write(body)
 

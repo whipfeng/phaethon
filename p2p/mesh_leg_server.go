@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"context"
 	"time"
 
 	"phaethon/frame"
@@ -53,41 +54,22 @@ func (m *P2PManager) MeshLegPush(seq uint16, writeSeq, generation, genBase uint6
 	return c.PushBatch(writeSeq, generation, genBase, frames) == nil
 }
 
+// MeshLegBatch is one GET response batch. Seq is its X-B in production order;
+// Base is the request set's first X-B, handed to the client as X-B0.
+type MeshLegBatch struct {
+	Frames []frame.Frame
+	Seq    uint64
+	Base   uint64
+}
+
 // MeshLegNext returns the next GET batch for the link's MESH leg. ok=false
-// means the link is gone (410); a nil batch with ok=true is a poll timeout (the
-// caller answers 200 with an empty body so the client GET loop continues).
-func (m *P2PManager) MeshLegNext(seq uint16, wait time.Duration, maxBytes int) ([]frame.Frame, uint64, bool) {
+// means the link is gone (410); retired=true means a newer request set took over
+// while this GET was waiting, so the caller must not deliver the result as data.
+// A batch with no frames and ok=true is a poll timeout.
+func (m *P2PManager) MeshLegNext(ctx context.Context, seq uint16, gen uint64, wait time.Duration) (MeshLegBatch, bool, bool) {
 	c := m.meshLegCarrier(seq)
 	if c == nil {
-		return nil, 0, false
+		return MeshLegBatch{}, false, false
 	}
-
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-
-	var frames []frame.Frame
-	select {
-	case f, open := <-c.out:
-		if !open {
-			return nil, 0, false
-		}
-		frames = append(frames, f)
-	case <-timer.C:
-		return nil, 0, true
-	case <-c.closed:
-		return nil, 0, false
-	}
-
-	size := 3 + len(frames[0].Payload)
-drain:
-	for size < maxBytes {
-		select {
-		case f := <-c.out:
-			frames = append(frames, f)
-			size += 3 + len(f.Payload)
-		default:
-			break drain
-		}
-	}
-	return frames, c.nextDispatchSeq(), true
+	return c.nextBatch(ctx, gen, wait)
 }

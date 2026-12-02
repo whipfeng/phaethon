@@ -64,6 +64,27 @@ func newOrderedInboxFrom(deliver func(orderedBatch), closed <-chan struct{}, sta
 	return o
 }
 
+// syncTo adopts the carrier's batch-sequence anchor (X-B0) while the inbox has
+// not synced yet. A later call is ignored: the first sync wins, and the first
+// pushed batch also fixes the base when no anchor arrives.
+func (o *orderedInbox) syncTo(seq uint64) {
+	if seq == 0 {
+		return
+	}
+	o.mu.Lock()
+	if o.next == 0 {
+		now := time.Now()
+		o.next = seq
+		o.lastAdvance = now
+		o.drainLocked(now)
+	}
+	o.mu.Unlock()
+	select {
+	case o.wake <- struct{}{}:
+	default:
+	}
+}
+
 // push enqueues one sequenced batch and returns immediately. It never calls
 // deliver, so the caller (recvLoop) can issue the next GET without waiting for
 // the P2P session to drain.

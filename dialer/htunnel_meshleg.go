@@ -51,6 +51,10 @@ type htMeshLegTransport struct {
 	dataCh chan recvResult
 	inbox  *orderedInbox
 
+	// ctx is canceled by Close so in-flight POST/GET requests die with the
+	// request set instead of lingering and stealing batches at the server.
+	ctx       context.Context
+	cancel    context.CancelFunc
 	closed    chan struct{}
 	closeOnce sync.Once
 	failed    atomic.Bool
@@ -73,6 +77,7 @@ func dialHTMeshLeg(p *config.Proxy, seq uint16, generation uint64, nextWriteSeq 
 		return nil, fmt.Errorf("htunnel-meshleg: nextWriteSeq is nil")
 	}
 	htConfig := config.HTunnel()
+	ctx, cancel := context.WithCancel(context.Background())
 	t := &htMeshLegTransport{
 		proxy:        p,
 		seq:          seq,
@@ -83,10 +88,13 @@ func dialHTMeshLeg(p *config.Proxy, seq uint16, generation uint64, nextWriteSeq 
 		nextWriteSeq: nextWriteSeq,
 		ctrlCh:       make(chan recvResult, 16),
 		dataCh:       make(chan recvResult, 256),
+		ctx:          ctx,
+		cancel:       cancel,
 		closed:       make(chan struct{}),
 	}
 	// The passive carrier may have survived a previous request set, so its X-B
-	// base is unknown: sync to the first batch instead of assuming 1.
+	// base is unknown: adopt the server's X-B0 anchor, falling back to the first
+	// batch when the server does not send one.
 	t.inbox = newOrderedInboxFrom(func(b orderedBatch) {
 		t.processBatchBody(b.body, b.readSeq)
 	}, t.closed, 0)
@@ -177,7 +185,7 @@ func (t *htMeshLegTransport) postBatch(plaintext []byte, seq, base uint64) error
 	req.Header.Set(HeaderMeshLegGenBase, strconv.FormatUint(base, 10))
 	req.Header.Set(HeaderContentSeq, strconv.FormatUint(seq, 10))
 
-	ctx, cancel := context.WithTimeout(context.Background(), meshLegPostLimit)
+	ctx, cancel := context.WithTimeout(t.ctx, meshLegPostLimit)
 	defer cancel()
 	resp, err := t.client.Do(req.WithContext(ctx))
 	if err != nil {
@@ -204,9 +212,10 @@ func (t *htMeshLegTransport) recvLoop() {
 		readSeq++
 		req, _ := http.NewRequest("GET", t.proxy.URL, nil)
 		req.Header.Set(HeaderMeshLeg, strconv.Itoa(int(t.seq)))
+		req.Header.Set(HeaderMeshLegGen, strconv.FormatUint(t.generation, 10))
 		req.Header.Set(HeaderWaitTime, strconv.Itoa(int(meshLegPollWait.Seconds())))
 
-		ctx, cancel := context.WithTimeout(context.Background(), meshLegPollWait+10*time.Second)
+		ctx, cancel := context.WithTimeout(t.ctx, meshLegPollWait+10*time.Second)
 		resp, err := t.client.Do(req.WithContext(ctx))
 		if err != nil {
 			cancel()
@@ -223,6 +232,13 @@ func (t *htMeshLegTransport) recvLoop() {
 		if resp.StatusCode != 200 {
 			t.fail(fmt.Errorf("htunnel-meshleg: get status %d", resp.StatusCode))
 			return
+		}
+		// X-B0 anchors the reorder base; it arrives on empty polls too, so the
+		// base is known before the first batch of this request set.
+		if baseStr := resp.Header.Get(HeaderBatchSeqBase); baseStr != "" {
+			if n, perr := strconv.ParseUint(baseStr, 10, 64); perr == nil && n > 0 {
+				t.inbox.syncTo(n)
+			}
 		}
 		if len(body) == 0 {
 			continue
@@ -297,6 +313,9 @@ func (t *htMeshLegTransport) Recv() (byte, []byte, error) {
 }
 
 func (t *htMeshLegTransport) Close() error {
-	t.closeOnce.Do(func() { close(t.closed) })
+	t.closeOnce.Do(func() {
+		t.cancel()
+		close(t.closed)
+	})
 	return nil
 }

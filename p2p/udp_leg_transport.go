@@ -338,7 +338,17 @@ func (t *udpLegTransport) currentDeclSource() func() uint16 {
 // ConfirmedPMTU returns the DPLPMTUD-confirmed path MTU for this leg, or 0
 // while probing is inactive/unsupported. The mesh budget chain treats 0 as
 // "unknown" and never lets it constrain the declared value.
+//
+// The value only describes the UDP datagram path. While data still rides the
+// TCP carrier (leg not active) there is no datagram size limit, so report 0
+// rather than the conservative probe baseline — otherwise a leg that never
+// completes probing pins every mesh path to the 1200 baseline and forces the
+// transit fast path to hand full-size frames to netstack (2026-12-02 edge-c
+// multi-hop freeze: edge-a bestPaths all 1200, transitMTUBypass +15440).
 func (t *udpLegTransport) ConfirmedPMTU() uint16 {
+	if !t.routeDataViaUDP() {
+		return 0
+	}
 	t.proberMu.Lock()
 	defer t.proberMu.Unlock()
 	if t.prober == nil || !t.prober.Enabled() {

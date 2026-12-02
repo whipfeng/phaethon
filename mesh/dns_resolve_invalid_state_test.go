@@ -12,7 +12,8 @@ import (
 
 // fakePeerSender satisfies PeerSender for CreateLinkNIC without a live peer.
 type fakePeerSender struct {
-	sent [][]byte
+	sent    [][]byte
+	linkNIC *LinkNIC // 可选：转发门测试用（下一跳 LegMTU 语义）
 }
 
 func (f *fakePeerSender) Send(data []byte) error {
@@ -30,9 +31,14 @@ func (f *fakePeerSender) GetLocalSeq() uint16     { return 0 }
 func (f *fakePeerSender) GetRemoteSeq() uint16    { return 0 }
 func (f *fakePeerSender) GetFriendlyName() string { return "qgw" }
 func (f *fakePeerSender) HasProxy() bool          { return false }
-func (f *fakePeerSender) GetLegMTU() uint16       { return 0 }
+func (f *fakePeerSender) GetLegMTU() uint16 {
+	if f.linkNIC != nil {
+		return f.linkNIC.legMTU
+	}
+	return 0
+}
 func (f *fakePeerSender) GetConfirmedPMTU() uint16 { return 0 }
-func (f *fakePeerSender) GetLinkNIC() *LinkNIC    { return nil }
+func (f *fakePeerSender) GetLinkNIC() *LinkNIC     { return f.linkNIC }
 
 // TestOrdinaryUDPViaLinkNICWrite reproduces the QG production error:
 //

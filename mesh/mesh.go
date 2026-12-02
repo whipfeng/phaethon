@@ -1441,12 +1441,27 @@ func (m *MeshManager) tryTransitFastPath(fromNodeID string, linkNIC *LinkNIC, ds
 	// fragments them with the same RouteDecision.InnerMTU the source path
 	// uses. IPIP outer frames must never be fragmented, so they are
 	// decapsulated here and the inner is re-injected for identical treatment.
-	if bp.PathMTU != 0 {
+	// Per-path size gate (2026-12-02 修正): the constraint enforced here is the
+	// NEXT HOP's outbound budget — a UDP leg's datagram limit. The previous
+	// version keyed on the route-level PathMTU (baseline-padded to 1200), which
+	// (a) also fired for TCP-tunnel next hops whose stream carries any frame
+	// size, and (b) disagreed with the advertised MSS basis (1160 vs 1109), so
+	// EVERY full-size transit segment fell back to netstack forwarding — bulk
+	// throughput collapsed ~30-100x per extra hop (2026-12-02 edge-c 事故:
+	// edge-a transitMTUBypass=56466).
+	//
+	// Each downstream forwarder enforces its own next hop's constraint in turn,
+	// so checking only our outbound leg here is architecturally sufficient.
+	nextHopBudget := uint16(0)
+	if nhLinkNIC := sender.GetLinkNIC(); nhLinkNIC != nil {
+		nextHopBudget = nhLinkNIC.LegMTU() // 0 = TCP 隧道未声明 → 不限，直通
+	}
+	if nextHopBudget != 0 {
 		innerLen := len(frame)
 		if frame[9] == 4 {
 			innerLen -= ihl // an IPIP outer wraps the real inner payload
 		}
-		if innerLen > int(InnerBudgetForPath(bp.PathMTU)) {
+		if innerLen > int(InnerBudgetForPath(nextHopBudget)) {
 			m.transitMTUBypass.Add(1)
 			if frame[9] == 4 && linkNIC != nil {
 				if inner, err := Decapsulate(frame); err == nil && len(inner) >= 20 {

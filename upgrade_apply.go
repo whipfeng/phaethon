@@ -68,16 +68,55 @@ func rateLimitedRequestLog(format string, args ...interface{}) {
 // findPkgForVersion locates a signed package in data/packages that matches this
 // build's platform/arch and the requested version.
 func findPkgForVersion(version string) (string, *signing.PkgContents, error) {
+	// 任务系统的 pull 把包落在 data/packages-pending（拉取未激活）；activate 的
+	// 升级请求必须同时扫描两个目录，否则 pending 里的包对 watchdog 不可见，
+	// apply 永远 "no signed package"（2026-12-02 edge-b 卡死根因）。
+	const pendingDir = "data/packages-pending"
 	const packagesDir = "data/packages"
-	entries, err := os.ReadDir(packagesDir)
+	// 先扫 pending（pull 落点），再扫 packages（已激活）
+	if pkgPath, contents, ferr := scanPkgDir(version, pendingDir); ferr == nil {
+		return pkgPath, contents, nil
+	}
+	return scanPkgDir(version, packagesDir)
+}
+
+// scanPkgDir 在指定目录中查找匹配版本的已签名包。
+func scanPkgDir(version, dir string) (string, *signing.PkgContents, error) {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", nil, fmt.Errorf("read %s: %w", packagesDir, err)
+		return "", nil, fmt.Errorf("read %s: %w", dir, err)
 	}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".pkg") {
 			continue
 		}
-		pkgPath := filepath.Join(packagesDir, entry.Name())
+		pkgPath := filepath.Join(dir, entry.Name())
+		contents, err := signing.VerifyPkg(pkgPath, signing.PublicKey)
+		if err != nil {
+			util.LogModuleDebug("main", "watchdog: skip pkg %s: %v", entry.Name(), err)
+			continue
+		}
+		if contents.Meta.Version != version {
+			continue
+		}
+		if contents.Meta.Platform != Platform || contents.Meta.Arch != Arch {
+			continue
+		}
+		return pkgPath, contents, nil
+	}
+	return "", nil, fmt.Errorf("no signed package for %s (%s/%s)", version, Platform, Arch)
+}
+
+func scanPkgEntries(version, dir string) (string, *signing.PkgContents, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", nil, fmt.Errorf("read %s: %w", dir, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".pkg") {
+			continue
+		}
+		pkgPath := filepath.Join(dir, entry.Name())
 		contents, err := signing.VerifyPkg(pkgPath, signing.PublicKey)
 		if err != nil {
 			util.LogModuleDebug("main", "watchdog: skip pkg %s: %v", entry.Name(), err)

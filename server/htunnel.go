@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -20,6 +21,8 @@ import (
 	"phaethon/connlog"
 	"phaethon/db"
 	"phaethon/dialer"
+	"phaethon/frame"
+	"phaethon/p2p"
 	"phaethon/reverse"
 	"phaethon/util"
 )
@@ -108,46 +111,6 @@ type htChannel struct {
 	port      int
 	isReverse bool
 	isUDP     bool // UDP tunnel mode
-	isMesh    bool // P2P direct mesh channel (frames in POST/GET bodies)
-
-	// mesh channel queues (only used when isMesh is true)
-	meshIn      chan meshMsg     // client → local P2P session (fed by POST handler)
-	meshOut     chan meshMsg     // data frames → client (drained by GET)
-	meshCtrlOut chan meshMsg     // control frames → client, never blocked behind data (§3.9)
-	getWaiters  chan *meshWaiter // waiting GET requests (for concurrent GET support)
-	htCfg       *config.HTunnelConfig
-
-	// GET delivery state (§3.8/§3.9 F2), guarded by dispMu: control frames
-	// are served first to any waiter; data rides one FIFO.
-	dispMu     sync.Mutex
-	ctrlQ      []meshMsg     // p2p control frames, served first to any waiter (§3.8)
-	dataQ      []meshMsg     // data frames awaiting a GET, FIFO
-	waiters    []*meshWaiter // registered GET waiters
-	dataBytes  int           // wire bytes queued in dataQ (§3.9 hard cap)
-	dataCodel  codel         // AQM state of dataQ
-	codelDrops uint64        // frames dropped by AQM (logged, throttled)
-	// nextBatchSeq numbers data-bearing GET batches so a client running
-	// multiple concurrent data GET loops can restore per-flow ordering.
-	// Guarded by dispMu; control-only batches carry seq 0.
-	nextBatchSeq uint64
-
-	// Server-side delivery sojourn stats (enqueue -> GET batch handoff),
-	// logged every 5s at info level. Guarded by dispMu.
-	statFrames  uint64
-	statSum     time.Duration
-	statMax     time.Duration
-	statLastLog time.Time
-
-	// Client→server frames arrive through concurrent POSTs, so ACKs can reach
-	// the local P2P session out of order and trigger DSACK storms in the
-	// peer's TCP. postNext/postPending restore the client's write order; a
-	// single delivery goroutine drains it. Guarded by postMu.
-	postMu      sync.Mutex
-	postNext    uint64
-	postPending map[uint64][]meshMsg
-	postBytes   int
-	postGapAt   time.Time
-	postWake    chan struct{}
 
 	// Cached results for step==0 retry
 	lastReadData []byte
@@ -389,6 +352,13 @@ func (s *HTunnelServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// MESH data leg: addressed by X-L (the passive link's Seq). This is a data
+	// frame POST/GET, not a target dial and not a channel request.
+	if r.Header.Get(dialer.HeaderMeshLeg) != "" {
+		s.handleMeshLegRequest(w, r)
+		return
+	}
+
 	contentSeq, _ := strconv.Atoi(r.Header.Get(dialer.HeaderContentSeq))
 
 	switch r.Method {
@@ -421,14 +391,123 @@ func (s *HTunnelServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *HTunnelServer) handleConnectionRequest(w http.ResponseWriter, r *http.Request) {
-	// MESH channel (P2P direct mode): no target address, frames flow in
-	// POST/GET bodies — see htunnel_mesh.go.
-	if r.Header.Get(dialer.HeaderCommand) == dialer.HTunnelCmdMesh {
-		s.handleMeshChannelRequest(w)
+const (
+	// meshLegDefaultWait is the GET long-poll budget when the client sends no
+	// X-W. The client's own poll wait is 20s; matching it avoids hot loops.
+	meshLegDefaultWait = 20 * time.Second
+	// meshLegMaxWait caps a client-supplied X-W so one request cannot pin a
+	// handler goroutine indefinitely.
+	meshLegMaxWait = 30 * time.Second
+	// meshLegGetMaxBytes caps one GET response batch.
+	meshLegGetMaxBytes = 64 << 10
+)
+
+// handleMeshLegRequest serves one X-L data-leg POST/GET. X-L is the passive
+// link's Seq; there is no channel allocation, no HEAD and no X-I. A POST body
+// carries frames toward the passive session in X-S write order; a GET drains
+// the passive session's outbound frames, tagged with X-B dispatch order.
+func (s *HTunnelServer) handleMeshLegRequest(w http.ResponseWriter, r *http.Request) {
+	seq, err := strconv.ParseUint(r.Header.Get(dialer.HeaderMeshLeg), 10, 16)
+	if err != nil || seq == 0 {
+		w.WriteHeader(410)
 		return
 	}
+	mgr := p2p.GlobalP2PManager
+	if mgr == nil {
+		w.WriteHeader(410)
+		return
+	}
+	crypto := util.NewHTunnelCrypto(s.Password)
 
+	switch r.Method {
+	case "POST":
+		data, err := io.ReadAll(r.Body)
+		if err != nil || len(data) == 0 {
+			// The data leg never posts an empty body; rejecting it keeps an
+			// unauthenticated probe from creating a passive carrier.
+			w.WriteHeader(410)
+			return
+		}
+		if crypto.IsEnabled() {
+			data, err = crypto.OpenBody(data)
+			if err != nil {
+				w.WriteHeader(410)
+				return
+			}
+		}
+		frames, err := decodeFrameBatch(data)
+		if err != nil {
+			w.WriteHeader(410)
+			return
+		}
+		var writeSeq uint64
+		if v := r.Header.Get(dialer.HeaderContentSeq); v != "" {
+			writeSeq, _ = strconv.ParseUint(v, 10, 64)
+		}
+		if !mgr.MeshLegPush(uint16(seq), writeSeq, frames) {
+			w.WriteHeader(410)
+			return
+		}
+		w.WriteHeader(200)
+
+	case "GET":
+		wait := meshLegDefaultWait
+		if v := r.Header.Get(dialer.HeaderWaitTime); v != "" {
+			if secs, perr := strconv.Atoi(v); perr == nil && secs > 0 {
+				wait = time.Duration(secs) * time.Second
+			}
+		}
+		if wait > meshLegMaxWait {
+			wait = meshLegMaxWait
+		}
+		frames, dispatchSeq, ok := mgr.MeshLegNext(uint16(seq), wait, meshLegGetMaxBytes)
+		if !ok {
+			w.WriteHeader(410)
+			return
+		}
+		if len(frames) == 0 {
+			// Poll timeout: an empty 200 keeps the client GET loop alive.
+			w.WriteHeader(200)
+			return
+		}
+		var buf bytes.Buffer
+		for _, f := range frames {
+			if err := frame.WriteFrame(&buf, f.Type, f.Payload); err != nil {
+				w.WriteHeader(410)
+				return
+			}
+		}
+		body := buf.Bytes()
+		if crypto.IsEnabled() {
+			body = crypto.SealBody(body)
+		}
+		w.Header().Set(dialer.HeaderBatchSeq, strconv.FormatUint(dispatchSeq, 10))
+		w.WriteHeader(200)
+		w.Write(body)
+
+	default:
+		w.WriteHeader(405)
+	}
+}
+
+// decodeFrameBatch parses a concatenated frame stream (zero or more frames).
+func decodeFrameBatch(data []byte) ([]frame.Frame, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	reader := bytes.NewReader(data)
+	var frames []frame.Frame
+	for reader.Len() > 0 {
+		ft, payload, err := frame.ReadFrame(reader)
+		if err != nil {
+			return nil, err
+		}
+		frames = append(frames, frame.Frame{Type: ft, Payload: payload})
+	}
+	return frames, nil
+}
+
+func (s *HTunnelServer) handleConnectionRequest(w http.ResponseWriter, r *http.Request) {
 	encHost := r.Header.Get(dialer.HeaderTargetHost)
 	encPort := r.Header.Get(dialer.HeaderTargetPort)
 	if encHost == "" || encPort == "" {
@@ -585,7 +664,8 @@ func (s *HTunnelServer) handleConnectionPush(w http.ResponseWriter, r *http.Requ
 				case reverse.BindPortControl:
 					go handleControlConnection(revConn, address)
 				case reverse.BindPortP2P:
-					go handleP2PConnection(revConn, address, s.Password)
+					// HTTP BIND base: this link can also serve X-L data legs.
+					go handleP2PConnection(revConn, address, s.Password, true)
 				default:
 					go reverse.HandleReverseConnection(revConn, ch.address)
 				}
@@ -647,12 +727,6 @@ func (s *HTunnelServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	ch := chI.(*htChannel)
-
-	// v0.2.0: mesh mode has simplified heartbeat (no sequence control)
-	if ch.isMesh {
-		s.meshHandleHeartbeat(ch, w, r)
-		return
-	}
 
 	ch.resetReqTimeout(s, id)
 
@@ -792,11 +866,6 @@ func (s *HTunnelServer) handleRead(w http.ResponseWriter, r *http.Request) {
 	ch := chI.(*htChannel)
 	ch.resetReqTimeout(s, id)
 
-	if ch.isMesh {
-		s.meshHandleRead(ch, w, r)
-		return
-	}
-
 	for {
 		ch.mu.Lock()
 		step := contentSeq - ch.readSeq
@@ -870,11 +939,6 @@ func (s *HTunnelServer) handleWrite(w http.ResponseWriter, r *http.Request) {
 	}
 	ch := chI.(*htChannel)
 	ch.resetReqTimeout(s, id)
-
-	if ch.isMesh {
-		s.meshHandleWrite(ch, w, r)
-		return
-	}
 
 	for {
 		ch.mu.Lock()
@@ -1013,9 +1077,6 @@ func (s *HTunnelServer) closeChannel(id int64) {
 	ch.closeOnce.Do(func() {
 		if ch.isUDP {
 			util.LogModuleInfo("htunnel", "[%s] [%s] UDP tunnel closed (%s:%d)", s.Mapping.Name, ch.connID, ch.address, ch.port)
-		}
-		if ch.isMesh {
-			util.LogModuleInfo("htunnel", "[%s] [%s] MESH channel closed", s.Mapping.Name, ch.connID)
 		}
 		close(ch.closed)
 		if ch.udpReplyCond != nil {

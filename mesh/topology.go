@@ -224,6 +224,13 @@ type GossipInfo struct {
 	UDP     bool `json:"udp,omitempty"`
 	UDPPort int  `json:"udpPort,omitempty"`
 
+	// MESH data leg (docs/plans/htunnel-p2p-control-data-planes.md §3.3):
+	// Mesh=true means the sender accepts X-L POST/GET data legs on this link.
+	// Only a BIND-base session advertises it; a WS-base session leaves it
+	// false so the peer keeps data on the WS carrier. Optional: old peers
+	// ignore it, absence reads as false.
+	Mesh bool `json:"mesh,omitempty"`
+
 	// LaneAck in-flight gating (per-link, docs/plans/mesh-control-isolation-
 	// inflight-cap.md §3.2): gossip is the periodic fallback channel — every
 	// declaration/report rides it, urgent threshold events use FrameLaneAck /

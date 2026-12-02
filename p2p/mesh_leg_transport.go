@@ -1,0 +1,746 @@
+package p2p
+
+import (
+	"errors"
+	"io"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"phaethon/frame"
+	"phaethon/util"
+)
+
+// errMeshLegQueueFull marks a passive-side outbound queue that no GET consumer
+// has drained yet. Datagram semantics: the frame is dropped, never blocking.
+var errMeshLegQueueFull = errors.New("mesh leg outbound queue full")
+
+// meshLegTransport overlays an optional MESH data leg on the BIND base
+// (docs/plans/htunnel-p2p-control-data-planes.md §3.2). It mirrors
+// udpLegTransport:
+//   - Send/SendBatch route gossip to the base and mesh data/ping frames to the
+//     leg while it is active; a leg write failure is a drop and a fallback
+//     signal, never a session error.
+//   - Recv merges base and leg inbound, control frames first.
+//   - The active side runs the FSM; the passive side is stateless and only
+//     routes data to the carrier attached by the HTTP handler.
+//
+// The carrier is a plain frame.FrameTransport: Send = toward the peer, Recv =
+// from the peer. The active side gets it from the dialer's X-L POST/GET set;
+// the passive side from the HTTP handler (POST pushes inbound, GET drains
+// outbound).
+type meshLegTransport struct {
+	base   frame.FrameTransport
+	active bool
+	fsm    *meshLegFSM // active side only
+
+	fsmMu sync.Mutex // guards fsm
+
+	carrierMu    sync.Mutex
+	carrier      frame.FrameTransport
+	carrierEpoch uint64
+	openFn       func(seq uint16) (frame.FrameTransport, error)
+	udpActiveFn  func() bool
+
+	ctrlCh chan legRecvResult
+	dataCh chan legRecvResult
+	legCh  chan legRecvResult
+
+	closed    chan struct{}
+	closeOnce sync.Once
+
+	legDrops uint64 // atomic
+	legIn    uint64 // atomic
+	legOut   uint64 // atomic
+
+	// lastReqNano is the last X-L request arrival on the passive side. It
+	// bounds how long a carrier can outlive its client: once the active side
+	// falls back it stops GET/POST, and the passive leg must return to BIND
+	// instead of black-holing frames into an undrained out queue.
+	lastReqNano atomic.Int64
+}
+
+// passiveMeshIdleTimeout must exceed the client's GET long-poll wait (20s)
+// plus slack, so normal polling never trips it. It must also stay well under
+// the session's 60s hard-liveness ceiling: until the carrier is reaped the
+// passive side keeps sending pings/pongs into a dead leg, and the active side
+// would otherwise tear the whole session down.
+const passiveMeshIdleTimeout = 30 * time.Second
+
+func newMeshLegTransport(base frame.FrameTransport, active, enabled bool) *meshLegTransport {
+	t := &meshLegTransport{
+		base:   base,
+		active: active,
+		ctrlCh: make(chan legRecvResult, 16),
+		dataCh: make(chan legRecvResult, 64),
+		legCh:  make(chan legRecvResult, 256),
+		closed: make(chan struct{}),
+	}
+	if active {
+		t.fsm = newMeshLegFSM(enabled, udpLegTimings{})
+	}
+	go t.baseReadLoop()
+	go t.tickLoop()
+	return t
+}
+
+func (t *meshLegTransport) String() string { return "mesh-leg" }
+
+// KernelBacklogLimited: the MESH leg rides an HTTP/TCP carrier, so the peer
+// credit gate follows the base's behaviour.
+func (t *meshLegTransport) KernelBacklogLimited() bool {
+	if kb, ok := t.base.(frame.KernelBacklogLimited); ok {
+		return kb.KernelBacklogLimited()
+	}
+	return false
+}
+
+func (t *meshLegTransport) CarrierRetransStats() (uint64, uint64, bool) {
+	return frame.TransportCarrierStats(t.base)
+}
+
+func (t *meshLegTransport) SetKernelBacklogLimit(n int) bool {
+	if tuner, ok := t.base.(frame.KernelBacklogTuner); ok {
+		return tuner.SetKernelBacklogLimit(n)
+	}
+	return false
+}
+
+// SetDialer installs the active side's X-L request-set factory. seq is the
+// peer's link Seq learned from gossip; no HEAD or token exchange happens here.
+func (t *meshLegTransport) SetDialer(fn func(seq uint16) (frame.FrameTransport, error)) {
+	t.carrierMu.Lock()
+	t.openFn = fn
+	t.carrierMu.Unlock()
+}
+
+// SetCarrier installs a ready carrier (passive side, or tests).
+func (t *meshLegTransport) SetCarrier(c frame.FrameTransport) {
+	t.carrierMu.Lock()
+	old := t.carrier
+	t.carrier = c
+	t.carrierEpoch++
+	t.carrierMu.Unlock()
+	if old != nil && old != c {
+		old.Close()
+	}
+	if c != nil {
+		go t.carrierReadLoop(c)
+	}
+}
+
+// EnsurePassiveCarrier lazily creates the server-side endpoint and returns it
+// so the HTTP handler can push POST bodies and drain GET bodies. Idempotent.
+func (t *meshLegTransport) EnsurePassiveCarrier() *passiveMeshLegCarrier {
+	t.carrierMu.Lock()
+	if c, ok := t.carrier.(*passiveMeshLegCarrier); ok {
+		t.carrierMu.Unlock()
+		t.touch()
+		return c
+	}
+	c := newPassiveMeshLegCarrier()
+	old := t.carrier
+	t.carrier = c
+	t.carrierEpoch++
+	t.carrierMu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+	t.touch()
+	go t.carrierReadLoop(c)
+	return c
+}
+
+// touch records X-L request activity (passive liveness).
+func (t *meshLegTransport) touch() {
+	t.lastReqNano.Store(time.Now().UnixNano())
+}
+
+// reapIdlePassive closes a passive carrier whose client stopped polling, so
+// the data path returns to the BIND base instead of queueing into the void.
+func (t *meshLegTransport) reapIdlePassive(now time.Time) {
+	last := t.lastReqNano.Load()
+	if last == 0 || now.Sub(time.Unix(0, last)) < passiveMeshIdleTimeout {
+		return
+	}
+	t.carrierMu.Lock()
+	c := t.carrier
+	if _, ok := c.(*passiveMeshLegCarrier); !ok {
+		t.carrierMu.Unlock()
+		return
+	}
+	t.carrier = nil
+	t.carrierEpoch++
+	t.lastReqNano.Store(0)
+	t.carrierMu.Unlock()
+	c.Close()
+	util.LogModuleInfo("p2p", "[MESH-LEG] passive idle timeout, fell back to BIND")
+}
+
+// OnPeerGossip feeds the peer's mesh bit and link Seq (active side).
+func (t *meshLegTransport) OnPeerGossip(peerMesh bool, remoteSeq uint16) {
+	if t.fsm == nil {
+		return
+	}
+	t.fsmMu.Lock()
+	acts := t.fsm.OnPeerGossip(time.Now(), peerMesh, remoteSeq)
+	t.fsmMu.Unlock()
+	t.executeActions(acts)
+}
+
+// SetUDPActiveSource installs the UDP leg state poll queried once per tick, so
+// MESH never competes with an active UDP leg.
+func (t *meshLegTransport) SetUDPActiveSource(fn func() bool) {
+	t.carrierMu.Lock()
+	t.udpActiveFn = fn
+	t.carrierMu.Unlock()
+}
+
+// SetUDPActive suppresses the MESH leg while the UDP leg carries data.
+func (t *meshLegTransport) SetUDPActive(udpActive bool) {
+	if t.fsm == nil {
+		return
+	}
+	t.fsmMu.Lock()
+	acts := t.fsm.OnUDPActive(time.Now(), udpActive)
+	t.fsmMu.Unlock()
+	t.executeActions(acts)
+}
+
+// SetEnabled flips whether this base can carry the leg (BIND base = true).
+func (t *meshLegTransport) SetEnabled(enabled bool) {
+	if t.fsm == nil {
+		return
+	}
+	t.fsmMu.Lock()
+	acts := t.fsm.SetEnabled(time.Now(), enabled)
+	t.fsmMu.Unlock()
+	t.executeActions(acts)
+}
+
+// --- send path ---
+
+func (t *meshLegTransport) Send(frameType byte, payload []byte, isControl bool) error {
+	switch frameType {
+	case frame.FrameGossip:
+		return t.base.Send(frameType, payload, isControl)
+	case frame.FrameLinkPing, frame.FrameLinkPong, frame.FrameMeshPacket:
+		if t.routeDataViaMesh() {
+			t.sendLeg(frameType, payload) // leg failures are drops, never session errors
+			return nil
+		}
+	}
+	return t.base.Send(frameType, payload, isControl)
+}
+
+func (t *meshLegTransport) SendBatch(frames []frame.Frame) error {
+	if len(frames) == 0 {
+		return nil
+	}
+	var baseBatch []frame.Frame
+	for _, f := range frames {
+		viaMesh := false
+		switch f.Type {
+		case frame.FrameLinkPing, frame.FrameLinkPong, frame.FrameMeshPacket:
+			viaMesh = t.routeDataViaMesh()
+		}
+		if viaMesh {
+			t.sendLeg(f.Type, f.Payload)
+		} else {
+			baseBatch = append(baseBatch, f)
+		}
+	}
+	if len(baseBatch) > 0 {
+		return t.base.SendBatch(baseBatch)
+	}
+	return nil
+}
+
+func (t *meshLegTransport) sendLeg(frameType byte, payload []byte) {
+	t.carrierMu.Lock()
+	c := t.carrier
+	t.carrierMu.Unlock()
+	if c == nil {
+		return
+	}
+	if err := c.Send(frameType, payload, false); err != nil {
+		atomic.AddUint64(&t.legDrops, 1)
+		util.LogModuleDebug("p2p", "[MESH-LEG] write drop: %v", err)
+		t.feedResult(false)
+		return
+	}
+	atomic.AddUint64(&t.legOut, 1)
+	t.feedResult(true)
+}
+
+func (t *meshLegTransport) routeDataViaMesh() bool {
+	t.carrierMu.Lock()
+	hasCarrier := t.carrier != nil
+	t.carrierMu.Unlock()
+	if !hasCarrier {
+		return false
+	}
+	if !t.active {
+		return true
+	}
+	t.fsmMu.Lock()
+	defer t.fsmMu.Unlock()
+	return t.fsm.RouteDataViaMesh()
+}
+
+func (t *meshLegTransport) feedResult(ok bool) {
+	if t.fsm == nil {
+		return
+	}
+	t.fsmMu.Lock()
+	acts := t.fsm.OnRequestResult(time.Now(), ok)
+	t.fsmMu.Unlock()
+	t.executeActions(acts)
+}
+
+func (t *meshLegTransport) fsmRemoteSeq() uint16 {
+	t.fsmMu.Lock()
+	defer t.fsmMu.Unlock()
+	return t.fsm.RemoteSeq()
+}
+
+// --- carrier lifecycle ---
+
+func (t *meshLegTransport) executeActions(acts []meshLegAction) {
+	for _, a := range acts {
+		switch a {
+		case meshActOpen:
+			t.openCarrier()
+		case meshActClose:
+			t.closeCarrier()
+		}
+	}
+}
+
+func (t *meshLegTransport) openCarrier() {
+	if !t.active {
+		return
+	}
+	t.carrierMu.Lock()
+	if t.carrier != nil || t.openFn == nil {
+		t.carrierMu.Unlock()
+		return
+	}
+	openFn := t.openFn
+	epoch := t.carrierEpoch
+	t.carrierMu.Unlock()
+
+	seq := t.fsmRemoteSeq()
+	if seq == 0 {
+		return
+	}
+	go func() {
+		c, err := openFn(seq)
+		if err != nil {
+			util.LogModuleInfo("p2p", "[MESH-LEG] open seq=%d failed: %v", seq, err)
+			t.feedResult(false)
+			return
+		}
+		t.carrierMu.Lock()
+		if t.carrierEpoch != epoch {
+			t.carrierMu.Unlock()
+			c.Close() // a fallback raced the dial
+			return
+		}
+		t.carrier = c
+		t.carrierMu.Unlock()
+		util.LogModuleInfo("p2p", "[MESH-LEG] active seq=%d", seq)
+		go t.carrierReadLoop(c)
+	}()
+}
+
+func (t *meshLegTransport) closeCarrier() {
+	t.carrierMu.Lock()
+	c := t.carrier
+	t.carrier = nil
+	t.carrierEpoch++
+	t.carrierMu.Unlock()
+	if c != nil {
+		c.Close()
+	}
+}
+
+func (t *meshLegTransport) isCurrentCarrier(c frame.FrameTransport) bool {
+	t.carrierMu.Lock()
+	defer t.carrierMu.Unlock()
+	return t.carrier == c
+}
+
+// --- recv path ---
+
+func (t *meshLegTransport) Recv() (byte, []byte, error) {
+	select {
+	case r := <-t.ctrlCh:
+		return r.frameType, r.payload, r.err
+	default:
+	}
+	select {
+	case r := <-t.ctrlCh:
+		return r.frameType, r.payload, r.err
+	case r := <-t.dataCh:
+		return r.frameType, r.payload, r.err
+	case r := <-t.legCh:
+		return r.frameType, r.payload, r.err
+	case <-t.closed:
+		return 0, nil, io.ErrClosedPipe
+	}
+}
+
+func (t *meshLegTransport) baseReadLoop() {
+	for {
+		ft, payload, err := t.base.Recv()
+		if err != nil {
+			select {
+			case t.ctrlCh <- legRecvResult{err: err}:
+			case <-t.closed:
+			}
+			return
+		}
+		ch := t.dataCh
+		if ft != frame.FrameMeshPacket {
+			ch = t.ctrlCh
+		}
+		select {
+		case ch <- legRecvResult{frameType: ft, payload: payload}:
+		case <-t.closed:
+			return
+		}
+	}
+}
+
+func (t *meshLegTransport) carrierReadLoop(c frame.FrameTransport) {
+	for {
+		ft, payload, err := c.Recv()
+		if err != nil {
+			if t.isCurrentCarrier(c) {
+				t.feedResult(false)
+			}
+			return
+		}
+		atomic.AddUint64(&t.legIn, 1)
+		t.feedResult(true)
+		ch := t.legCh
+		if ft != frame.FrameMeshPacket && ft != frame.FrameLinkPing && ft != frame.FrameLinkPong {
+			ch = t.ctrlCh
+		}
+		pkt := make([]byte, len(payload))
+		copy(pkt, payload)
+		select {
+		case ch <- legRecvResult{frameType: ft, payload: pkt}:
+		case <-t.closed:
+			return
+		default:
+			atomic.AddUint64(&t.legDrops, 1)
+		}
+	}
+}
+
+// tickLoop drives the active-side FSM timers (K reflux, R retry) and the
+// passive-side idle reaper.
+func (t *meshLegTransport) tickLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-t.closed:
+			return
+		case now := <-ticker.C:
+			if t.fsm == nil {
+				t.reapIdlePassive(now)
+				continue
+			}
+			t.carrierMu.Lock()
+			udpFn := t.udpActiveFn
+			t.carrierMu.Unlock()
+			if udpFn != nil {
+				t.SetUDPActive(udpFn())
+			}
+			t.fsmMu.Lock()
+			acts := t.fsm.Tick(now)
+			t.fsmMu.Unlock()
+			t.executeActions(acts)
+		}
+	}
+}
+
+// --- introspection ---
+
+// transportForm returns the admin badge: "mesh" while the leg carries traffic,
+// "tcp" when it exists but has fallen back.
+func (t *meshLegTransport) transportForm() string {
+	if t.routeDataViaMesh() {
+		return "mesh"
+	}
+	return "tcp"
+}
+
+// LegPhase returns the FSM phase for admin diagnostics (passive has none).
+func (t *meshLegTransport) LegPhase() string {
+	if t.fsm == nil {
+		return "passive"
+	}
+	t.fsmMu.Lock()
+	defer t.fsmMu.Unlock()
+	return t.fsm.Phase().String()
+}
+
+// LegSeq returns the peer Seq this leg is addressed to.
+func (t *meshLegTransport) LegSeq() uint16 {
+	if t.fsm == nil {
+		return 0
+	}
+	return t.fsmRemoteSeq()
+}
+
+func (t *meshLegTransport) LegCounters() (uint64, uint64, uint64) {
+	return atomic.LoadUint64(&t.legIn), atomic.LoadUint64(&t.legOut), atomic.LoadUint64(&t.legDrops)
+}
+
+func (t *meshLegTransport) LegDrops() uint64 { return atomic.LoadUint64(&t.legDrops) }
+
+func (t *meshLegTransport) Close() error {
+	t.closeOnce.Do(func() {
+		close(t.closed)
+		t.base.Close()
+		t.closeCarrier()
+	})
+	return nil
+}
+
+// passiveMeshLegCarrier is the server-side MESH leg endpoint. The HTTP handler
+// pushes POST bodies via PushBatch and drains GET bodies from Outbound.
+// Send/Recv implement frame.FrameTransport so meshLegTransport can wrap it
+// like any other leg.
+//
+// POSTs arrive concurrently and can overtake each other on the wire, so each
+// batch carries the client's write sequence (X-S). A single delivery goroutine
+// restores write order; the inner TCP treats a reordered batch as loss, which
+// is why this is not optional.
+type passiveMeshLegCarrier struct {
+	in     chan legRecvResult
+	out    chan frame.Frame
+	closed chan struct{}
+	once   sync.Once
+
+	postMu      sync.Mutex
+	postNext    uint64
+	postPending map[uint64][]frame.Frame
+	postBytes   int
+	postGapAt   time.Time
+	postWake    chan struct{}
+
+	// dispatchSeq numbers GET batches at dequeue time so concurrent GET loops
+	// can restore production order with X-B.
+	dispatchSeq uint64 // atomic
+}
+
+const (
+	// meshLegPostGap jumps over a missing POST sequence after this long; the
+	// inner TCP retransmits what was actually lost.
+	meshLegPostGap = 2 * time.Second
+	// meshLegPostMaxBytes caps the reorder buffer.
+	meshLegPostMaxBytes = 16 << 20
+)
+
+func newPassiveMeshLegCarrier() *passiveMeshLegCarrier {
+	c := &passiveMeshLegCarrier{
+		in:          make(chan legRecvResult, 256),
+		out:         make(chan frame.Frame, 256),
+		closed:      make(chan struct{}),
+		postNext:    1,
+		postPending: make(map[uint64][]frame.Frame),
+		postWake:    make(chan struct{}, 1),
+	}
+	go c.postDeliveryLoop()
+	return c
+}
+
+// Send enqueues a frame for the peer; the GET handler drains it. Never blocks.
+func (c *passiveMeshLegCarrier) Send(frameType byte, payload []byte, isControl bool) error {
+	pkt := make([]byte, len(payload))
+	copy(pkt, payload)
+	select {
+	case c.out <- frame.Frame{Type: frameType, Payload: pkt, Control: isControl}:
+		return nil
+	case <-c.closed:
+		return io.ErrClosedPipe
+	default:
+		return errMeshLegQueueFull
+	}
+}
+
+func (c *passiveMeshLegCarrier) SendBatch(frames []frame.Frame) error {
+	for _, f := range frames {
+		if err := c.Send(f.Type, f.Payload, f.Control); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Recv returns frames POSTed by the peer.
+func (c *passiveMeshLegCarrier) Recv() (byte, []byte, error) {
+	select {
+	case r := <-c.in:
+		return r.frameType, r.payload, r.err
+	case <-c.closed:
+		return 0, nil, io.ErrClosedPipe
+	}
+}
+
+// PushInbound hands one POST body frame to the session read path out of order.
+func (c *passiveMeshLegCarrier) PushInbound(frameType byte, payload []byte) error {
+	pkt := make([]byte, len(payload))
+	copy(pkt, payload)
+	return c.push(legRecvResult{frameType: frameType, payload: pkt})
+}
+
+// PushBatch hands one POST body (already parsed into frames) to the session in
+// client write order. seq is the X-S write sequence; 0 means unordered.
+func (c *passiveMeshLegCarrier) PushBatch(seq uint64, frames []frame.Frame) error {
+	if seq == 0 {
+		for _, f := range frames {
+			if err := c.PushInbound(f.Type, f.Payload); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	chunk := make([]frame.Frame, 0, len(frames))
+	for _, f := range frames {
+		pkt := make([]byte, len(f.Payload))
+		copy(pkt, f.Payload)
+		chunk = append(chunk, frame.Frame{Type: f.Type, Payload: pkt, Control: f.Control})
+	}
+	c.postMu.Lock()
+	if seq >= c.postNext {
+		if _, dup := c.postPending[seq]; !dup {
+			c.postPending[seq] = chunk
+			for _, f := range chunk {
+				c.postBytes += 3 + len(f.Payload)
+			}
+		}
+	}
+	c.postMu.Unlock()
+	select {
+	case c.postWake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (c *passiveMeshLegCarrier) push(r legRecvResult) error {
+	select {
+	case c.in <- r:
+		return nil
+	case <-c.closed:
+		return io.ErrClosedPipe
+	default:
+		return errMeshLegQueueFull
+	}
+}
+
+// postDeliveryLoop is the only consumer that moves ordered POST batches into
+// in. A ticker enforces the gap timeout even when no further POST arrives.
+func (c *passiveMeshLegCarrier) postDeliveryLoop() {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.closed:
+			return
+		case <-c.postWake:
+		case <-ticker.C:
+		}
+		c.skipStalePostGap()
+		for {
+			c.postMu.Lock()
+			batch, ok := c.postPending[c.postNext]
+			if ok {
+				delete(c.postPending, c.postNext)
+				c.postNext++
+				for _, f := range batch {
+					c.postBytes -= 3 + len(f.Payload)
+				}
+				c.postGapAt = time.Time{}
+			}
+			c.postMu.Unlock()
+			if !ok {
+				break
+			}
+			for _, f := range batch {
+				if err := c.push(legRecvResult{frameType: f.Type, payload: f.Payload}); err != nil {
+					if err == io.ErrClosedPipe {
+						return
+					}
+					// in is full: the session is slower than the wire. Block
+					// until it drains rather than dropping the batch.
+					select {
+					case c.in <- legRecvResult{frameType: f.Type, payload: f.Payload}:
+					case <-c.closed:
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+// skipStalePostGap jumps over a missing sequence after the gap timeout (or
+// when the reorder buffer exceeds its byte cap).
+func (c *passiveMeshLegCarrier) skipStalePostGap() {
+	c.postMu.Lock()
+	defer c.postMu.Unlock()
+	if len(c.postPending) == 0 {
+		c.postGapAt = time.Time{}
+		return
+	}
+	now := time.Now()
+	if c.postGapAt.IsZero() {
+		c.postGapAt = now
+		return
+	}
+	if now.Sub(c.postGapAt) < meshLegPostGap && c.postBytes <= meshLegPostMaxBytes {
+		return
+	}
+	var min uint64
+	first := true
+	for s := range c.postPending {
+		if first || s < min {
+			min = s
+			first = false
+		}
+	}
+	if first || min <= c.postNext {
+		return
+	}
+	for s, chunk := range c.postPending {
+		if s < min {
+			for _, f := range chunk {
+				c.postBytes -= 3 + len(f.Payload)
+			}
+			delete(c.postPending, s)
+		}
+	}
+	c.postNext = min
+	c.postGapAt = time.Time{}
+}
+
+// Outbound is the GET handler's frame source.
+func (c *passiveMeshLegCarrier) Outbound() <-chan frame.Frame { return c.out }
+
+// nextDispatchSeq numbers one dequeue batch. Atomic: GET handlers run
+// concurrently, and the value assigned at dequeue time is production order.
+func (c *passiveMeshLegCarrier) nextDispatchSeq() uint64 {
+	return atomic.AddUint64(&c.dispatchSeq, 1)
+}
+
+func (c *passiveMeshLegCarrier) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}

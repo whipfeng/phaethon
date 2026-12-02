@@ -1,36 +1,41 @@
-# h_tunnel P2P 控制面 / 数据面分离（BIND 控制 + MESH 数据）
+# h_tunnel P2P 控制面 / 数据面分离（BIND 控制 + MESH 数据腿）
 
 | | |
 |---|---|
-| 版本 | v1.0 |
-| 状态 | 已定稿，实施中 |
+| 版本 | v2.3 |
+| 状态 | 已评审修订（seq 直接寻址，无通道建立），待实施 |
 | 日期 | 2026-12-02 |
-| 关联 | `docs/plans/htunnel_p2p_direct_mode.md`（MESH 直发通道起源，v2 开关特例在此被取代）；`docs/plans/mesh-multilink-stripe-design.md`（stripe 多腿与 StripeAttach 协商）；`docs/plans/p2p_udp_transport_design.md`（UDP 腿） |
+| 关联 | `docs/plans/p2p_udp_transport_design.md`（UDP 腿协商范式）；`docs/plans/htunnel_p2p_direct_mode.md`（MESH 通道起源）；`docs/plans/mesh-multilink-stripe-design.md`（StripeAttach / lanes） |
+
+## 0. 修订记录
+
+- **v2.4（2026-12-02，用户校正）**：状态机只属于主动端。被动端**没有相位、没有状态机、没有记账**：BIND base 恒宣告 `mesh:true`（等同已有的 `meshCapable` 静态位），收到匹配 `p.Seq` 的 `X-L` 就投递。删掉 v2.3 草案里的 `advertising` 相位、`OnInboundRequest`、"首个请求→active" 记账，以及 `StartAdvertise/StopAdvertise` 动作。主动端只保留 `none → active → backoff` 的最小迁移（`mesh:true` + 非零 `RemoteSeq` + base=BIND + UDP 未活跃才开；失败/K 回落；R 重试）。
+- **v2.3（2026-12-02，用户校正）**：数据腿**没有"通道建立"这一步**。数据腿直接用被动端 `Seq` 作为地址：POST/GET 带 `X-L: Seq`，服务端按 `p.Seq` 命中并投递帧。不新造 token、不分配/登记、无额外握手头。`mesh:true` 只作"我能收数据腿"的意愿位。
+- v2.2（2026-12-02，已否决）：把 `meshLeg` 当"端口"单独分配/释放。多余——MESH 没有 kernel socket 要预留，`Seq` 已经是双方都认识的每链路号。
+- v2.1（2026-12-02，已否决）：借用链路 `Seq` 但保留了额外的"通道建立"步骤（HEAD 协商）。拥抱了不该有的建立步骤。
+- v2.0（2026-12-02，已否决）：`meshData` 布尔 + 主动端盲拨 + `FrameStripeAttach(stripeID=0)` 认亲。把 stripe 概念带进了本应模仿 UDP 的腿。
+- v1.0（2026-12-02，已否决）：把 MESH 当作 stripe lane 动态加腿。
 
 ## 一、决策来源（用户拍板，2026-12-02）
 
-1. **WS 可用路径完全不动**：WS 持久帧传输仍是单通道承载控制+数据。本次只改 WS 不可用时的形态。
-2. **WS 不可用时按角色拆两个面**（不是"双流"）：
-   - **BIND 面 = 控制面**：控制帧固定走它；本身可以有多条 BIND 腿。数据面能力不够时，数据帧可临时借 BIND 腿溢流。
-   - **MESH 面 = 数据面**：承载数据帧，**ping 帧计入数据**。可以建多条 MESH 腿，按负载经 BIND 控制面协商增减。
-   - **MESH 面不可用 → 回落**：控制+数据都由 BIND 面承载。
-3. **v1/v2 语义上移**：不再表示"P2P 用 MESH 还是 BIND 握手"，而是和其他代理一致——只表示**代理本身走 mesh 网络还是走 OS 出网**。是否成为 mesh 节点由 **p2p 开关**决定，与 v1/v2 无关（`IsV2()` 本身就要求 `IsP2P()`，`config/config.go:164-172`）。
-4. **抽象统一、继承多态**：BIND ≈ TCP 腿，MESH ≈ UDP 腿。没有 UDP 腿时 TCP 自己 stripe/lane 多条；有 UDP 腿时数据走 UDP 腿。不得在 h_tunnel 分支里硬编码"MESH 还是 BIND"。
+1. **WS 可用路径完全不动**：WS 持久帧传输仍是单通道承载控制+数据。
+2. **WS 不可用时按角色拆两个面**：
+   - **BIND 面 = 控制面**：控制帧、gossip、StripeAttach 固定走它；数据面能力不够时数据可借它溢流。
+   - **MESH 面 = 数据腿**：只承载数据帧，**ping 帧计入数据路径**。
+   - **MESH 不可用 → 回落 BIND**：整条会话不失败。
+3. **v1/v2 语义上移**：只表示"业务数据走 mesh 网络还是代理服务器本机 OS 出网"，与 P2P 链路形态无关。是否成为 mesh 节点由 **p2p 开关**决定。
+4. **MESH 腿是单条数据腿，不是 stripe lane**：不得让 stripe 控制器批量添加多条 MESH 腿，也不得把 MESH 和 BIND 腿混在同一个 lane 池里按流 hash 分摊。
+5. **协商形状与 UDP 腿同构**：per-link gossip 通告（意愿位 + `Seq`）+ 主动端最小状态机（开/失败回退/R 退避重试）。被动端无状态机：宣告与收帧都是静态行为。
+6. **地址就是被动端的 `Seq`**：UDP 用被动端绑的端口 `P`，MESH 用被动端该链路的 `Seq`（已在每轮 gossip 的 `Seq` 字段里）。主动端写进请求头 `X-L`，服务端按 `p.Seq` 命中。**没有独立的"通道建立"步骤**。
+7. **不引入 stripe/lane/Attach 语义**：数据腿只在 HTTP 头里声明归属，帧就是普通 `FrameMeshPacket`/`FrameLinkPing`，不是 Attach 帧。
+8. **完全复用现有帧协议**：不新增帧类型、不升协议版本；新增的只是 gossip 的 `mesh` 布尔位和 HTTP 头 `X-L`。
 
-## 二、现状与问题
+## 二、为什么不是 stripe lane（v1.0 否决原因）
 
-现状（WS 不可用时的 P2P 握手，`dialer/htunnel_carrier.go:90-99`）：
-
-| 条件 | 形态 | 问题 |
-|---|---|---|
-| `v2=true` | 只建 MESH 直发通道（`dialP2PDirect`，HEAD `//0` + POST/GET 池） | 控制帧与数据帧混跑一个池；没有 BIND 控制面；`p2p.go:2094-2099` 又把它排除出 stripe，动态加腿完全失效 |
-| `v2=false` | 只建 v1 BIND 流（三次 HEAD，`PORT=P2P`），包成 `frame.NewStreamTransport` | 数据帧只能在一个有序流上排队；无数据腿可用 |
-
-由此产生三个结构性毛病：
-
-1. **v2 身兼两职**：既决定"数据出网走 mesh 还是 OS"（`dialer/dialer.go:366` `meshAwareDialer`），又兼职"P2P 建不建 MESH 流"（`htunnel_carrier.go:91`）。用户明确要求拆开。
-2. **ht 被排除在 stripe 之外**（`p2p.go:2099`），导致 ht 会话无法按负载加腿，控制帧也拿不到 stripe 的控制优先队列。
-3. **无数据面降级**：MESH 作为 base 失败时整条会话失败，只能等重连循环；没有"数据回落 BIND"的路径。
+- stripe lane 的语义是"同一会话可加 N 条**同质**腿，按流 hash 分摊，腿间允许乱序"。它解决的是 BIND/WS 这类可并行多开的流。
+- MESH 是一条**数据面替换腿**（和 UDP 腿一样）：激活时数据整体走它，未激活时数据继续走 stripe(BIND)。它不是和 BIND 腿并列分摊。
+- 塞进 lane 的后果：① 多条 MESH 腿 = 多个 HTTP 请求集 + 多份 P2P 队列，纯放大；② 与 UDP 腿的 `udpActive` 抑制门语义冲突；③ 无法表达 "UDP > MESH > BIND" 的清晰优先级。
+- 正确形状：MESH 是会话 transport 栈里的一个**可选承载层**，和 `udpLegTransport` 平级。
 
 ## 三、目标架构
 
@@ -40,33 +45,79 @@
 Peer ── WSTransport（控制 + 数据，单通道）
 ```
 
-### 3.2 WS 不可用（本次改动）
+### 3.2 WS 不可用
 
 ```
-Peer ── stripeTransport
-          ├─ primary/base : BIND 流（控制帧；无数据腿时的数据帧；数据溢流）
-          └─ data lanes   : MESH ×N（按需加腿，经 BIND 协商）
-                            └─ MESH 拨号失败时，该腿退化为 BIND ×N
+peer.transport
+  └─ udpLegTransport        UDP 数据腿：Active 时数据全走 UDP，并抑制 MESH
+       └─ meshLegTransport  MESH 数据腿：按被动端 Seq 寻址；Active 时数据全走 MESH
+            └─ stripeTransport  BIND 控制面 / 无数据腿时的数据面（lanes）
 ```
 
-- **控制帧**：`Send(..., isControl=true)` → 固定 primary BIND（stripe 现有语义，`p2p/stripe_transport.go:837-839`）。
-- **数据帧**：
-  - 有数据腿且帧可切分 → 走数据腿（`stripe_transport.go:840-845`）；
-  - 无数据腿 / 不可切分 → 走 primary BIND（`stripe_transport.go:841-843`），即"临时借 BIND 溢流"。
-- **加腿协商**：复用 `FrameStripeAttach`（`frame/frame.go:31`）+ `stripeTransport` 动态控制器（`p2p/stripe_transport.go:1415-1515`）。新腿拨通后先在腿上发 `FrameStripeAttach(nodeID, seq, stripeID)`，被动端 `HandleP2PTransport` 首帧识别并 attach 到既有会话（`p2p/p2p.go:1630-1654`、`p2p/p2p.go:1811-1839`）。**这就是"在 BIND 流中协商"的现成实现，不需要新帧类型、不需要协议版本升级。**
-- **多腿**：`stripeMaxLanes` 内按负载增减；MESH 腿和 BIND 腿都是同一 `attachLane` 路径，区别只在拨号器。
-- **回落**：某一数据腿拨号失败（含 MESH 不可用）时，该次加腿退化为 BIND 腿；若一条腿都加不上，数据继续走 primary BIND。整条会话不失败。
+- 控制帧、gossip、`FrameStripeAttach` 恒走 BIND（stripe 现有控制优先队列）。
+- MESH 腿只承载 `FrameMeshPacket` 与链路探测 `FrameLinkPing/Pong`。
+- 数据路由优先级：**UDP(Active) → MESH(Active) → stripe(BIND base/lanes)**。
+- 站点**对称**：主动端、被动端都包 `meshLegTransport`；被动端不主动发请求，只按 `X-L` 接收 POST/GET。
 
-### 3.3 与现有原语的映射（不新造抽象）
+### 3.3 与 UDP 腿的同构对照
 
-| 目标概念 | 现有原语 |
-|---|---|
-| 控制面多腿 | stripe primary（BIND）+ 控制优先队列 |
-| 数据面多腿 | stripe `lanes`（MESH 或 BIND） |
-| 腿协商 | `FrameStripeAttach` over primary（BIND） |
-| 数据腿选择 | `stripeTransport.Send`：控制→primary，数据→lanes |
-| 数据腿拨号 | 新增可选接口 `P2PDataLaneDialer`（dialer 包），ht 实现选择 MESH 或 BIND |
-| UDP 腿优先级 | `udpActive` 时控制器停止加腿（现有语义，`stripe_transport.go:1453-1457`） |
+| 维度 | UDP 腿 | MESH 腿 |
+|---|---|---|
+| 心意/能力位 | `udp:true` | `mesh:true` |
+| 地址（"端口"） | 被动端绑的端口 `P` | 被动端该链路的 `Seq`（gossip 已有） |
+| 主动端寻址 | 往 `peerIP:P` 发 datagram | POST/GET 带 `X-L: RemoteSeq` |
+| 服务端命中 | 按目的端口 | 按 `p.Seq == X-L` |
+| 建链步骤 | 无（端口在即可发） | 无（首个 POST/GET 直接带帧，无 HEAD/`X-I`） |
+| 被动端状态 | 无（端口在即收） | 无（BIND base 恒宣告 `mesh:true`；`X-L` 命中即投递） |
+| 可用判据 | 首个回包 | 首个 POST/GET 成功 |
+| 回退判据 | K=10s 无回流 | 请求持续失败/超时 |
+| 重试 | R=60s 后重绑新端口 | R=60s 后重试（同一 `Seq`） |
+| 优先级 | 最高 | UDP 活跃时不使用 |
+| 帧协议 | 复用现有 | 复用现有；**不使用 StripeAttach** |
+
+> 关键点：UDP 的"端口"是可达地址；MESH 的"端口"就是被动端链路 `Seq`。两者都不需要额外的握手——存在即可发送。差别只在承载：UDP 是无连接 datagram，MESH 是 HTTP 请求体（POST 上行 / 长轮询 GET 下行）。`mesh:true` 只回答"我能不能收这条数据腿"，不参与寻址。**状态机只在主动端**：被动端宣告与收帧都是静态行为，没有 `advertising`/`active` 相位，也不记录"首个请求"。
+
+### 3.4 交互时序（WS 不可用）
+
+```
+A(active/dialer)                          B(passive / htunnel server)
+  │ BIND 控制会话已建                       │
+  │ gossip {mesh:true, seq:S}               │  seq 每轮 gossip 本来就带
+  │◄───────────────────────────────────────│
+  │ A 记 RemoteSeq=S                        │
+  │                                         │
+  │ POST  X-L:S  body=数据帧                 │ A 按 p.Seq==S 命中链路
+  │────────────────────────────────────────►│ → PushBatch 进该链路 MESH 腿
+  │ GET   X-L:S                             │
+  │◄────────────────────────────────────────│ ← 从 MESH 腿 Outbound 取帧
+  │                                         │
+  │ 首个 POST/GET 成功 → 主动端 Active       │ 双向数据走请求体
+  │ FrameMeshPacket ═══════════════════════►│
+  │◄═══════════════════════════ FrameMesh.. │
+  │                                         │
+  │ 请求持续失败/超时 → 停用，数据回 BIND     │
+  │ R 后重试（仍用 X-L:S）                    │
+```
+
+### 3.5 请求路由（按 `X-L` 命中，不分配通道）
+
+- HTTP 处理器分支：请求带 `X-L` → 不做普通目标拨号、不分配通道；直接按 `X-L` 在 `m.peers` 里找 `p.Seq == X-L` 的链路，把 POST 解出的帧投进该链路的 MESH 腿入队，把 GET 长轮询挂到该链路的出队。
+- POST 乱序用现有 `X-S` 内容序号 + 服务端 `postNext/postPending` 重排，**按链路（`Seq`）维护**，不引入新机制。
+- 命中不到 `p.Seq`（链路已不存在）→ `410`；主动端停用该腿、数据回 BIND，R 后重试。
+- MESH 只有 `X-L` 一个入口：没有 `X-L` 的请求按普通 HTTP 请求处理，不进入任何 MESH 分支，也没有其它 MESH 入口或兼容路径。
+- 安全边界：`X-L` 只是链路号（等价于 UDP 端口），可达性由登录取证（BIND 会话已认证）和 htunnel 端点密码决定；不因知道 `Seq` 就获得额外权限。
+
+### 3.6 启用条件
+
+- 主动端同时满足：base=BIND、看到 `mesh:true`、`RemoteSeq` 非零、活跃 UDP 腿不存在；缺一即数据走 BIND。
+- `mesh` 是普通 JSON 可选字段，缺省读 `false`；**不升协议版本**。
+- 被动端只在请求带 `X-L` 且能命中 `p.Seq` 时投递，其余请求不进 MESH 路径。
+
+### 3.7 边界与前提
+
+- **直连前提**：MESH 腿由 dialer 所连的 htunnel 端点**本地终止**。只有"proxy 端点 = 对端本机"时才是真 P2P；经第三方 relay 时 `X-L` 命中不到链路即 `410` 自动回落 BIND，不额外探测。
+- **MTU**：MESH 走 HTTP/TCP，不存在帧级 IP 分片问题；链路预算沿用 BIND 会话的声明值与 confirmed PMTU（`GetLegMTU` / `GetConfirmedPMTU`），MESH 腿不单独声明或探测 MTU。
+- **保序**：与 UDP 腿相同的"只在失效时切换承载，不按帧切换"。跨承载瞬间的在途帧可能乱序，由内层 TCP 恢复；MESH 请求体自身由 POST 序号 + 单 GET 流保序。
 
 ## 四、v1 / v2 语义（目标）
 
@@ -77,60 +128,39 @@ Peer ── stripeTransport
 | P2P 链路形态 | BIND 控制 + MESH 数据腿（WS 可用时仍是单 WS） | 同左，**与 v1 完全相同** |
 | 代码落点 | `dialer/dialer.go:366-369` 选 `meshAwareDialer` | 同左 |
 
-结论：**v2 只回答"数据从哪出去"，不回答"P2P 链路长什么样"**。`dialHTP2PHTTP` 里的 `p.IsP2P() && p.V2` 分支删除。
+结论：**v2 只回答"数据从哪出去"，不回答"P2P 链路长什么样"**。
 
 ## 五、实施切片
 
-### 切片 1：base 恒为 BIND（dialer）
-
-- `dialHTP2PHTTP` 删除 `p.IsP2P() && p.V2 → dialHTunnelMeshDirect` 分支，恒走 v1 BIND 流包 `frame.NewStreamTransport`。
-- `dialHTunnelMeshDirect` 保留，降级为"数据腿拨号器"。
-- 记录每个代理 P2P base 的实际载体（WS / BIND），供数据腿选择使用；未知默认按 WS 处理，保证老行为。
-
-### 切片 2：数据腿拨号多态（dialer）
-
-- 新增 `P2PDataLaneDialer` 可选接口：`DialP2PDataLane() (frame.FrameTransport, error)`。
-- `HTunnelDialer` 实现：
-  - base 是 WS → 返回 `DialP2P()`（新 WS 腿，WS 路径零变化）；
-  - base 是 BIND → 先 `dialP2PDirect()`（MESH 腿）；失败则 `dialHTP2PHTTP()`（BIND 腿）。
-- `meshAwareDialer` 透传该接口，v2 代理同样适用。
-- 不实现该接口的代理类型（trojan/socks5 等）由调用方回退 `DialP2P()`，行为不变。
-
-### 切片 3：stripe 统一接线（p2p）
-
-- 删除 `p2p.go:2099` 的 `htPool` 特例与 `!htPool || streamCarrier` 守卫：主动端会话一律包 `stripeTransport`。
-- `dialStripeLane` 优先调用 `P2PDataLaneDialer.DialP2PDataLane()`，未实现或失败则回退 `DialP2P()`。
-- 被动端不变（无 `dialLane`，不加腿）。
-
-### 切片 4：测试与验证
-
-- 单测：
-  - base 载体记录/默认值；
-  - `dialStripeLane` 优先使用数据腿拨号器、失败回退 base 拨号器；
-  - 现有 `stripe_transport_test.go`、`htunnel_*_test.go` 全绿。
-- 实验环境（mb / qg / qgw / vm）：`PHAETHON_HT_WS=0` 下分别用 v1/v2 代理建 P2P，检查：
-  - 控制帧只走 BIND（stripe 控制队列计数）；
-  - 有流量时出现 `[STRIPE] add lane` 且腿为 MESH；
-  - 人为阻断 MESH（如服务端不支持 / HEAD 失败）时出现 BIND 腿，数据不断流；
-  - 吞吐与 MTU 相关指标不回退。
+1. **回退 v1.0/v2.0 的接线**：`dialStripeLane` 恒用 `DialP2P()`；删除 `P2PDataLaneDialer` / `htP2PBaseState` 及其测试；`HandleP2PTransport` 不新增 `stripeID=0` 分支。
+2. **gossip 意愿位**：`mesh.GossipInfo.Mesh bool`；在 mesh 单一 gossip 构建路径与 `GossipFields` 并列注入。被动端在其 MESH 腿可接收时返回 `true`；主动端不需要宣告。p2p `handleGossip` 记录对端 `Mesh` 意愿并驱动本链路 MESH FSM。
+3. **`meshLegFSM`（仅主动端，薄）**：`none → active → backoff`。`none → active` 条件：base=BIND（`enabled`）+ 看到 `mesh:true` + 非零 `RemoteSeq` + UDP 未活跃；失败或 K=10s 无回流 → `backoff`（数据回 BIND），R=60s 后重试（仍用同一 `Seq`）。被动端**不建状态机**：`mesh:true` 由 BIND base 静态宣告，`X-L` 命中即投递。无分配/释放动作，timings 复用 `defaultUDPLegTimings`。单测锁定迁移。
+4. **`meshLegTransport`**：主动/被动对称；`Send` 按 UDP > MESH > BIND 路由（gossip/控制恒走 base，`FrameMeshPacket` 与 `FrameLinkPing/Pong` 在 Active 走 MESH）；`Recv` 合并 base + 腿（控制优先）；被动侧提供"按 `Seq` 投递入队/出队"的接口供 HTTP 层调用；`transportForm()="mesh"`。单测锁定路由/合并/回退。
+5. **服务端路由**：HTTP 处理器在请求带 `X-L` 时分支——按 `p.Seq == X-L` 命中原有链路；POST 帧投进该链路 MESH 入队（`X-S` 按链路重排），GET 挂到该链路出队；命中不到回 `410`。**不分配 `htChannel`、不调 `handleP2PTransport`**。不带 `X-L` 的请求不进 MESH 分支。新增 `X-L` 头常量，无帧协议改动。
+6. **会话接线**：栈改为 `udp(mesh(stripe))`；stripe 的 `udpActive` 门泛化为 `dataLegActive`（UDP 或 MESH 活跃时抑制加腿）；MESH FSM 每 tick 轮询 `udpActive`，UDP 激活时停用 MESH、数据回 BIND。`peer` 同时持有 `leg`（UDP）与 `meshLeg`（MESH）供 gossip 注入与 admin。
+7. **dialer**：新增 `P2PMeshLegDialer { DialP2PMeshLeg(seq uint16) (frame.FrameTransport, error) }`；`HTunnelDialer` 在 base 为 BIND 时构造"直接带 `X-L: seq` 的 POST/GET 传输"（**不发 HEAD**），base 为 WS 时返回错误表示不支持；`meshAwareDialer` 透传；p2p 层只从 FSM 拿 `RemoteSeq` 启用。
+8. **验证**：编译 + 定向单测 + 四节点（mb/qg/qgw/vm）小范围验证；**不部署现网**。
 
 ## 六、兼容性与降级
 
-- **旧服务端不支持 MESH**：`dialP2PDirect` 失败 → 本次加腿落 BIND；会话正常。
-- **WS 可用**：`DialP2PDataLane` 走 WS 腿；与现状一致。
-- **无 stripe 能力的老对端**：`dialStripeLane` 的前置检查直接拒绝加腿（`p2p.go:1814-1817`），数据走 primary BIND，与现状 v1 一致。
-- **协议**：不新增帧类型、不改握手、不升版本。
-- **回滚**：二进制回滚即可；v2 代理在新版本下的 base 从 MESH 变为 BIND+MESH 腿，属预期语义修正。
+- 对端不通告 `mesh`（含旧版本）：主动端不启用 MESH，数据走 BIND，会话正常。
+- WS 可用：`DialP2PDataLane` 已删除；WS 会话的数据 lanes 仍由 `DialP2P()` 提供，行为与改动前一致。
+- 无 stripe 能力的老对端：加腿前置检查拒绝；MESH 也不会启用；数据走 primary BIND。
+- 协议：不新增帧类型、不改握手、不升版本。
+- 回滚：二进制回滚即可。
 
 ## 七、观测
 
-- 日志：沿用 `[HT-WS]`、`[STRIPE] add lane stripeID=...`、`[STRIPE] diag lanes=...`；数据腿失败新增一条 warn（`mesh data lane unavailable, falling back to bind lane`）。
-- 控制台：`HTCarrierLabel` 现有 `WS / HTTP (WS 回退) / HTTP` 不变；后续可按需追加"数据腿"信息，本次不做。
-- 指标：`stripe` 的 lane 数、gauge、控制队列深度现有诊断已覆盖。
+- 日志：`[MESH-LEG]` 前缀（enable/active/fallback/backoff）；gossip 日志可见 `mesh`。
+- 控制台：`Peer.Transport` 增加 `mesh` 形态；`HTCarrierLabel` 的 `WS / HTTP (WS 回退) / HTTP` 不变。
+- 计数器：MESH 腿的 in/out/drops 与请求失败次数（无 oversize：HTTP 载体不存在 IP 分片记账）。
 
 ## 八、明确不做
 
 - 不改 WS 路径。
 - 不改 v1/v2 的数据出网实现（`meshAwareDialer` 不动）。
-- 不为 MESH 数据腿新增独立帧类型或独立会话；一切复用 StripeAttach。
-- 不动被动端的加腿能力（被动端始终由主动端协商加腿）。
+- 不新增帧类型 / 不升版本 / 不做逐跳分片重组。
+- 不做 MESH 多腿（单条数据腿）。
+- 不让控制帧、gossip、StripeAttach 走 MESH 腿。
+- 不为 MESH 腿单独做 MTU 声明或 PMTU 探测。
+- 不为 MESH 腿做"通道建立"（无 HEAD、无 `X-I`、无独立会话）。

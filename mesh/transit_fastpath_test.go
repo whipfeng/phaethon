@@ -101,7 +101,13 @@ func TestTransitFastPathFallsBack(t *testing.T) {
 }
 
 func TestTransitFastPathMTUGate(t *testing.T) {
+	// 2026-12-02 语义修正：门按【下一跳 LinkNIC 的 LegMTU】约束（UDP 腿数据报
+	// 限制），TCP 隧道未声明（LegMTU=0）不限——路径级 PathMTU 基线填充曾让
+	// TCP 隧道转发也触发 netstack 分片回退，bulk 吞吐崩塌（edge-c 事故）。
 	sender := &fakePeerSender{}
+	jfSubnet := &net.IPNet{IP: net.ParseIP("100.71.0.0").To4(), Mask: net.CIDRMask(16, 32)}
+	sender.linkNIC = NewLinkNIC(7, sender, "jf", jfSubnet)
+	sender.linkNIC.SetLegMTU(1280)
 	m := newFastPathMesh(sender)
 	rt := m.getRouteTable()
 	rt.bestPaths["jf"] = dijkstraResult{NextHop: "jf", PathMTU: 1280}
@@ -129,9 +135,14 @@ func TestTransitFastPathMTUGate(t *testing.T) {
 		t.Fatalf("bypass = %d, want 1", m.transitMTUBypass.Load())
 	}
 
+	// 下一跳未声明（TCP 隧道，LegMTU=0）→ 不设门，大帧直通快速路径。
+	sender.linkNIC.SetLegMTU(0)
 	rt.bestPaths["jf"] = dijkstraResult{NextHop: "jf"} // undeclared
 	if !m.tryTransitFastPath("vm", nil, net.IPv4(100, 2, 0, 10), big, func() {}) {
-		t.Fatal("undeclared path must not gate")
+		t.Fatal("undeclared next hop must not gate (TCP tunnel carries any size)")
+	}
+	if m.transitMTUBypass.Load() != 1 {
+		t.Fatalf("undeclared next hop 不应计数 bypass，现 %d", m.transitMTUBypass.Load())
 	}
 }
 
@@ -152,6 +163,9 @@ func (d *recordingDispatcher) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *st
 // in-stack fragmentation the source path uses.
 func TestTransitFastPathMTUGateIPIPReframe(t *testing.T) {
 	sender := &fakePeerSender{}
+	jfSubnet := &net.IPNet{IP: net.ParseIP("100.71.0.0").To4(), Mask: net.CIDRMask(16, 32)}
+	sender.linkNIC = NewLinkNIC(7, sender, "jf", jfSubnet)
+	sender.linkNIC.SetLegMTU(1280)
 	m := newFastPathMesh(sender)
 	rt := m.getRouteTable()
 	rt.bestPaths["jf"] = dijkstraResult{NextHop: "jf", PathMTU: 1280}

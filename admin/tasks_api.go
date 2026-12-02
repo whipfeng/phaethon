@@ -151,7 +151,7 @@ func (s *AdminServer) apiTasksBatch(w http.ResponseWriter, r *http.Request, sche
 func (s *AdminServer) apiTasksList(w http.ResponseWriter, r *http.Request, sched *task.Scheduler) {
 	q := r.URL.Query()
 	page, err := taskListForDisplay(sched, q.Get("state"), q.Get("group"),
-		parsePageParam(q.Get("limit"), 100), parsePageParam(q.Get("offset"), 0))
+		parsePageParam(q.Get("offset"), 0), parsePageParam(q.Get("limit"), 100))
 	if err != nil {
 		httpError(w, err.Error(), http.StatusInternalServerError)
 		return

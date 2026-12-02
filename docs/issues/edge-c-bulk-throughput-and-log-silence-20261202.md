@@ -128,5 +128,18 @@
 - 定性：TCP-in-TCP 嵌套动力学（架构级）。修复项保留（正确性卫生）
 - **待用户提供**：历史上 2 跳以上 bulk 快速的实测记录（若有将推翻本结论，重启 MTU 方向排查）
 
+### 2026-12-02 补正：7e88c5e 的"分片 ID 修复"只加了注释，未生效
+- 复核 gvisor-fork 7e88c5e diff：`writePacketPostRouting` 的 DF 清除分支只加了
+  "应分配唯一 ID"的注释，**没有任何 `SetID` 调用**；`handleFragments`/
+  `buildNextFragment` 继续复制原头，分片全部沿用 ID=0
+- 原回归测试走本地 UDP Write → `addIPHeader` 已先分配 ID，覆盖不到真实转发
+  入口（InjectInbound → forwardPacketWithRoute → writePacketPostRouting
+  (headerIncluded=true)），所以测试一直"通过"
+- 这解释了"门/ID 修复部署后未恢复"：门的修复（55ff311b）真实生效，ID 修复
+  从未生效；edge-a 重启后瞬时恢复也与重组键串包/积压状态被清零一致
+- 真实修复 d8cda84：清 DF 后 `if h.ID()==0 { h.SetID(e.getID()) }`；测试改为
+  注入 DF=1/ID=0 的满尺寸包走真实转发路径，移除修复行即失败
+
 ## 更新日志
 - 2026-12-02 初稿：量化测量 + 用户假说修正（mb 无 TUN 路径同样崩塌）+ 日志静默问题并入跟踪
+- 2026-12-02 补正：7e88c5e 分片 ID"修复"为注释级空操作，真实修复见 gvisor-fork d8cda84

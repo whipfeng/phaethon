@@ -71,20 +71,32 @@
                 <tbody id="tun-dhcp-bindings"></tbody>
             </table>
         </div>
-        <div id="binding-modal" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);z-index:9999;align-items:center;justify-content:center;">
-            <div style="background:var(--card-bg,#1e1e2e);border-radius:8px;padding:1.5rem;width:360px;max-width:90vw;">
-                <h4 data-i18n="tun.bindingModalTitle" style="margin:0 0 1rem;">Add Static Binding</h4>
-                <div style="display:flex;flex-direction:column;gap:0.75rem;">
-                    <input type="text" id="binding-mac" class="form-input" list="binding-mac-list" style="width:100%;padding:0.5rem;border:1px solid var(--border,#333);border-radius:4px;background:var(--bg,#111);color:var(--text,#eee);" data-i18n-placeholder="tun.macPlaceholder" placeholder="aa:bb:cc:dd:ee:ff" onchange="onBindingMacChange()">
-                    <datalist id="binding-mac-list"></datalist>
-                    <input type="text" id="binding-ip" class="form-input" list="binding-ip-list" style="width:100%;padding:0.5rem;border:1px solid var(--border,#333);border-radius:4px;background:var(--bg,#111);color:var(--text,#eee);" data-i18n-placeholder="tun.ipPlaceholder" placeholder="192.168.1.50">
-                    <datalist id="binding-ip-list"></datalist>
-                    <input type="text" id="binding-hostname" class="form-input" style="width:100%;padding:0.5rem;border:1px solid var(--border,#333);border-radius:4px;background:var(--bg,#111);color:var(--text,#eee);" data-i18n-placeholder="tun.hostnamePlaceholder" placeholder="my-server (optional)">
+        <div id="binding-modal" class="modal hidden">
+            <div class="modal-content modal-sm">
+                <div class="modal-header">
+                    <h3 data-i18n="tun.bindingModalTitle">Add Static Binding</h3>
+                    <button type="button" onclick="closeBindingModal()" class="close-btn">&times;</button>
                 </div>
-                <div style="display:flex;justify-content:flex-end;gap:0.5rem;margin-top:1rem;">
-                    <button class="btn btn-sm btn-outline" onclick="closeBindingModal()" data-i18n="proxy.cancel">Cancel</button>
-                    <button class="btn btn-sm btn-primary" onclick="saveBinding()" data-i18n="proxy.btnSave">Save</button>
-                </div>
+                <form id="binding-form" onsubmit="saveBinding(event)">
+                    <div class="form-group">
+                        <label data-i18n="tun.mac">MAC</label>
+                        <input type="text" id="binding-mac" class="form-control" list="binding-mac-list" data-i18n-placeholder="tun.macPlaceholder" placeholder="aa:bb:cc:dd:ee:ff" onchange="onBindingMacChange()">
+                        <datalist id="binding-mac-list"></datalist>
+                    </div>
+                    <div class="form-group">
+                        <label data-i18n="tun.ip">IP</label>
+                        <input type="text" id="binding-ip" class="form-control" list="binding-ip-list" data-i18n-placeholder="tun.ipPlaceholder" placeholder="192.168.1.50">
+                        <datalist id="binding-ip-list"></datalist>
+                    </div>
+                    <div class="form-group">
+                        <label data-i18n="tun.hostname">Hostname</label>
+                        <input type="text" id="binding-hostname" class="form-control" data-i18n-placeholder="tun.hostnamePlaceholder" placeholder="my-server (optional)">
+                    </div>
+                    <div class="form-actions">
+                        <button type="button" onclick="closeBindingModal()" class="btn btn-outline" data-i18n="common.cancel">取消</button>
+                        <button type="submit" class="btn btn-primary" data-i18n="common.save">保存</button>
+                    </div>
+                </form>
             </div>
         </div>
         <div class="tun-section" id="tun-logs-section" style="display:none;">
@@ -325,8 +337,7 @@
         document.getElementById('binding-mac').value = mac || '';
         document.getElementById('binding-ip').value = ip || '';
         document.getElementById('binding-hostname').value = hostname || '';
-        var modal = document.getElementById('binding-modal');
-        modal.style.display = 'flex';
+        document.getElementById('binding-modal').classList.remove('hidden');
     }
 
     function openNewBindingModal() {
@@ -335,7 +346,7 @@
     }
 
     function closeBindingModal() {
-        document.getElementById('binding-modal').style.display = 'none';
+        document.getElementById('binding-modal').classList.add('hidden');
     }
 
     function bindFromLease(mac, ip, hostname) {
@@ -373,7 +384,8 @@
         }
     }
 
-    function saveBinding() {
+    function saveBinding(event) {
+        if (event) event.preventDefault();
         var mac = document.getElementById('binding-mac').value.trim().toLowerCase();
         var ip = document.getElementById('binding-ip').value.trim();
         var hostname = document.getElementById('binding-hostname').value.trim();

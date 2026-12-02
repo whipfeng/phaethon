@@ -9,6 +9,7 @@
 
 ## 0. 修订记录
 
+- **v2.5（2026-12-03，用户拍板）**：**pong 恒走 BIND 控制面**，不随 MESH 腿。MESH 腿的健康判据改为"腿内发出的 ping 得到经 BIND 返回的匹配 pong"，写成功一律不算健康。主动端状态机增加 `probing` 相位：ping 上腿、数据留 BIND；首个匹配 pong → `active`（数据上腿）；K 内无匹配 pong → 整腿撤回 BIND 并退避。**两段式收缩**：腿失败只回退承载（会话不断），只有 BIND 也收不到 pong 才由 P2P 判死。被动端不建状态机：ping/pong 恒走 BIND，数据上腿只看"腿入流是否在 K 内"的无状态健康门。K=4s，R=60s。不保留旧版"pong 走腿"的兼容路径。
 - **v2.4（2026-12-02，用户校正）**：状态机只属于主动端。被动端**没有相位、没有状态机、没有记账**：BIND base 恒宣告 `mesh:true`（等同已有的 `meshCapable` 静态位），收到匹配 `p.Seq` 的 `X-L` 就投递。删掉 v2.3 草案里的 `advertising` 相位、`OnInboundRequest`、"首个请求→active" 记账，以及 `StartAdvertise/StopAdvertise` 动作。主动端只保留 `none → active → backoff` 的最小迁移（`mesh:true` + 非零 `RemoteSeq` + base=BIND + UDP 未活跃才开；失败/K 回落；R 重试）。
 - **v2.3（2026-12-02，用户校正）**：数据腿**没有"通道建立"这一步**。数据腿直接用被动端 `Seq` 作为地址：POST/GET 带 `X-L: Seq`，服务端按 `p.Seq` 命中并投递帧。不新造 token、不分配/登记、无额外握手头。`mesh:true` 只作"我能收数据腿"的意愿位。
 - v2.2（2026-12-02，已否决）：把 `meshLeg` 当"端口"单独分配/释放。多余——MESH 没有 kernel socket 要预留，`Seq` 已经是双方都认识的每链路号。
@@ -55,7 +56,7 @@ peer.transport
 ```
 
 - 控制帧、gossip、`FrameStripeAttach` 恒走 BIND（stripe 现有控制优先队列）。
-- MESH 腿只承载 `FrameMeshPacket` 与链路探测 `FrameLinkPing/Pong`。
+- MESH 腿只承载 `FrameMeshPacket` 与探测 `FrameLinkPing`；`FrameLinkPong` 恒走 BIND 控制面（带外回执，腿断不会带走会话）。
 - 数据路由优先级：**UDP(Active) → MESH(Active) → stripe(BIND base/lanes)**。
 - 站点**对称**：主动端、被动端都包 `meshLegTransport`；被动端不主动发请求，只按 `X-L` 接收 POST/GET。
 
@@ -68,9 +69,10 @@ peer.transport
 | 主动端寻址 | 往 `peerIP:P` 发 datagram | POST/GET 带 `X-L: RemoteSeq` |
 | 服务端命中 | 按目的端口 | 按 `p.Seq == X-L` |
 | 建链步骤 | 无（端口在即可发） | 无（首个 POST/GET 直接带帧，无 HEAD/`X-I`） |
-| 被动端状态 | 无（端口在即收） | 无（BIND base 恒宣告 `mesh:true`；`X-L` 命中即投递） |
-| 可用判据 | 首个回包 | 首个 POST/GET 成功 |
-| 回退判据 | K=10s 无回流 | 请求持续失败/超时 |
+| 被动端状态 | 无（端口在即收） | 无（BIND base 恒宣告 `mesh:true`；`X-L` 命中即投递）；数据上腿只看腿入流是否在 K 内 |
+| 探测回执 | pong 走 UDP | **pong 恒走 BIND 控制面**（带外回执） |
+| 可用判据 | 首个回包 | 腿内 ping 得到经 BIND 返回的匹配 pong（`probing → active`） |
+| 回退判据 | K=10s 无回流 | K=4s 无匹配 pong 或请求硬失败 → **整腿撤回 BIND** |
 | 重试 | R=60s 后重绑新端口 | R=60s 后重试（同一 `Seq`） |
 | 优先级 | 最高 | UDP 活跃时不使用 |
 | 帧协议 | 复用现有 | 复用现有；**不使用 StripeAttach** |
@@ -91,11 +93,14 @@ A(active/dialer)                          B(passive / htunnel server)
   │ GET   X-L:S                             │
   │◄────────────────────────────────────────│ ← 从 MESH 腿 Outbound 取帧
   │                                         │
-  │ 首个 POST/GET 成功 → 主动端 Active       │ 双向数据走请求体
+  │ probing：ping 只走腿，数据仍走 BIND      │
+  │ POST  X-L:S  body=ping                   │ → 按 p.Seq 命中投递
+  │◄────────────────────────────────────────│ ← pong 从 BIND 控制面回来
+  │ 匹配 seq 的 pong → Active（数据上腿）     │
   │ FrameMeshPacket ═══════════════════════►│
   │◄═══════════════════════════ FrameMesh.. │
-  │                                         │
-  │ 请求持续失败/超时 → 停用，数据回 BIND     │
+  │ K 内无匹配 pong / 请求失败 → 整腿撤回 BIND │
+  │ 只有 BIND 也收不到 pong → 会话判死        │
   │ R 后重试（仍用 X-L:S）                    │
 ```
 
@@ -110,8 +115,8 @@ A(active/dialer)                          B(passive / htunnel server)
 ### 3.6 启用条件
 
 - 主动端同时满足：base=BIND、看到 `mesh:true`、`RemoteSeq` 非零、活跃 UDP 腿不存在；缺一即数据走 BIND。
-- `mesh` 是普通 JSON 可选字段，缺省读 `false`；**不升协议版本**。
-- 被动端只在请求带 `X-L` 且能命中 `p.Seq` 时投递，其余请求不进 MESH 路径。
+- `probing` 相位只把 ping 放腿，数据留 BIND；首个匹配 pong（经 BIND 回）才把数据切上腿，避免未验证的腿吞数据。
+- 被动端只在请求带 `X-L` 且能命中 `p.Seq` 时投递，其余请求不进 MESH 路径；数据上腿只看腿入流是否在 K 内，ping/pong 恒走 BIND。
 
 ### 3.7 边界与前提
 
@@ -134,8 +139,8 @@ A(active/dialer)                          B(passive / htunnel server)
 
 1. **回退 v1.0/v2.0 的接线**：`dialStripeLane` 恒用 `DialP2P()`；删除 `P2PDataLaneDialer` / `htP2PBaseState` 及其测试；`HandleP2PTransport` 不新增 `stripeID=0` 分支。
 2. **gossip 意愿位**：`mesh.GossipInfo.Mesh bool`；在 mesh 单一 gossip 构建路径与 `GossipFields` 并列注入。被动端在其 MESH 腿可接收时返回 `true`；主动端不需要宣告。p2p `handleGossip` 记录对端 `Mesh` 意愿并驱动本链路 MESH FSM。
-3. **`meshLegFSM`（仅主动端，薄）**：`none → active → backoff`。`none → active` 条件：base=BIND（`enabled`）+ 看到 `mesh:true` + 非零 `RemoteSeq` + UDP 未活跃；失败或 K=10s 无回流 → `backoff`（数据回 BIND），R=60s 后重试（仍用同一 `Seq`）。被动端**不建状态机**：`mesh:true` 由 BIND base 静态宣告，`X-L` 命中即投递。无分配/释放动作，timings 复用 `defaultUDPLegTimings`。单测锁定迁移。
-4. **`meshLegTransport`**：主动/被动对称；`Send` 按 UDP > MESH > BIND 路由（gossip/控制恒走 base，`FrameMeshPacket` 与 `FrameLinkPing/Pong` 在 Active 走 MESH）；`Recv` 合并 base + 腿（控制优先）；被动侧提供"按 `Seq` 投递入队/出队"的接口供 HTTP 层调用；`transportForm()="mesh"`。单测锁定路由/合并/回退。
+3. **`meshLegFSM`（仅主动端，薄）**：`none → probing → active → backoff`。`none → probing` 条件：base=BIND（`enabled`）+ 看到 `mesh:true` + 非零 `RemoteSeq` + UDP 未活跃；probing 只把 ping 放腿、数据留 BIND；腿内 ping 得到经 BIND 返回的匹配 pong → `active`；K=4s 无匹配 pong 或请求硬失败 → `backoff`（整腿关、数据回 BIND），R=60s 后重试（仍用同一 `Seq`）。**写成功不算健康，只有匹配 pong 才续 K**；K 必须远小于 P2P 判死窗口（ping 5s 超时 + 10 连丢）。被动端**不建状态机**：`mesh:true` 由 BIND base 静态宣告，`X-L` 命中即投递；ping/pong 恒走 BIND，数据上腿只看腿入流是否在 K 内。无分配/释放动作，timings 用 `defaultMeshLegTimings`。单测锁定迁移。
+4. **`meshLegTransport`**：主动/被动对称；`Send` 按 UDP > MESH > BIND 路由（gossip/控制/pong 恒走 base；`FrameLinkPing` 仅 probing/active、`FrameMeshPacket` 仅 active 走 MESH）；`Recv` 合并 base + 腿（控制优先）；按 ping `seq` 配对 pong 作为腿健康回执（只认真正上腿发过的 ping，避免在途老 pong 误确认）；被动侧提供"按 `Seq` 投递入队/出队"的接口供 HTTP 层调用；`transportForm()="mesh"`。单测锁定路由/合并/两段式回退。
 5. **服务端路由**：HTTP 处理器在请求带 `X-L` 时分支——按 `p.Seq == X-L` 命中原有链路；POST 帧投进该链路 MESH 入队（`X-S` 按链路重排），GET 挂到该链路出队；命中不到回 `410`。**不分配 `htChannel`、不调 `handleP2PTransport`**。不带 `X-L` 的请求不进 MESH 分支。新增 `X-L` 头常量，无帧协议改动。
 6. **会话接线**：栈改为 `udp(mesh(stripe))`；stripe 的 `udpActive` 门泛化为 `dataLegActive`（UDP 或 MESH 活跃时抑制加腿）；MESH FSM 每 tick 轮询 `udpActive`，UDP 激活时停用 MESH、数据回 BIND。`peer` 同时持有 `leg`（UDP）与 `meshLeg`（MESH）供 gossip 注入与 admin。
 7. **dialer**：新增 `P2PMeshLegDialer { DialP2PMeshLeg(seq uint16) (frame.FrameTransport, error) }`；`HTunnelDialer` 在 base 为 BIND 时构造"直接带 `X-L: seq` 的 POST/GET 传输"（**不发 HEAD**），base 为 WS 时返回错误表示不支持；`meshAwareDialer` 透传；p2p 层只从 FSM 拿 `RemoteSeq` 启用。
@@ -162,5 +167,6 @@ A(active/dialer)                          B(passive / htunnel server)
 - 不新增帧类型 / 不升版本 / 不做逐跳分片重组。
 - 不做 MESH 多腿（单条数据腿）。
 - 不让控制帧、gossip、StripeAttach 走 MESH 腿。
+- 不让 pong 走 MESH 腿：pong 是带外回执，恒走 BIND。不保留旧版"pong 走腿"的兼容路径。
 - 不为 MESH 腿单独做 MTU 声明或 PMTU 探测。
 - 不为 MESH 腿做"通道建立"（无 HEAD、无 `X-I`、无独立会话）。

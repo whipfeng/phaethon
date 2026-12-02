@@ -420,7 +420,7 @@ func (c *htunnelConn) Write(b []byte) (int, error) {
 
 func (c *htunnelConn) heartbeatLoop() {
 	// Initial delay before first heartbeat - must be shorter than server's 30s timeout
-	util.LogModuleInfo("htunnel", "heartbeat loop started (connectionID=%s, connSeq=%d)", c.proxy.Name, c.connectionID, c.connSeq)
+	util.LogModuleInfo("htunnel", "heartbeat loop started (proxy=%s, connectionID=%s, connSeq=%d)", c.proxy.Name, c.connectionID, c.connSeq)
 	select {
 	case <-c.closed:
 		return

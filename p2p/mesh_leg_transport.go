@@ -730,6 +730,18 @@ func (c *passiveMeshLegCarrier) skipStalePostGap() {
 	if first || min <= c.postNext {
 		return
 	}
+	reason := "timeout"
+	if c.postBytes > meshLegPostMaxBytes {
+		reason = "bytes"
+	}
+	dropped := 0
+	for s := range c.postPending {
+		if s < min {
+			dropped++
+		}
+	}
+	util.LogModuleWarn("p2p", "[MESH-LEG] post gap skip: expected=%d resume=%d waited=%v pending=%d bytes=%d dropped=%d reason=%s",
+		c.postNext, min, now.Sub(c.postGapAt), len(c.postPending), c.postBytes, dropped, reason)
 	for s, chunk := range c.postPending {
 		if s < min {
 			for _, f := range chunk {

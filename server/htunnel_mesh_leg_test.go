@@ -102,7 +102,7 @@ func TestHTunnelMeshLegXL_E2E(t *testing.T) {
 	}
 
 	var writeSeq uint64
-	leg, err := d.DialP2PMeshLeg(srvSeq, func() uint64 {
+	leg, err := d.DialP2PMeshLeg(srvSeq, 1, func() uint64 {
 		writeSeq++
 		return writeSeq
 	})

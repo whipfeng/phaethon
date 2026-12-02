@@ -348,6 +348,14 @@ func (c *htunnelServerConn) CloseWrite() error {
 func (s *HTunnelServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// WebSocket carrier: one full-duplex connection per P2P session.
 	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		if htServerWSDisabled() {
+			// Test switch (PHAETHON_HT_SERVER_NO_WS=1): refuse the upgrade so
+			// the client's WS probe fails and the whole degradation chain
+			// (probe → BIND → MESH leg) runs against an unchanged client.
+			util.LogModuleInfo("htunnel", "[HT-WS] server ws disabled by env, refusing upgrade from %s", r.RemoteAddr)
+			http.Error(w, "websocket disabled", http.StatusNotFound)
+			return
+		}
 		s.handleMeshWebSocket(w, r)
 		return
 	}

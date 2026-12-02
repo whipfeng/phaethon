@@ -1741,7 +1741,7 @@ func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecr
 	// path MTU starts at 0 (no local proxy config); handleGossip inherits the
 	// active side's declaration once it arrives.
 	wrapped := newUDPLegTransport(meshLeg, false, legSecret, nil, 0)
-	wrapped.SetPMTUProbeGate(peer.SupportsMTUProbe)
+	wrapped.SetPMTUProbeGate(pmtuProbeGate(peer)) // 测试开关：PHAETHON_PMTU_PROBE_OFF 可强制关探测
 	peer.leg = wrapped
 	peer.transport = wrapped
 	m.mu.Lock()
@@ -2137,6 +2137,9 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 		// the X-L request set enables the FSM; a peer that never advertises
 		// mesh:true keeps it in `none`, so the leg stays dormant.
 		meshDialer, meshOK := p2pDialer.(dialer.P2PMeshLegDialer)
+		if meshLegEnvDisabled() {
+			meshOK = false // 测试开关 PHAETHON_MESH_LEG_OFF：强制 BIND-only 分支
+		}
 		meshLeg := newMeshLegTransport(stripe, true, meshOK)
 		if meshOK {
 			meshLeg.SetDialer(func(seq uint16, generation uint64) (frame.FrameTransport, error) {
@@ -2157,7 +2160,7 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 				util.LogModuleWarn("p2p", "[P2P] proxy %s: p2p_udp on but cannot resolve the peer IP", proxy.Name)
 			} else {
 				wrapped := newUDPLegTransport(meshLeg, true, p2pLegSecret(proxy), peerIP, uint16(proxy.PathMTUValue()))
-				wrapped.SetPMTUProbeGate(peer.SupportsMTUProbe)
+				wrapped.SetPMTUProbeGate(pmtuProbeGate(peer)) // 测试开关：PHAETHON_PMTU_PROBE_OFF 可强制关探测
 				// The proxy snapshot passed to StartPeer is not refreshed on a
 				// path-mtu PATCH, so poll the live config instead.
 				wrapped.SetDeclaredMTUSource(func() uint16 {

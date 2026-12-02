@@ -1,0 +1,87 @@
+# edge-c 大流量吞吐崩塌 + 全网日志静默（双问题跟踪）
+
+**创建时间**: 2026-12-02
+**状态**: 诊断中（异常状态已留存，未经用户授权不重启）
+**优先级**: 高
+
+## 问题描述
+
+### 问题1：经 gg 入口访问 edge-c 控制台/大流量极端缓慢（用户报"浏览器特别卡顿"）
+- 浏览器访问 edge-c 控制台页面（25KB）：**6.2~8.4 秒**（稳定复现 4 次）；小响应（1.6KB）仅 0.38~0.73s 正常
+- 9.4MB 包下载经 `mb→gg→edge-c` 组合：**655 B/s**（300s 仅传 196KB）
+- 用户实测：**从 edge-a 入口进入很快**（对照：mb→edge-a→edge-c 路径健康）
+
+### 问题2：全网主日志静默（系统性，阻碍诊断）
+- mb / qg / gg / edge-c 四节点主日志在**每次重启后仅写入启动几行即永久静默**
+- 日志文件 100MB~282MB（10MB 轮转从未成功，无任何轮转副本）
+- edge-c 的 stdout 日志（v165.log）同样仅启动几行
+
+## 核心流程（正确理解）
+
+- 浏览器路径：LAN 客户端 → **QG bypass（唯一 TUN 节点）** → QG netstack → mesh 多跳 → edge-c
+- 实测路径（mb 无 TUN）：mb → **GG_TJ 隧道** → gg →（**GGSV_TJ 隧道**，经中继 203.0.113.15）→ edge-c
+- 快路径：mb → edge-a_TJ 隧道（中继 203.0.113.13）→ edge-a → edge-c
+
+## 已实锤的测量（2026-12-02，状态留存时点）
+
+| 段 | 吞吐 | 备注 |
+|----|------|------|
+| mb→gg（API pin） | 65ms | 正常 |
+| mb→gg（9.4MB 下载） | **262 KB/s** | 劣但活着 |
+| mb→edge-a（9.4MB 下载） | **1.12 MB/s** | 好 4 倍 |
+| mb→gg→edge-c（9.4MB） | **655 B/s** | 灾难性，比任一单段都慢 |
+| edge-c 页面 25KB | 6.2~8.4s | 稳定复现 |
+| gg↔edge-c 链路 retrans | **0.0026~0.0033** | edge-a↔edge-c 同期 0.00001，**300~700 倍** |
+| edge-a↔edge-c retrans | 0.00001 | 健康 |
+
+## 已排除/确认
+
+- ✅ 用户假说部分修正：实测路径 mb（**无 TUN**）同样崩塌 → TUN 大包分片**不是主因**（QG TUN 是浏览器路径独有，非共有因素）；共有因素是 **gg↔edge-c 隧道（GGSV_TJ，中继 203.0.113.15）的大流量质量**
+- ✅ 传播层计数器干净：mb/gg/edge-c 全部代理 legOversize=0、legDrops=0（TCP 隧道不记 oversize，该计数仅 UDP 腿有）
+- ✅ 拓扑层证据：gg↔edge-c srtt 正常（17~22ms）、loss=0，但 retrans 显著高于对照段——**丢包率低但重传高 → 疑似隧道内 MSS/缓冲交互问题（嵌套 TCP 自-clocking 崩塌）而非链路丢包**
+- ✅ edge-c 本机健康：版本 v0.8.4-24、控制台可达、小响应正常
+
+## 待确认问题清单
+
+### 问题1.1：GGSV_TJ 中继（203.0.113.15）带宽/质量是否为瓶颈
+**假设**：中继限速或拥塞导致 bulk 崩塌
+**验证方法**：
+- [ ] 绕开中继直测 203.0.113.15 的上下行（从中继可达的节点）
+- [ ] gg↔edge-c 与 edge-a↔edge-c 换用同一中继对比
+**当前状态**: ❌ 未验证
+
+### 问题1.2：嵌套 TCP（三层）自-clocking 崩塌是否主导
+**假设**：curl-TCP → mb↔gg TCP 隧道 → gg↔edge-c TCP 隧道 → edge-c，三层 TCP 相互作用 + 0.3% 重传引发吞吐指数级衰减
+**验证方法**：
+- [ ] 在 gg↔edge-c 段单跳直测 bulk（不经 mb），隔离层数变量
+- [ ] 观察 retrans 随 bulk 负载的增长曲线
+**当前状态**: ❌ 未验证
+
+### 问题1.3：用户假说——TUN 大包在 gVisor netstack 分片
+**假设**：QG TUN 1500 大包在转发时被 gVisor 分片，碎片丢失致重组超时
+**验证方法**：
+- [ ] LAN 客户端（198.51.100.88）直接下载对照（经 QG TUN 路径）与 mb 路径对比
+- [ ] QG 抓 TUN 入口包大小分布（tcpdump，需用户授权）
+**当前状态**: ❌ 未验证（注：mb 无 TUN 路径同样崩塌，此假说降级为次要因素）
+
+### 问题2.1：日志静默根因（四节点同款）
+**假设**：10MB 轮转在大文件（100MB+）上失败/挂起，logger goroutine 阻塞，缓冲写完后全部丢弃
+**证据**：所有节点重启后仅 admin Start 几行（约 4KB ≈ 缓冲大小）落地；无任何轮转副本产生
+**验证方法**：
+- [ ] 读 util 日志轮转代码路径（SetupLogFile/rotate）
+- [ ] 本地复现：大日志文件 + 重启观察
+**当前状态**: ❌ 未验证
+
+## 诊断日志位置
+
+- gg: `/home/<user>/phaethon-gg/data/logs/phaethon.log`（**已静默**，最后条目 2026-12-01 01:12）
+- edge-c 活动实例: `/volume2/whipfeng/data-migrated/logs/`（`phaethon-v165.log` stdout 也静默；主日志 `/volume2/whipfeng/data/logs/phaethon.log` 为旧实例遗留）
+- mb: `/Users/<user>/phaethon-test/data/logs/phaethon.log`（**已静默**）
+- qg: `/root/data/logs/phaethon.log`（**已静默**，文件 282MB）
+- 状态快照: `/tmp/evidence-topology-*.json`（mb 本地）
+
+## 结论与修复
+（待验证后填写——当前无任何节点被重启，异常状态完整保留）
+
+## 更新日志
+- 2026-12-02 初稿：量化测量 + 用户假说修正（mb 无 TUN 路径同样崩塌）+ 日志静默问题并入跟踪

@@ -18,6 +18,9 @@ func (s *linkTestSender) GossipFields() (bool, int) { return false, 0 }
 func (s *linkTestSender) LaneAckFields() (bool, bool, bool, []GossipLaneRx, int) {
 	return false, false, false, nil, 0
 }
+
+// MeshCapable mirrors the per-link gossip contract; tests do not use the MESH leg.
+func (s *linkTestSender) MeshCapable() bool { return false }
 func (s *linkTestSender) GetNodeID() string       { return s.nodeID }
 func (s *linkTestSender) GetProxyName() string    { return s.proxy }
 func (s *linkTestSender) GetLocalSeq() uint16     { return s.localSeq }

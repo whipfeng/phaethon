@@ -96,16 +96,37 @@ func TestConfirmedPMTUInactiveByDefault(t *testing.T) {
 	}
 }
 
-// Once the gate reports support, the prober is enabled and reports its
-// conservative baseline until a probe is acked.
-func TestConfirmedPMTUEnabledStartsAtBaseline(t *testing.T) {
+// Probing may be enabled while data still rides the TCP carrier. The probe
+// baseline describes a UDP datagram budget that does not exist yet, so the
+// reported value must stay 0 (unconstrained) — otherwise every mesh path is
+// pinned to 1200 and the transit fast path falls back to netstack.
+func TestConfirmedPMTUUnconstrainedOnTCPCarrier(t *testing.T) {
 	tr := newUDPLegTransport(&stubLegTransport{}, true, "", nil, 1400)
 	defer tr.Close()
 
 	tr.SetPMTUProbeGate(func() bool { return true })
 	tr.tickProber(time.Now())
 
+	if got := tr.ConfirmedPMTU(); got != 0 {
+		t.Fatalf("confirmed PMTU while data rides TCP = %d, want 0", got)
+	}
+}
+
+// Once the leg carries data over UDP, the conservative baseline constrains the
+// datagram size until a probe confirms a larger value.
+func TestConfirmedPMTUAppliedWhenDataOnUDP(t *testing.T) {
+	tr := newUDPLegTransport(&stubLegTransport{}, true, "", nil, 1400)
+	defer tr.Close()
+
+	tr.fsmMu.Lock()
+	tr.fsm.peerPort = 5000
+	tr.fsm.phase = udpLegActive
+	tr.fsmMu.Unlock()
+
+	tr.SetPMTUProbeGate(func() bool { return true })
+	tr.tickProber(time.Now())
+
 	if got := tr.ConfirmedPMTU(); got != pmtuBaseline {
-		t.Fatalf("confirmed PMTU after enable = %d, want %d", got, pmtuBaseline)
+		t.Fatalf("confirmed PMTU on active UDP leg = %d, want %d", got, pmtuBaseline)
 	}
 }

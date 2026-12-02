@@ -768,6 +768,11 @@ probing = idle | probing{candidate, retries, deadline}
 - LinkNIC 增 `confirmedPMTU` 字段（探测状态机写入）
 - 生效预算 = min(声明值(实时配置读取，已部署 v165 ✓), 确认值(探测))
 - 探测值作为运行时状态，不写配置/不进 db（声明机制退役后成为唯一来源）
+- **适用域**：确认值只描述 UDP 腿的数据报预算，仅当数据实际走 UDP 时生效。
+  腿未激活（数据在 TCP 承载上流式分帧）时 `ConfirmedPMTU()` 必须返回 0，不参与
+  min 合并。否则一个从未完成探测的腿会把 1200 基线扩散到整张拓扑的 pathMTU，
+  让中转快路径对每个满尺寸帧回退 netstack（2026-12-02 edge-c 多跳冻结实锤：
+  edge-a 13/13 bestPaths=1200、transitMTUBypass +15440、8 条流全部 rto-recovery）。
 
 ### 12.5 混跑期兼容
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -721,5 +722,53 @@ func TestPassiveMeshLegGetIgnoresStaleGeneration(t *testing.T) {
 	c.getMu.Unlock()
 	if gen != 2 {
 		t.Fatalf("getGen = %d, want 2 (stale GET must not switch back)", gen)
+	}
+}
+
+func TestMeshLegWantInflight(t *testing.T) {
+	c := newPassiveMeshLegCarrier()
+	defer c.Close()
+
+	if got := c.wantInflight(); got != 1 {
+		t.Fatalf("empty want = %d, want 1", got)
+	}
+
+	// produced - dequeued is the queued work; X-N is that plus one waiter.
+	atomic.StoreUint64(&c.dispatchSeq, 5)
+	atomic.StoreUint64(&c.dequeuedSeq, 2)
+	if got := c.wantInflight(); got != 4 {
+		t.Fatalf("backlog want = %d, want 4", got)
+	}
+
+	// A poll timeout still reports the suggestion so the client can grow.
+	b, ok, retired := c.nextBatch(context.Background(), 1, 20*time.Millisecond)
+	if !ok || retired || b.Want != 4 {
+		t.Fatalf("timeout batch ok=%v retired=%v want=%d", ok, retired, b.Want)
+	}
+
+	// A pathological backlog must not produce an absurd header value.
+	atomic.StoreUint64(&c.dispatchSeq, 10000)
+	atomic.StoreUint64(&c.dequeuedSeq, 0)
+	if got := c.wantInflight(); got != meshLegWantMax {
+		t.Fatalf("clamped want = %d, want %d", got, meshLegWantMax)
+	}
+}
+
+func TestMeshLegNextBatchCountsDequeue(t *testing.T) {
+	c := newPassiveMeshLegCarrier()
+	defer c.Close()
+
+	if err := c.Send(frame.FrameMeshPacket, []byte("x"), false); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	b, ok, retired := c.nextBatch(context.Background(), 1, 2*time.Second)
+	if !ok || retired || len(b.Frames) != 1 {
+		t.Fatalf("nextBatch ok=%v retired=%v frames=%d", ok, retired, len(b.Frames))
+	}
+	if got := atomic.LoadUint64(&c.dequeuedSeq); got != 1 {
+		t.Fatalf("dequeuedSeq = %d, want 1", got)
+	}
+	if b.Want != 1 {
+		t.Fatalf("want after draining = %d, want 1", b.Want)
 	}
 }

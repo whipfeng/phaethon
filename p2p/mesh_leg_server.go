@@ -55,11 +55,13 @@ func (m *P2PManager) MeshLegPush(seq uint16, writeSeq, generation, genBase uint6
 }
 
 // MeshLegBatch is one GET response batch. Seq is its X-B in production order;
-// Base is the request set's first X-B, handed to the client as X-B0.
+// Base is the request set's first X-B, handed to the client as X-B0; Want is
+// the X-N suggestion for how many GETs the client should keep in flight.
 type MeshLegBatch struct {
 	Frames []frame.Frame
 	Seq    uint64
 	Base   uint64
+	Want   int
 }
 
 // MeshLegNext returns the next GET batch for the link's MESH leg. ok=false

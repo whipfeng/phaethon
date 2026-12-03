@@ -35,6 +35,11 @@ const (
 	// its X-S reorder base when the generation changes, so a reopened request set
 	// never waits out a hole left by the previous one.
 	HeaderMeshLegGen = "X-G"
+	// HeaderMeshLegWant (X-N) is the passive side's suggestion for how many GET
+	// requests to keep in flight. It is "batches queued but not yet taken by a
+	// GET + 1": the queued work plus one idle waiter. Sent on every successful
+	// GET response, empty polls included.
+	HeaderMeshLegWant = "X-N"
 	// HeaderMeshLegGenBase carries the first X-S of the request set. Concurrent
 	// POSTs of one set can arrive out of order; the passive side must reset to
 	// the set's first sequence, not to whichever POST happened to land first.

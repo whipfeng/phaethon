@@ -488,6 +488,11 @@ func (s *HTunnelServer) handleMeshLegRequest(w http.ResponseWriter, r *http.Requ
 		if batch.Base > 0 {
 			w.Header().Set(dialer.HeaderBatchSeqBase, strconv.FormatUint(batch.Base, 10))
 		}
+		// X-N tells the client how many GETs the queued work needs. Sent on
+		// empty polls too: the value then drives the shrink direction.
+		if batch.Want > 0 {
+			w.Header().Set(dialer.HeaderMeshLegWant, strconv.Itoa(batch.Want))
+		}
 		if retired || len(batch.Frames) == 0 {
 			// A retired GET is answered 200 so the abandoned response is simply
 			// discarded; a poll timeout keeps the client GET loop alive.

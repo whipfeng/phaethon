@@ -1844,6 +1844,16 @@ func (t *stripeTransport) KernelBacklogLimited() bool {
 	return false
 }
 
+// WriteBatchMaxBytes delegates the carrier's chunk size, if any.
+func (t *stripeTransport) WriteBatchMaxBytes() int64 {
+	if s, ok := t.base.(writeBatchSizer); ok {
+		if v := s.WriteBatchMaxBytes(); v > 0 {
+			return v
+		}
+	}
+	return defaultWriteBatchBytes
+}
+
 func (t *stripeTransport) CarrierRetransStats() (uint64, uint64, bool) {
 	return frame.TransportCarrierStats(t.base)
 }

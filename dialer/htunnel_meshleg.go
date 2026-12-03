@@ -51,6 +51,9 @@ type htMeshLegTransport struct {
 	dataCh chan recvResult
 	inbox  *orderedInbox
 
+	// loops sizes the downlink GET set from the passive side's X-N hint.
+	loops *meshLegLoopController
+
 	// ctx is canceled by Close so in-flight POST/GET requests die with the
 	// request set instead of lingering and stealing batches at the server.
 	ctx       context.Context
@@ -61,10 +64,82 @@ type htMeshLegTransport struct {
 }
 
 const (
-	meshLegGetLoops  = 2
-	meshLegPollWait  = 20 * time.Second
-	meshLegPostLimit = 10 * time.Second
+	// meshLegGetLoopsMin is the floor for downlink GET loops. One loop always
+	// waits so a burst is picked up within one RTT; the server's X-N hint
+	// raises the count from here.
+	meshLegGetLoopsMin = 1
+	meshLegPollWait    = 20 * time.Second
+	meshLegPostLimit   = 10 * time.Second
 )
+
+// meshLegLoopController sizes the downlink GET set from the server's X-N
+// hint. Growth is immediate (the hint counts batches that are already queued,
+// so opening exactly that many loops cannot overshoot), while shrinking only
+// happens when a loop's poll expires empty — the passive side's explicit
+// "nothing to send" signal. A batch response never shrinks the set, which is
+// what keeps busy links from oscillating.
+type meshLegLoopController struct {
+	mu    sync.Mutex
+	count int
+	max   int
+}
+
+func newMeshLegLoopController(max int) *meshLegLoopController {
+	if max < meshLegGetLoopsMin {
+		max = meshLegGetLoopsMin
+	}
+	return &meshLegLoopController{max: max}
+}
+
+// Grow returns how many loops to spawn to reach want (clamped to max).
+func (c *meshLegLoopController) Grow(want int) int {
+	if want <= 0 {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if want > c.max {
+		want = c.max
+	}
+	if want <= c.count {
+		return 0
+	}
+	n := want - c.count
+	c.count = want
+	return n
+}
+
+// Shrink retires the calling loop when the hint is below the running count.
+// At least one loop always remains. It returns true when the caller must exit
+// (the count is already decremented), false when it should keep polling.
+func (c *meshLegLoopController) Shrink(want int) bool {
+	if want <= 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.count <= meshLegGetLoopsMin || want >= c.count {
+		return false
+	}
+	c.count--
+	return true
+}
+
+// Leave accounts for a loop that exits for a reason other than Shrink.
+func (c *meshLegLoopController) Leave() {
+	c.mu.Lock()
+	if c.count > 0 {
+		c.count--
+	}
+	c.mu.Unlock()
+}
+
+// Count returns the current loop count.
+func (c *meshLegLoopController) Count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.count
+}
 
 func dialHTMeshLeg(p *config.Proxy, seq uint16, generation uint64, nextWriteSeq func() uint64) (frame.FrameTransport, error) {
 	if seq == 0 {
@@ -98,9 +173,8 @@ func dialHTMeshLeg(p *config.Proxy, seq uint16, generation uint64, nextWriteSeq 
 	t.inbox = newOrderedInboxFrom(func(b orderedBatch) {
 		t.processBatchBody(b.body, b.readSeq)
 	}, t.closed, 0)
-	for i := 0; i < meshLegGetLoops; i++ {
-		go t.recvLoop()
-	}
+	t.loops = newMeshLegLoopController(htConfig.GetPoolSize())
+	t.growGetLoops(meshLegGetLoopsMin)
 	util.LogModuleInfo("htunnel", "[MESH-LEG] X-L request set started: proxy=%s seq=%d", p.Name, seq)
 	return t, nil
 }
@@ -202,6 +276,14 @@ func (t *htMeshLegTransport) postBatch(plaintext []byte, seq, base uint64) error
 }
 
 func (t *htMeshLegTransport) recvLoop() {
+	// accounted is set when this loop already decremented the controller
+	// (Shrink); every other exit path must release its slot here.
+	accounted := false
+	defer func() {
+		if !accounted {
+			t.loops.Leave()
+		}
+	}()
 	readSeq := 0
 	for {
 		select {
@@ -240,9 +322,21 @@ func (t *htMeshLegTransport) recvLoop() {
 				t.inbox.syncTo(n)
 			}
 		}
+		want := meshLegWantFromHeader(resp.Header.Get(HeaderMeshLegWant))
 		if len(body) == 0 {
+			// An empty poll is the passive side's explicit "nothing to send",
+			// so it is the only place a loop may retire. A batch response must
+			// never shrink the set or a busy link would oscillate.
+			if t.loops.Shrink(want) {
+				util.LogModuleInfo("htunnel", "[MESH-LEG] GET loops shrink -> %d (X-N=%d proxy=%s)",
+					t.loops.Count(), want, t.proxy.Name)
+				accounted = true
+				return
+			}
+			t.growGetLoops(want)
 			continue
 		}
+		t.growGetLoops(want)
 		if t.crypto.IsEnabled() {
 			body, rerr = t.crypto.OpenBody(body)
 			if rerr != nil {
@@ -260,6 +354,31 @@ func (t *htMeshLegTransport) recvLoop() {
 		}
 		t.processBatchBody(body, readSeq)
 	}
+}
+
+// growGetLoops spawns the GET loops the controller asks for.
+func (t *htMeshLegTransport) growGetLoops(want int) {
+	n := t.loops.Grow(want)
+	if n > 0 {
+		util.LogModuleInfo("htunnel", "[MESH-LEG] GET loops grow +%d -> %d (X-N=%d proxy=%s)",
+			n, t.loops.Count(), want, t.proxy.Name)
+	}
+	for i := 0; i < n; i++ {
+		go t.recvLoop()
+	}
+}
+
+// meshLegWantFromHeader parses X-N. 0 means absent or malformed, which
+// disables adaptation so an old passive side keeps the minimal loop count.
+func meshLegWantFromHeader(v string) int {
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 func (t *htMeshLegTransport) processBatchBody(body []byte, readSeq int) {

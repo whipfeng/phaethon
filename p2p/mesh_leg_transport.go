@@ -742,6 +742,10 @@ type passiveMeshLegCarrier struct {
 	// dispatchSeq numbers GET batches in true dequeue order. Only dispatchLoop
 	// assigns it, so X-B follows production order even with several GET loops.
 	dispatchSeq uint64 // atomic, dispatchLoop only
+	// dequeuedSeq counts batches handed to a GET (or dropped as retired). The
+	// gap dispatchSeq-dequeuedSeq is the queued work the client should open GET
+	// loops for; it is reported as X-N on every GET response.
+	dequeuedSeq uint64 // atomic, nextBatch only
 
 	// getMu guards the GET request-set state. Each request set gets its own
 	// batch channel and retirement signal, so an in-flight GET of a previous set
@@ -785,6 +789,10 @@ const (
 	meshLegPostMaxBytes = 16 << 20
 	// meshLegDispatchMaxBytes caps one GET response batch.
 	meshLegDispatchMaxBytes = 64 << 10
+	// meshLegWantMax caps the X-N suggestion. The client clamps it to its own
+	// pool anyway; this only keeps a pathological backlog from sending a silly
+	// header value.
+	meshLegWantMax = 256
 )
 
 func newPassiveMeshLegCarrier() *passiveMeshLegCarrier {
@@ -873,33 +881,53 @@ func (c *passiveMeshLegCarrier) nextBatch(ctx context.Context, gen uint64, wait 
 	// response can never deliver its frames.
 	select {
 	case <-ctx.Done():
-		return MeshLegBatch{Base: base}, true, false
+		return MeshLegBatch{Base: base, Want: c.wantInflight()}, true, false
 	default:
 	}
 
 	select {
 	case d := <-ch:
+		// Count the dequeue before computing the hint: want is the work still
+		// queued after this batch, plus one idle waiter.
+		atomic.AddUint64(&c.dequeuedSeq, 1)
 		c.getMu.Lock()
 		stale := c.getGen != gen || c.getCh != ch
 		c.getMu.Unlock()
 		if gen != 0 && stale {
 			// deliver() re-hands this batch to the newer set, so drop the
 			// orphan copy read by this retired GET.
-			return MeshLegBatch{}, true, true
+			return MeshLegBatch{Want: c.wantInflight()}, true, true
 		}
 		if ctx.Err() != nil {
-			return MeshLegBatch{Base: base}, true, true
+			return MeshLegBatch{Base: base, Want: c.wantInflight()}, true, true
 		}
-		return MeshLegBatch{Frames: d.frames, Seq: d.seq, Base: base}, true, false
+		return MeshLegBatch{Frames: d.frames, Seq: d.seq, Base: base, Want: c.wantInflight()}, true, false
 	case <-retire:
-		return MeshLegBatch{}, true, true
+		return MeshLegBatch{Want: c.wantInflight()}, true, true
 	case <-timer.C:
-		return MeshLegBatch{Base: base}, true, false
+		return MeshLegBatch{Base: base, Want: c.wantInflight()}, true, false
 	case <-ctx.Done():
-		return MeshLegBatch{Base: base}, true, false
+		return MeshLegBatch{Base: base, Want: c.wantInflight()}, true, false
 	case <-c.closed:
 		return MeshLegBatch{}, false, false
 	}
+}
+
+// wantInflight is the X-N suggestion: batches produced but not yet taken by a
+// GET, plus one idle waiter. It is a direct Little's-law target, not a tuned
+// constant: with N queued batches the client needs N+1 GETs to drain them and
+// keep exactly one waiting.
+func (c *passiveMeshLegCarrier) wantInflight() int {
+	produced := atomic.LoadUint64(&c.dispatchSeq)
+	taken := atomic.LoadUint64(&c.dequeuedSeq)
+	if produced <= taken {
+		return 1
+	}
+	want := int(produced-taken) + 1
+	if want > meshLegWantMax {
+		want = meshLegWantMax
+	}
+	return want
 }
 
 // dispatchLoop is the only reader of out. It groups contiguous frames into one

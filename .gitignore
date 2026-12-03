@@ -81,3 +81,6 @@ scripts/signing.key
 
 # Local junk snapshot
 /--db
+
+# Local DB seed helper (contains plaintext proxy credentials)
+/tools/dbadd/

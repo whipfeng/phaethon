@@ -772,3 +772,69 @@ func TestMeshLegNextBatchCountsDequeue(t *testing.T) {
 		t.Fatalf("want after draining = %d, want 1", b.Want)
 	}
 }
+
+// TestMeshLegWantDrainsBacklogWithConcurrentGets proves the X-N contract end
+// to end on the passive side: with K batches queued the hint is K+1, and a
+// client that opens that many GETs drains every batch with exactly one waiter
+// left over. This is the behavior the dialer's loop controller consumes.
+func TestMeshLegWantDrainsBacklogWithConcurrentGets(t *testing.T) {
+	c := newPassiveMeshLegCarrier()
+	defer c.Close()
+
+	const batches = 12
+	for i := 0; i < batches; i++ {
+		if err := c.Send(frame.FrameMeshPacket, []byte{byte(i)}, false); err != nil {
+			t.Fatalf("send %d: %v", i, err)
+		}
+		// Wait for this frame to become its own dispatch batch so the queued
+		// work is exactly `batches`, not one coalesced super-batch.
+		waitMesh(t, "dispatch increment", func() bool {
+			return atomic.LoadUint64(&c.dispatchSeq) == uint64(i+1)
+		})
+	}
+
+	first, ok, retired := c.nextBatch(context.Background(), 1, time.Second)
+	if !ok || retired || len(first.Frames) != 1 {
+		t.Fatalf("first batch ok=%v retired=%v frames=%d", ok, retired, len(first.Frames))
+	}
+	if first.Want != batches {
+		t.Fatalf("first X-N = %d, want %d (K batches queued, one just taken)", first.Want, batches)
+	}
+
+	// Open exactly the hinted number of GETs; the backlog must all arrive and
+	// the surplus waiters must return empty polls (X-N=1).
+	type result struct {
+		frames int
+		want   int
+	}
+	results := make(chan result, first.Want)
+	for i := 0; i < first.Want; i++ {
+		go func() {
+			b, ok, retired := c.nextBatch(context.Background(), 1, 100*time.Millisecond)
+			if !ok || retired {
+				results <- result{want: -1}
+				return
+			}
+			results <- result{frames: len(b.Frames), want: b.Want}
+		}()
+	}
+
+	gotFrames := len(first.Frames)
+	empties := 0
+	for i := 0; i < first.Want; i++ {
+		r := <-results
+		if r.want == -1 {
+			t.Fatalf("concurrent GET got ok=false/retired")
+		}
+		gotFrames += r.frames
+		if r.frames == 0 {
+			empties++
+		}
+	}
+	if gotFrames != batches {
+		t.Fatalf("drained frames = %d, want %d", gotFrames, batches)
+	}
+	if empties != 1 {
+		t.Fatalf("empty waiters = %d, want exactly 1", empties)
+	}
+}

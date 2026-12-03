@@ -1,6 +1,7 @@
 package dialer
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"phaethon/config"
+	"phaethon/frame"
 )
 
 // TestMeshLegGetLoopsAdaptToWant exercises the X-N adaptation end to end over
@@ -76,4 +78,93 @@ func TestMeshLegGetLoopsAdaptToWant(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("no GET loop in flight after shrink")
+}
+
+// BenchmarkMeshLegAdaptiveDownlink measures the X-N downlink data path end to
+// end over real localhost HTTP: the fake passive side advertises a backlog,
+// the client opens loops up to the X-N hint, and every GET carries a batch of
+// frames that the session drains. b.SetBytes reports the achieved MB/s; the
+// log line records how many GET loops the hint actually drove.
+func BenchmarkMeshLegAdaptiveDownlink(b *testing.B) {
+	b.Run("batch8KB", func(b *testing.B) { benchMeshLegDownlink(b, 8) })
+	b.Run("batch64KB", func(b *testing.B) { benchMeshLegDownlink(b, 64) })
+}
+
+func benchMeshLegDownlink(b *testing.B, framesPerBatch int) {
+	const frameSize = 1024
+	total := int64(b.N)
+	var remaining int64 = total
+	var delivered int64 // bytes
+	payload := bytes.Repeat([]byte{0x41}, frameSize)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		send := int64(framesPerBatch)
+		if left := atomic.AddInt64(&remaining, -send); left < 0 {
+			send += left // only hand out what is actually left
+		}
+		rem := atomic.LoadInt64(&remaining)
+		if rem < 0 {
+			rem = 0
+		}
+		w.Header().Set(HeaderMeshLegWant, strconv.Itoa(int(rem/int64(framesPerBatch))+1))
+		if send <= 0 {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		var buf bytes.Buffer
+		for i := int64(0); i < send; i++ {
+			_ = frame.WriteFrame(&buf, frame.FrameMeshPacket, payload)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer srv.Close()
+
+	p := &config.Proxy{Name: "meshleg-bench", Type: "h_tunnel", URL: srv.URL + "/"}
+	var ws uint64
+	ft, err := dialHTMeshLeg(p, 1, 1, func() uint64 { ws++; return ws })
+	if err != nil {
+		b.Fatalf("dialHTMeshLeg: %v", err)
+	}
+	leg := ft.(*htMeshLegTransport)
+	defer leg.Close()
+
+	stop := make(chan struct{})
+	var maxLoops int32
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			ft, pl, err := leg.Recv()
+			if err != nil {
+				return
+			}
+			if ft == frame.FrameMeshPacket {
+				atomic.AddInt64(&delivered, int64(len(pl)))
+			}
+			if n := int32(leg.loops.Count()); n > atomic.LoadInt32(&maxLoops) {
+				atomic.StoreInt32(&maxLoops, n)
+			}
+		}
+	}()
+
+	b.SetBytes(frameSize)
+	b.ResetTimer()
+	deadline := time.Now().Add(60 * time.Second)
+	for atomic.LoadInt64(&delivered) < total*frameSize {
+		if time.Now().After(deadline) {
+			b.Fatalf("timeout: delivered %d/%d bytes", atomic.LoadInt64(&delivered), total*frameSize)
+		}
+		time.Sleep(200 * time.Microsecond)
+	}
+	b.StopTimer()
+	close(stop)
+	b.Logf("frames=%d loops_max=%d", total, atomic.LoadInt32(&maxLoops))
 }

@@ -107,6 +107,8 @@ Cost     = (SRTT + SojournMs) / max(1 - lossEff, 0.01) / confidence + hopPenalty
 
 **做法**:`HandleMeshFrame` 收到**任意中转帧**时(VIP/hostIP/GIP/EIP/fakeIP 全落在目标节点 /16 subnet 内,dst mask 后反查 owner),若 `bestPaths[target].NextHop` **== 帧来源节点** 即为 u-turn 回抛:Warn(限频) + 计数器,计数随 admin 统计出口暴露。覆盖两条转发路径:mesh CIDR 裸包中转 + IPIP 封装中转(EIP 也在 subnet 内,统一处理)。
 
+**2026-12-03 修正——从"只观测"升级为 split horizon 抑制**:现场 qg/qgw 出现 126k/137k 量级的 u-turn 计数(近等成本直连 vs 经邻居转发 + 迟滞锁存,双方互相把对方当下一跳)。原实现只计数、照常转发,导致帧在两个节点间来回弹到 TTL 耗尽,期间纯黑洞并放大流量。现改为:命中上述条件且 **owner 既不等于本节点、也不等于来源节点** 时,**在入口直接丢弃并释放缓冲**,同时新增 `uturnDropCount` 计数(admin 导出)。例外:owner == 来源节点时,帧本来就是发往来源节点自己的 subnet,回交是正确的本地投递,不丢弃。`uturnCount` 语义不变(仍统计全部命中,含 owner 例外),便于与历史面板对齐。
+
 **顺带修复**:`enqueueWriteReq` 的 `isDNSPacket`/`isACKPacket` 分类器只对 `FrameMeshPacket` 生效——JSON 控制帧载荷被当 IP 头解析是潜在误分类 bug。
 
 ## 三期:端到端 IP 层探针(不在本轮)

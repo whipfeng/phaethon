@@ -430,12 +430,14 @@ type MeshManager struct {
 	// Link quality tracking
 	qualityTracker *PeerQualityTracker
 
-	// U-turn loop detection (Phase C): count of transit IPIP frames whose
-	// target's best nextHop is the frame's source — a forwarding loop
-	// smoking gun. Counter exposed via GetStatus; log is rate-limited.
-	uturnCount   uint64
-	uturnLogMu   sync.Mutex
-	lastUturnLog time.Time
+	// U-turn loop detection (Phase C): count of transit frames whose target's
+	// best nextHop is the frame's source — a forwarding loop smoking gun.
+	// uturnDropCount is the subset actually suppressed (split horizon) instead
+	// of bounced back. Both are exposed via GetStatus; logs are rate-limited.
+	uturnCount     uint64
+	uturnDropCount uint64
+	uturnLogMu     sync.Mutex
+	lastUturnLog   time.Time
 
 	// Transit fast path: frames whose destination belongs to another mesh
 	// node are forwarded straight to the Dijkstra next hop's P2P session
@@ -1328,13 +1330,19 @@ func (m *MeshManager) handleMeshFrame(fromNodeID string, linkNIC *LinkNIC, frame
 			fromNodeID, srcIP, dstIP, frame[9], len(frame))
 	}
 
-	// Phase C u-turn loop detection (环路实锤): for ANY transit frame — the
-	// dst (VIP/hostIP/GIP/EIP/fakeIP alike) lives in the target node's /16,
-	// so mask-and-lookup yields the owner. If our best nextHop to that owner
-	// IS the frame's source, the frame is being bounced straight back: a
-	// transient forwarding loop (bounded by TTL, but every bounce is a
-	// blackhole sample). Purely observational — the frame is forwarded
-	// unconditionally below.
+	// Phase C u-turn detection + split horizon (环路实锤 + 防环): for ANY
+	// transit frame — the dst (VIP/hostIP/GIP/EIP/fakeIP alike) lives in the
+	// target node's /16, so mask-and-lookup yields the owner. If our best
+	// nextHop to that owner IS the frame's source, the sending neighbor already
+	// handled this packet and handed it to us; forwarding it back forms a
+	// two-node forwarding loop that only the outer TTL can kill (pure blackhole
+	// plus amplification). So instead of forwarding unconditionally we drop it
+	// at ingress and count the drop — standard split-horizon loop suppression.
+	//
+	// Exception: when fromNodeID IS the owner (target == fromNodeID) the frame
+	// is addressed into the sender's own subnet, so handing it back is correct
+	// delivery, not a loop; only suppress genuine loops where the owner is
+	// neither us nor the sender.
 	if dst4 := dstIP.To4(); dst4 != nil && m.subnet != nil {
 		rt := m.getRouteTable()
 		// Key is the 4-byte masked network address ([4]byte, zero-alloc);
@@ -1353,8 +1361,14 @@ func (m *MeshManager) handleMeshFrame(fromNodeID string, linkNIC *LinkNIC, frame
 					}
 					m.uturnLogMu.Unlock()
 					if shouldLog {
-						util.LogModuleWarn("mesh", "[MESH-U-TURN] loop suspected: frame for target=%s arrived from %s which IS our best nextHop (src=%s dst=%s proto=%d TTL=%d); forwarding views inconsistent",
+						util.LogModuleWarn("mesh", "[MESH-U-TURN] loop suppressed: frame for target=%s arrived from %s which IS our best nextHop (src=%s dst=%s proto=%d TTL=%d); forwarding views inconsistent, dropping",
 							target, fromNodeID, net.IP(frame[12:16]), dstIP, frame[9], frame[8])
+					}
+					// Owner == sender: bounce is correct delivery, keep forwarding.
+					if target != fromNodeID {
+						atomic.AddUint64(&m.uturnDropCount, 1)
+						releaseOnce()
+						return
 					}
 				}
 			}
@@ -1558,6 +1572,7 @@ func (m *MeshManager) GetStatus() map[string]interface{} {
 		"advertise":          advertise,
 		"routeCount":         routeCount,
 		"uturnCount":         atomic.LoadUint64(&m.uturnCount),
+		"uturnDropCount":     atomic.LoadUint64(&m.uturnDropCount),
 		"transitFastPath":    m.transitFastPath.Load(),
 		"transitMTUBypass":   m.transitMTUBypass.Load(),
 		"transitIpipReframe": m.transitIpipReframe.Load(),

@@ -98,7 +98,7 @@ type udpLegTransport struct {
 	// config), polled once per tick so a runtime path-mtu edit moves the probe
 	// ceiling without a reconnect. Nil on the passive side, which instead
 	// mirrors the peer's gossip through SetPeerDeclaredMTU.
-	declSrcMu sync.Mutex
+	declSrcMu  sync.Mutex
 	declSource func() uint16
 
 	// legCrypto seals/opens every leg datagram with the credential of the
@@ -198,6 +198,23 @@ func (t *udpLegTransport) KernelBacklogLimited() bool {
 
 func (t *udpLegTransport) CarrierRetransStats() (uint64, uint64, bool) {
 	return frame.TransportCarrierStats(t.base)
+}
+
+// WriteBatchMaxBytes keeps the latency-protecting default while data actually
+// rides the UDP leg: every mesh frame leaves as its own sealed datagram there,
+// so a batch chunk has no meaning and a larger burst would only bunch datagrams
+// back-to-back. Only when the leg falls back to the base carrier (BIND) does it
+// delegate to the base (the MESH leg), whose larger dispatch chunk applies.
+func (t *udpLegTransport) WriteBatchMaxBytes() int64 {
+	if t.routeDataViaUDP() {
+		return defaultWriteBatchBytes
+	}
+	if s, ok := t.base.(writeBatchSizer); ok {
+		if v := s.WriteBatchMaxBytes(); v > 0 {
+			return v
+		}
+	}
+	return defaultWriteBatchBytes
 }
 
 func (t *udpLegTransport) SetKernelBacklogLimit(n int) bool {

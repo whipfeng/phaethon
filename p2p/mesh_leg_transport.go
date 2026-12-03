@@ -122,6 +122,11 @@ func newMeshLegTransport(base frame.FrameTransport, active, enabled bool) *meshL
 
 func (t *meshLegTransport) String() string { return "mesh-leg" }
 
+// WriteBatchMaxBytes reports the MESH leg chunk size so peerWriteLoop fills one
+// dispatch batch (passive GET body) / POST body (active) per write burst
+// instead of splitting it into several smaller bodies.
+func (t *meshLegTransport) WriteBatchMaxBytes() int64 { return meshLegDispatchMaxBytes }
+
 // KernelBacklogLimited: the MESH leg rides an HTTP/TCP carrier, so the peer
 // credit gate follows the base's behaviour.
 func (t *meshLegTransport) KernelBacklogLimited() bool {

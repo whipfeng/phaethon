@@ -1128,6 +1128,30 @@ func (m *P2PManager) notifyStatusChange() {
 	})
 }
 
+// defaultWriteBatchBytes bounds one peerWriteLoop data burst for carriers that
+// do not advertise a larger unit. It keeps the inter-frame scheduling delay
+// bounded on slow links while retaining batching.
+const defaultWriteBatchBytes = int64(16 << 10)
+
+// writeBatchSizer is implemented by a transport whose bottom layer consumes
+// large chunks (e.g. the MESH leg dispatches up to 64KB per GET/POST body). It
+// reports the largest write burst that still maps to one carrier chunk, so the
+// write loop does not split a chunk into several smaller bodies.
+type writeBatchSizer interface {
+	WriteBatchMaxBytes() int64
+}
+
+// writeBatchMaxBytes returns the data burst cap for this peer's transport,
+// falling back to defaultWriteBatchBytes when the carrier advertises none.
+func (peer *Peer) writeBatchMaxBytes() int64 {
+	if s, ok := peer.transport.(writeBatchSizer); ok {
+		if v := s.WriteBatchMaxBytes(); v > 0 {
+			return v
+		}
+	}
+	return defaultWriteBatchBytes
+}
+
 // peerWriteLoop drains the peer's queues and writes frames via the peer
 // transport. Control frames (gossip/ping/pong) take priority over mesh
 // data so they are not delayed behind bulk transfers. Exits on write error or stop.
@@ -1318,7 +1342,11 @@ func (m *P2PManager) peerWriteLoop(peer *Peer) {
 			// Cap a single write burst by bytes as well as frames. 64 frames
 			// (~90KB) is a 0.9s burst on a 100KB/s carrier; 16KB keeps the
 			// inter-frame scheduling delay bounded while retaining batching.
-			const maxBatchBytes = int64(16 << 10)
+			// Carriers whose bottom layer consumes large chunks (the MESH leg
+			// dispatches up to 64KB per GET/POST body) advertise a larger cap
+			// so one burst fills one carrier chunk instead of being split into
+			// several small bodies.
+			maxBatchBytes := peer.writeBatchMaxBytes()
 			batchBudget := credit
 			if batchBudget > maxBatchBytes {
 				batchBudget = maxBatchBytes

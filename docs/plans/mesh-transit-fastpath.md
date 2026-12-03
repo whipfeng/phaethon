@@ -36,7 +36,7 @@ P2P 队列，去掉每包一次 netstack 路由/转发成本与相关拷贝。�
 - 不做分片/重组；mesh 内 MTU 统一，若后续出现分片需求再扩展；
 - 不处理 advertised prefix（非 /16 网段，如 10.x、192.168.x）的快路径，继续交给 netstack；
 - 不改变 IPIP 终止逻辑：dst 是本节点 EIP 时 owner==self，仍走 netstack 解封装；
-- 不改变 u-turn 统计语义。
+- 不改变 u-turn 统计语义（`uturnCount` 口径不变；2026-12-03 起新增 `uturnDropCount` 并对待回抛帧做 split horizon 丢弃，见 link_quality_v2_congestion_aware.md Phase C）。
 
 ## 5. 风险与验证
 

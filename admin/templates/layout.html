@@ -145,6 +145,59 @@
         </div>
     </div>
 
+    <!-- Per-node link overrides for subscription nodes -->
+    <div id="link-override-modal" class="modal hidden">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3 id="link-override-title" data-i18n="link.title">Link Options</h3>
+                <button onclick="LinkOverride.close()" class="close-btn">×</button>
+            </div>
+            <div class="modal-body">
+                <p class="text-muted text-small" data-i18n="link.help">Follow uses the published value. Force overrides it locally and survives subscription refreshes.</p>
+                <div class="form-group">
+                    <label>P2P</label>
+                    <select id="link-p2p">
+                        <option value="" data-i18n="link.follow">Follow subscription</option>
+                        <option value="true" data-i18n="link.on">Force on</option>
+                        <option value="false" data-i18n="link.off">Force off</option>
+                    </select>
+                    <div class="text-muted text-small" id="link-eff-p2p"></div>
+                </div>
+                <div class="form-group">
+                    <label>P2P UDP</label>
+                    <select id="link-p2p-udp">
+                        <option value="" data-i18n="link.follow">Follow subscription</option>
+                        <option value="true" data-i18n="link.on">Force on</option>
+                        <option value="false" data-i18n="link.off">Force off</option>
+                    </select>
+                    <div class="text-muted text-small" id="link-eff-p2p-udp"></div>
+                </div>
+                <div class="form-group">
+                    <label>v2</label>
+                    <select id="link-v2">
+                        <option value="" data-i18n="link.follow">Follow subscription</option>
+                        <option value="true" data-i18n="link.on">Force on</option>
+                        <option value="false" data-i18n="link.off">Force off</option>
+                    </select>
+                    <div class="text-muted text-small" id="link-eff-v2"></div>
+                </div>
+                <div class="form-group">
+                    <label>UDP</label>
+                    <select id="link-udp">
+                        <option value="" data-i18n="link.follow">Follow subscription</option>
+                        <option value="true" data-i18n="link.on">Force on</option>
+                        <option value="false" data-i18n="link.off">Force off</option>
+                    </select>
+                    <div class="text-muted text-small" id="link-eff-udp"></div>
+                </div>
+            </div>
+            <div class="form-actions">
+                <button type="button" onclick="LinkOverride.close()" class="btn btn-outline" data-i18n="common.cancel">Cancel</button>
+                <button type="button" onclick="LinkOverride.save()" class="btn btn-primary" data-i18n="common.save">Save</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Unified confirmation modal (replaces native confirm()) -->
     <div id="confirm-modal" class="modal hidden" onclick="if (event.target === this) closeConfirmModal();">
         <div class="modal-content modal-sm">

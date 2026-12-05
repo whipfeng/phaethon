@@ -796,11 +796,6 @@ function showAddProxy() {
     populateNextProxySelect('');
     validateProxyName();
     toggleFields();
-    // Set P2P checkbox to checked by default for compatible types
-    const typeSelect = document.getElementById('f-type');
-    if (typeSelect.value && ['SOCKS5','TROJAN','H_TUNNEL'].includes(typeSelect.value.toUpperCase())) {
-        document.getElementById('f-p2p').checked = true;
-    }
     document.getElementById('proxy-modal').classList.remove('hidden');
 }
 
@@ -2054,11 +2049,6 @@ function toggleFields() {
     setVisible('col-p2p', showP2P);
     setVisible('col-p2p-udp', showP2P);
     setVisible('col-v2', showP2P);
-    // For new proxies of compatible types, default P2P to checked
-    const editName = document.getElementById('edit-name').value;
-    if (!editName && showP2P) {
-        document.getElementById('f-p2p').checked = true;
-    }
     syncLinkSubOptions();
     setVisible('row-ht-ws-hint', isHTunnel);
     setVisible('col-skip', needSkip);

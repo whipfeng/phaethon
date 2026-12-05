@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -44,7 +45,7 @@ func interactiveInit(reader *bufio.Reader, out io.Writer, silentPassword bool) e
 	// 1/4 监听地址（D2）：默认仅回环，公网暴露需要用户显式选择。
 	bindAddr := "127.0.0.1"
 	fmt.Fprintln(out)
-	fmt.Fprintln(out, "[1/4] Admin 监听地址：")
+	fmt.Fprintln(out, "[1/5] Admin 监听地址：")
 	fmt.Fprintln(out, "  1) 127.0.0.1  仅本机可访问（推荐）")
 	fmt.Fprintln(out, "  2) 0.0.0.0    允许其他机器访问")
 	fmt.Fprintln(out, "  3) ::1        IPv6 回环")
@@ -70,7 +71,7 @@ func interactiveInit(reader *bufio.Reader, out io.Writer, silentPassword bool) e
 	// 2/4 Admin 端口：校验数字/范围，并用所选监听地址探测是否可绑定。
 	port := defaultAdminPort
 	for {
-		line, err := readAnswer(reader, out, fmt.Sprintf("[2/4] Admin API 端口 [%d]: ", port))
+		line, err := readAnswer(reader, out, fmt.Sprintf("[2/5] Admin API 端口 [%d]: ", port))
 		if err != nil {
 			return err
 		}
@@ -98,7 +99,7 @@ func interactiveInit(reader *bufio.Reader, out io.Writer, silentPassword bool) e
 	}
 
 	// 3/4 认证（可选）：密码静默输入，非空、长度达标且两次一致。
-	authStr, err := readAnswer(reader, out, "[3/4] 是否设置 Admin 认证？(y/N): ")
+	authStr, err := readAnswer(reader, out, "[3/5] 是否设置 Admin 认证？(y/N): ")
 	if err != nil {
 		return err
 	}
@@ -152,7 +153,7 @@ func interactiveInit(reader *bufio.Reader, out io.Writer, silentPassword bool) e
 	// 4/4 Mesh node-id（必填，留空自动生成；格式校验：DNS 标签安全）。
 	var nodeID string
 	for {
-		line, err := readAnswer(reader, out, "[4/4] Mesh node-id [留空自动生成]: ")
+		line, err := readAnswer(reader, out, "[4/5] Mesh node-id [留空自动生成]: ")
 		if err != nil {
 			return err
 		}
@@ -169,9 +170,27 @@ func interactiveInit(reader *bufio.Reader, out io.Writer, silentPassword bool) e
 		break
 	}
 
+	// 5/5 订阅地址（可选，留空跳过）。失败只提示，不阻断初始化。
+	subURL, err := readAnswer(reader, out, "[5/5] 订阅地址（可选，留空跳过）: ")
+	if err != nil {
+		return err
+	}
+
 	// 一次性事务写入，避免中途退出产生半成品配置。
 	if err := InitConfigs(adminConfig, &config.MeshConfig{NodeID: nodeID}); err != nil {
 		return fmt.Errorf("保存初始化配置失败: %w", err)
+	}
+
+	if subURL != "" && validSubscriptionURL(subURL) {
+		interval := 3600
+		sub := &config.Subscription{Name: "default", URL: subURL, Interval: &interval}
+		if err := PutSubscription(sub); err != nil {
+			fmt.Fprintf(out, "  保存订阅失败（不影响初始化）: %v\n", err)
+		} else {
+			fmt.Fprintln(out, "  已添加订阅 default，启动后自动拉取节点")
+		}
+	} else if subURL != "" {
+		fmt.Fprintln(out, "  订阅地址必须以 http:// 或 https:// 开头，已跳过")
 	}
 
 	fmt.Fprintln(out)
@@ -233,6 +252,15 @@ func InitConfigs(admin *config.AdminConfig, mesh *config.MeshConfig) error {
 		}
 		return putJSON(tx.Bucket(BucketMeshConfig), keyMesh, mesh)
 	})
+}
+
+// validSubscriptionURL accepts only absolute http/https URLs.
+func validSubscriptionURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return u.Scheme == "http" || u.Scheme == "https"
 }
 
 // validateNodeID enforces a DNS-label-safe mesh node id: 1-63 chars of

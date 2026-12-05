@@ -1209,6 +1209,12 @@ func isPublicPath(path string, method string) bool {
 	// The push-mode receive endpoint was retired with the pull model
 	// (batch-package-operations.md §7); package intake now happens only
 	// through authenticated upload/pull endpoints.
+	// Published subscriptions carry their own phs_ token in the URL and must be
+	// reachable by standard Clash clients, which cannot send admin headers.
+	if path == "/sub" || strings.HasPrefix(path, "/sub/") {
+		return true
+	}
+
 	if method == http.MethodGet {
 		// GET /api/packages - list packages
 		if path == "/api/packages" {
@@ -1657,6 +1663,11 @@ func (s *AdminServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/ssh/keys/", s.apiSSHKeyItem)
 	mux.HandleFunc("/api/api-keys", s.apiAPIKeys)
 	mux.HandleFunc("/api/api-keys/", s.apiAPIKeyItem)
+	mux.HandleFunc("/api/publish-tokens", s.apiPublishTokens)
+	mux.HandleFunc("/api/publish-tokens/", s.apiPublishTokenItem)
+	mux.HandleFunc("/api/publish-sources", s.apiPublishSources)
+	mux.HandleFunc("/sub", s.handlePublishSub)
+	mux.HandleFunc("/sub/", s.handlePublishSub)
 	mux.HandleFunc("/api/db/", s.apiDatabase)
 }
 
@@ -4272,13 +4283,24 @@ func (s *AdminServer) apiSubscriptionActions(w http.ResponseWriter, r *http.Requ
 		s.apiToggleSubscription(w, r)
 
 	case "nodes":
+		if len(parts) >= 4 && parts[len(parts)-1] == "options" {
+			if r.Method != http.MethodPatch {
+				httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			// Node names may contain slashes; rejoin everything between
+			// "nodes" and the trailing "options".
+			nodeName := strings.Join(parts[2:len(parts)-1], "/")
+			s.apiSubscriptionNodeOptions(w, r, name, nodeName)
+			return
+		}
 		if r.Method != http.MethodGet {
 			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		// Check subscription exists
-		_, err := db.GetSubscription(name)
-		if err != nil {
+		sub, err := db.GetSubscription(name)
+		if err != nil || sub == nil {
 			httpError(w, "subscription not found", http.StatusNotFound)
 			return
 		}
@@ -4318,14 +4340,17 @@ func (s *AdminServer) apiSubscriptionActions(w http.ResponseWriter, r *http.Requ
 		for i, n := range names {
 			p := proxies[n]
 			h := healthByNode[n]
+			ov := sub.Overrides[n]
 			nodes[i] = map[string]interface{}{
-				"name":      n,
-				"type":      p.Type,
-				"server":    p.Server,
-				"port":      p.Port,
-				"alive":     h.Alive,
-				"latencyMs": h.Latency.Milliseconds(),
-				"lastCheck": h.LastCheck,
+				"name":         n,
+				"type":         p.Type,
+				"server":       p.Server,
+				"port":         p.Port,
+				"alive":        h.Alive,
+				"latencyMs":    h.Latency.Milliseconds(),
+				"lastCheck":    h.LastCheck,
+				"linkOptions":  linkOptionsOf(p.WithOverride(ov)),
+				"overrides":    linkOverrideState(ov),
 			}
 		}
 		jsonResponse(w, nodes)
@@ -4405,6 +4430,106 @@ func (s *AdminServer) apiToggleSubscription(w http.ResponseWriter, r *http.Reque
 		"interval":  interval,
 		"nodeCount": nodeCount,
 	})
+}
+
+// apiSubscriptionNodeOptions sets or clears the local link overrides for one
+// subscription node. Only the keys present in the body are touched; a key with
+// a null value clears that override so the node follows the published value
+// again. Writing the subscription triggers the matcher watcher, which rebuilds
+// the node pool with the new overrides immediately.
+func (s *AdminServer) apiSubscriptionNodeOptions(w http.ResponseWriter, r *http.Request, subName, nodeName string) {
+	var body map[string]json.RawMessage
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		httpError(w, "decode fail", http.StatusBadRequest)
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sub, err := db.GetSubscription(subName)
+	if err != nil || sub == nil {
+		httpError(w, "subscription not found", http.StatusNotFound)
+		return
+	}
+	proxies, err := db.GetSubscriptionNodes(subName)
+	if err != nil {
+		httpError(w, "load fail: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	p, ok := proxies[nodeName]
+	if !ok || p == nil {
+		httpError(w, "node not found", http.StatusNotFound)
+		return
+	}
+
+	ov := sub.Overrides[nodeName]
+	for key, raw := range body {
+		var target **bool
+		switch key {
+		case "p2p":
+			target = &ov.P2P
+		case "p2p-udp":
+			target = &ov.P2PUDP
+		case "v2":
+			target = &ov.V2
+		case "udp":
+			target = &ov.UDP
+		default:
+			httpError(w, "unknown option: "+key, http.StatusBadRequest)
+			return
+		}
+		if len(raw) == 0 || string(raw) == "null" {
+			*target = nil
+			continue
+		}
+		var v bool
+		if err := json.Unmarshal(raw, &v); err != nil {
+			httpError(w, "option "+key+" must be bool or null", http.StatusBadRequest)
+			return
+		}
+		*target = &v
+	}
+
+	sub.SetNodeOverride(nodeName, &ov)
+	if err := db.PutSubscription(sub); err != nil {
+		httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	util.LogModuleInfo("admin", "subscription %s node %s overrides: %+v", subName, nodeName, ov)
+
+	jsonResponse(w, map[string]interface{}{
+		"name":        nodeName,
+		"linkOptions": linkOptionsOf(p.WithOverride(ov)),
+		"overrides":   linkOverrideState(ov),
+	})
+}
+
+// linkOptionsOf reports the effective on/off state of the four link switches.
+func linkOptionsOf(p *config.Proxy) map[string]bool {
+	return map[string]bool{
+		"udp":     p != nil && p.UDP != nil && *p.UDP,
+		"p2p":     p != nil && p.P2P != nil && *p.P2P,
+		"p2p-udp": p != nil && p.P2PUDP != nil && *p.P2PUDP,
+		"v2":      p != nil && p.V2,
+	}
+}
+
+// linkOverrideState lists only the fields that are locally forced.
+func linkOverrideState(ov config.LinkOverride) map[string]bool {
+	state := make(map[string]bool)
+	if ov.P2P != nil {
+		state["p2p"] = *ov.P2P
+	}
+	if ov.P2PUDP != nil {
+		state["p2p-udp"] = *ov.P2PUDP
+	}
+	if ov.V2 != nil {
+		state["v2"] = *ov.V2
+	}
+	if ov.UDP != nil {
+		state["udp"] = *ov.UDP
+	}
+	return state
 }
 
 func (s *AdminServer) apiHealth(w http.ResponseWriter, r *http.Request) {

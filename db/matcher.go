@@ -156,6 +156,7 @@ func BuildRuleMatcher() (*RuleMatcher, error) {
 				nodes = nodesData.Proxies
 			}
 			if nodes != nil {
+				sub.ApplyOverridesTo(nodes)
 				sub.SubMu.Lock()
 				sub.SubProxies = nodes
 				sub.SubMu.Unlock()
@@ -947,6 +948,7 @@ func onConfigChange(event ChangeEvent) {
 			// 加载节点池
 			nodes, err := GetSubscriptionNodes(key)
 			if err == nil && nodes != nil {
+				sub.ApplyOverridesTo(nodes)
 				sub.SubMu.Lock()
 				sub.SubProxies = nodes
 				sub.SubMu.Unlock()
@@ -961,6 +963,7 @@ func onConfigChange(event ChangeEvent) {
 		if sub, ok := m.subscriptions[key]; ok {
 			nodes, err := GetSubscriptionNodes(key)
 			if err == nil && nodes != nil {
+				sub.ApplyOverridesTo(nodes)
 				sub.SubMu.Lock()
 				sub.SubProxies = nodes
 				sub.SubMu.Unlock()

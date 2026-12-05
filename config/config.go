@@ -90,9 +90,10 @@ func IsP2PCompatibleType(typ string) bool {
 }
 
 // IsP2P reports whether P2P is enabled for this proxy.
-// Defaults to true for compatible types (socks5, trojan, h_tunnel) if not explicitly set.
-// Every compatible type can be switched off: without P2P the dialer falls back to
-// the protocol handshake (h_tunnel then talks to its HTTP-tunnel server directly).
+// Explicit value wins; an omitted flag means disabled, regardless of type.
+// Every compatible type can be switched on or off: without P2P the dialer falls
+// back to the protocol handshake (h_tunnel then talks to its HTTP-tunnel server
+// directly).
 func (p *Proxy) IsP2P() bool {
 	if p == nil {
 		return false
@@ -100,10 +101,7 @@ func (p *Proxy) IsP2P() bool {
 	if !IsP2PCompatibleType(p.Type) {
 		return false
 	}
-	if p.P2P != nil {
-		return *p.P2P
-	}
-	return true
+	return p.P2P != nil && *p.P2P
 }
 
 // SameP2PSession reports whether two versions of the same proxy would start an
@@ -172,7 +170,7 @@ func (p *Proxy) IsV2() bool {
 }
 
 // IsUDP reports whether UDP is enabled for this proxy.
-// Defaults to true for compatible types if not explicitly set.
+// Explicit value wins; an omitted flag means disabled.
 func (p *Proxy) IsUDP() bool {
 	if p == nil {
 		return false
@@ -181,12 +179,7 @@ func (p *Proxy) IsUDP() bool {
 	if !isCompatible {
 		return false
 	}
-	// If explicitly set, use that value
-	if p.UDP != nil {
-		return *p.UDP
-	}
-	// Default to true for compatible types
-	return true
+	return p.UDP != nil && *p.UDP
 }
 
 func SingletonProxy(typ string) *Proxy {
@@ -252,11 +245,29 @@ type healthStatus struct {
 	lastCheck    time.Time
 }
 
+// LinkOverride is a consumer-side override for one subscription node. A nil
+// field follows the published value; a non-nil field forces it locally.
+type LinkOverride struct {
+	P2P    *bool `json:"p2p,omitempty" yaml:"p2p,omitempty"`
+	P2PUDP *bool `json:"p2p-udp,omitempty" yaml:"p2p-udp,omitempty"`
+	V2     *bool `json:"v2,omitempty" yaml:"v2,omitempty"`
+	UDP    *bool `json:"udp,omitempty" yaml:"udp,omitempty"`
+}
+
+// IsZero reports whether the override carries no forced field.
+func (o LinkOverride) IsZero() bool {
+	return o.P2P == nil && o.P2PUDP == nil && o.V2 == nil && o.UDP == nil
+}
+
 type Subscription struct {
 	Name     string `yaml:"name" json:"name"`
 	Enabled  *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	URL      string `yaml:"url" json:"url"`
 	Interval *int   `yaml:"interval" json:"interval,omitempty"` // seconds
+
+	// Overrides holds per-node local switch overrides, keyed by node name.
+	// nil = follow the subscription; non-nil = force locally.
+	Overrides map[string]LinkOverride `yaml:"node-overrides,omitempty" json:"node-overrides,omitempty"`
 
 	// SubProxies is the parsed node pool. It is runtime-only and not persisted.
 	SubProxies map[string]*Proxy `yaml:"-" json:"-"`
@@ -271,12 +282,96 @@ func (s *Subscription) SetNodes(nodes []*Proxy) {
 	defer s.SubMu.Unlock()
 	s.SubProxies = make(map[string]*Proxy)
 	for _, p := range nodes {
-		if p.Name == "" {
-			p.Name = fmt.Sprintf("%s:%d", p.Server, p.Port)
+		if p == nil {
+			continue
 		}
-		p.SourceGroup = s.Name
-		s.SubProxies[p.Name] = p
+		// Clone so the caller's (raw, persisted) slice keeps the published
+		// values; overrides only affect the runtime pool.
+		cp := *p
+		q := &cp
+		if q.Name == "" {
+			q.Name = fmt.Sprintf("%s:%d", q.Server, q.Port)
+		}
+		q.SourceGroup = s.Name
+		if ov, ok := s.Overrides[q.Name]; ok {
+			applyLinkOverride(q, ov)
+		}
+		s.SubProxies[q.Name] = q
 	}
+}
+
+// ApplyOverridesTo mutates a freshly loaded node pool in place. Matcher
+// snapshots are rebuilt from raw DB data, so applying here keeps the data
+// plane consistent with the consumer's local overrides.
+func (s *Subscription) ApplyOverridesTo(nodes map[string]*Proxy) {
+	if s == nil || len(s.Overrides) == 0 {
+		return
+	}
+	for name, p := range nodes {
+		if ov, ok := s.Overrides[name]; ok {
+			applyLinkOverride(p, ov)
+		}
+	}
+}
+
+// WithOverride returns a copy of p with the override applied, for computing
+// effective values without touching the stored node.
+func (p *Proxy) WithOverride(ov LinkOverride) *Proxy {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	applyLinkOverride(&cp, ov)
+	return &cp
+}
+
+func applyLinkOverride(p *Proxy, ov LinkOverride) {
+	if p == nil {
+		return
+	}
+	if ov.P2P != nil {
+		p.P2P = ov.P2P
+	}
+	if ov.P2PUDP != nil {
+		p.P2PUDP = ov.P2PUDP
+	}
+	if ov.V2 != nil {
+		p.V2 = *ov.V2
+	}
+	if ov.UDP != nil {
+		p.UDP = ov.UDP
+	}
+}
+
+// SyncOverrides drops overrides for nodes that no longer exist in the pool.
+// It reports whether the map changed, so callers can persist the subscription.
+func (s *Subscription) SyncOverrides() bool {
+	s.SubMu.Lock()
+	defer s.SubMu.Unlock()
+	changed := false
+	for name := range s.Overrides {
+		if _, ok := s.SubProxies[name]; !ok {
+			delete(s.Overrides, name)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// SetNodeOverride stores one node's override in the map; nil or all-nil
+// clears it. Persisting the subscription is the caller's job.
+func (s *Subscription) SetNodeOverride(node string, ov *LinkOverride) {
+	if ov == nil || ov.IsZero() {
+		delete(s.Overrides, node)
+		if len(s.Overrides) == 0 {
+			s.Overrides = nil
+		}
+		return
+	}
+	if s.Overrides == nil {
+		s.Overrides = make(map[string]LinkOverride)
+	}
+	s.Overrides[node] = *ov
 }
 
 // IsEnabled reports whether the subscription is enabled. Omitted or nil means enabled.

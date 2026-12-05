@@ -39,12 +39,40 @@ $ErrorActionPreference = 'Stop'
 
 # The admin listener uses a self-signed certificate; this one-off script talks
 # to known mesh nodes only.
-[System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
-try {
-    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-} catch {
-    # Older hosts may not expose Tls12 by name; TLS 1.0 fallback is fine for a
-    # short-lived local admin call.
+$isPS7 = $PSVersionTable.PSVersion.Major -ge 6
+if (-not $isPS7) {
+    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol =
+            [System.Net.SecurityProtocolType]::Tls12
+    } catch {
+        # Older hosts may not expose Tls12 by name; TLS 1.0 fallback is fine for
+        # a short-lived local admin call.
+    }
+}
+
+# Invoke-Admin wraps Invoke-RestMethod so PS 5.1 (cert callback) and PS 7
+# (-SkipCertificateCheck) take their respective paths.
+function Invoke-Admin {
+    param(
+        [string]$Uri,
+        [string]$Method,
+        [hashtable]$Headers,
+        [string]$Body,
+        [int]$TimeoutSec = 20
+    )
+    $params = @{
+        Uri        = $Uri
+        Method     = $Method
+        Headers    = $Headers
+        TimeoutSec = $TimeoutSec
+    }
+    if ($Body) {
+        $params.ContentType = 'application/json'
+        $params.Body = $Body
+    }
+    if ($isPS7) { $params.SkipCertificateCheck = $true }
+    Invoke-RestMethod @params
 }
 
 $p2pTypes = @('socks5', 'trojan', 'h_tunnel')
@@ -67,7 +95,7 @@ foreach ($node in $Nodes) {
     Write-Host ("== {0} ({1})" -f $node, $base)
 
     try {
-        $proxies = Invoke-RestMethod -Uri ("{0}/api/proxies" -f $base) -Headers $headers -Method Get -TimeoutSec 20
+        $proxies = Invoke-Admin -Uri ("{0}/api/proxies" -f $base) -Headers $headers -Method Get
     } catch {
         Write-Warning ("{0}: list failed: {1}" -f $node, $_.Exception.Message)
         $failures++
@@ -100,8 +128,8 @@ foreach ($node in $Nodes) {
             continue
         }
         try {
-            $null = Invoke-RestMethod -Uri ("{0}/api/proxies/{1}/options" -f $base, [uri]::EscapeDataString($p.name)) `
-                -Headers $headers -Method Patch -ContentType 'application/json' -Body $json -TimeoutSec 20
+            $null = Invoke-Admin -Uri ("{0}/api/proxies/{1}/options" -f $base, [uri]::EscapeDataString($p.name)) `
+                -Headers $headers -Method Patch -Body $json
             Write-Host ("  {0}: {1}" -f $p.name, $json)
             $patched++
         } catch {

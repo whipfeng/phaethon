@@ -11,6 +11,19 @@ VERSION_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+(\+[a-zA-Z0-9._]+)?$'
 
 zero=$(git hash-object --stdin </dev/null | tr -d '\n')
 while read local_ref local_sha remote_ref remote_sha; do
+    # 公开仓库红线：禁止推送任何 AI 会话 notes 元数据（允许删除）
+    case "$remote_ref" in
+        refs/notes/*)
+            if [ "$local_sha" != "$zero" ]; then
+                echo ""
+                echo "ERROR: 禁止推送 AI 会话元数据 ref: $remote_ref" >&2
+                echo "（如需清理，请使用删除推送：git push origin :$remote_ref）" >&2
+                echo ""
+                exit 1
+            fi
+            ;;
+    esac
+
     # Check if this is a tag push
     if echo "$remote_ref" | grep -q "^refs/tags/"; then
         tag_name="${remote_ref#refs/tags/}"

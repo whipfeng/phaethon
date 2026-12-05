@@ -14,6 +14,7 @@
   python3 scripts/sensitive-scan.py --staged        # pre-commit：扫描暂存区新增行
   python3 scripts/sensitive-scan.py --tree          # 扫描当前 HEAD 全量文件
   python3 scripts/sensitive-scan.py --history       # 扫描全部历史新增行（慢）
+  python3 scripts/sensitive-scan.py --messages      # 扫描全部提交信息（含 tag）
   python3 scripts/sensitive-scan.py --add-ip 1.2.3.4
   python3 scripts/sensitive-scan.py --add-prefix24 1.2.3
   python3 scripts/sensitive-scan.py --add-prefix16 1.2
@@ -31,20 +32,59 @@ HASH_REL = os.path.join(".githooks", "sensitive-hashes.txt")
 HEADER = "# format: ip4:<sha256> | p24:<sha256> | p16:<sha256> | str:<len>:<sha256>\n"
 
 IPV4_RE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
-FILE_RE = re.compile(r"[^\s'\"]+")
+TOKEN_RE = re.compile(r"[^\s'\"`;,()\[\]{}<>|]+")
 
-CRED_RULES = [
-    (re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"), "私钥块"),
-    (re.compile(r"\bphk_[A-Za-z0-9]{8,}\b"), "peer token"),
-    (
-        re.compile(
-            r"(?i)\b(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*"
-            r"[\"']?(?!\*|<|\$|\{|xxx|your|change|test|example|placeholder|redacted)"
-            r"[^\s\"',;]{8,}"
-        ),
-        "疑似口令",
-    ),
-]
+PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"
+)
+PEER_TOKEN_RE = re.compile(r"\bphk_[A-Za-z0-9]{8,}\b")
+SECRET_ASSIGN_RE = re.compile(
+    r"""(?ix)
+    (?<![A-Za-z0-9_])
+    (?:password|passwd|secret|token|api[_-]?key)
+    \b
+    \s*(?::|=)\s*
+    (?:
+        "([^"\n]{8,})"
+      | '([^'\n]{8,})'
+      | ([A-Za-z0-9_!@#%^&*+\-]{8,})
+    )
+    """
+)
+PLACEHOLDER_WORDS = (
+    "example", "placeholder", "redacted", "change", "changeme", "your",
+    "xxx", "test", "mock", "dummy", "fake", "sample", "todo", "fixme",
+)
+CODE_CHARS = re.compile(r"[()\[\].?$+{}<>]")
+
+
+def cred_labels(line):
+    """识别真实凭据；占位符、代码表达式、标识符一律不报，避免 pre-commit 噪音。"""
+    labels = []
+    low = line.lower()
+    if PRIVATE_KEY_RE.search(line) and "placeholder" not in low and "示例" not in line:
+        labels.append("私钥块")
+    if PEER_TOKEN_RE.search(line):
+        labels.append("peer token")
+    for m in SECRET_ASSIGN_RE.finditer(line):
+        value = m.group(1) or m.group(2) or m.group(3)
+        quoted = bool(m.group(1) or m.group(2))
+        if CODE_CHARS.search(value):
+            continue
+        lowered = value.lower()
+        if any(w in lowered for w in PLACEHOLDER_WORDS):
+            continue
+        if quoted:
+            if len(value) < 16 and not re.search(r"\d", value):
+                continue
+        else:
+            # 裸值只认「同时含数字和符号」的高熵串（如 env-admin-2026），
+            # 避免把 DB-managed、sha224Hex 之类普通文本/标识符当口令
+            if not (re.search(r"\d", value) and re.search(r"[!@#%^&*+\-]", value)):
+                continue
+        labels.append("疑似口令")
+        break
+    return labels
 
 
 def sha(text):
@@ -114,10 +154,7 @@ class Hashes:
 
 
 def check_line(line, hashes):
-    labels = []
-    for rx, label in CRED_RULES:
-        if rx.search(line):
-            labels.append(label)
+    labels = cred_labels(line)
     for m in IPV4_RE.finditer(line):
         ip = m.group(0)
         if sha(ip) in hashes.ip4:
@@ -129,14 +166,16 @@ def check_line(line, hashes):
             continue
         if sha(".".join(parts[:2])) in hashes.p16:
             labels.append("环境网段")
-    for length, shas in hashes.strs.items():
-        if len(line) < length:
-            continue
-        for i in range(len(line) - length + 1):
-            if sha(line[i : i + length]) in shas:
-                labels.append("环境特征串")
-                break
-    return labels
+    # 按 token 切分后再做定长子串哈希，避免 minified JS 等超长行拖慢全历史审计
+    for token in TOKEN_RE.findall(line):
+        for length, shas in hashes.strs.items():
+            if length > len(token):
+                continue
+            for i in range(len(token) - length + 1):
+                if sha(token[i : i + length]) in shas:
+                    labels.append("环境特征串")
+                    return sorted(set(labels))
+    return sorted(set(labels))
 
 
 def is_binary_data(data):
@@ -203,6 +242,30 @@ def history_iter():
     proc.wait()
 
 
+def messages_iter():
+    proc = subprocess.Popen(
+        ["git", "log", "--all", "--no-color", "--format=commit %H%n%B"],
+        stdout=subprocess.PIPE,
+        text=True,
+        errors="replace",
+    )
+    source = "?"
+    for line in proc.stdout:
+        if line.startswith("commit "):
+            source = line.strip().split(" ", 1)[1]
+            continue
+        yield (source, 0, line.rstrip("\n"))
+    proc.wait()
+    # 轻量 tag 没有 tagger，annotated tag 的说明也纳入扫描
+    for tag in subprocess.check_output(["git", "tag", "-l"], text=True).splitlines():
+        body = subprocess.check_output(
+            ["git", "tag", "-l", "--format=%(contents)", tag], text=True, errors="replace"
+        )
+        for line in body.splitlines():
+            if line.strip():
+                yield ("tag:" + tag, 0, line)
+
+
 def print_findings(findings):
     if not findings:
         print("✓ 敏感信息扫描通过")
@@ -221,6 +284,7 @@ def main():
     ap.add_argument("--staged", action="store_true")
     ap.add_argument("--tree", action="store_true")
     ap.add_argument("--history", action="store_true")
+    ap.add_argument("--messages", action="store_true")
     ap.add_argument("--add-ip")
     ap.add_argument("--add-prefix24")
     ap.add_argument("--add-prefix16")
@@ -257,6 +321,8 @@ def main():
         scan_added_lines(tree_iter(), hashes, findings, "tree")
     elif args.history:
         scan_added_lines(history_iter(), hashes, findings, "history")
+    elif args.messages:
+        scan_added_lines(messages_iter(), hashes, findings, "messages")
     else:
         ap.print_help()
         return 2

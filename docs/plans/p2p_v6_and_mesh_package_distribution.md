@@ -821,7 +821,7 @@ adminServer.SetAdminPort(conf.AdminPort)
 |----------|----------|-----|--------------------|
 | LAN 直连（VM↔QG） | 100M~1Gbps | 1~5ms | 12~600KB ≈ 9~430 帧 |
 | trojan 经 GG（VPS 公网） | 10~100Mbps | 30~50ms | 37~625KB ≈ 27~450 帧 |
-| h_tunnel 经 JF（运营商网络） | 2~8Mbps | 80~150ms | 20~150KB ≈ 15~110 帧 |
+| h_tunnel 经 JF（<ISP_A> 网络） | 2~8Mbps | 80~150ms | 20~150KB ≈ 15~110 帧 |
 
 BDP 只需几百帧，"吞吐匹配"不是瓶颈。真正的缓冲需求来自：
 

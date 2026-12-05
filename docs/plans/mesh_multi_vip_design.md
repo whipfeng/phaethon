@@ -1314,7 +1314,7 @@ s.mu.Unlock()
 
 ```json
 {
-  "nodeId": "8472639485736",
+  "nodeId": "1234567890123",
   "subnet": "<IP_OTHER_083>/24"
 }
 ```
@@ -1341,7 +1341,7 @@ s.mu.Unlock()
 
 ```json
 {
-  "nodeId": "8472639485736",
+  "nodeId": "1234567890123",
   "subnet": "<IP_OTHER_081>/24",
   "routes": [
     {"prefix": "0.0.0.0/0", "hop": 0}
@@ -1350,8 +1350,8 @@ s.mu.Unlock()
     {"suffix": "phn", "hop": 0}
   ],
   "claimedSubnets": [
-    {"subnet": "<IP_OTHER_081>/24", "nodeId": "8472639485736", "hop": 0},
-    {"subnet": "<IP_OTHER_070>/24", "nodeId": "5738291046", "hop": 1},
+    {"subnet": "<IP_OTHER_081>/24", "nodeId": "1234567890123", "hop": 0},
+    {"subnet": "<IP_OTHER_070>/24", "nodeId": "1234567890", "hop": 1},
     {"subnet": "100.64.0.0/24", "nodeId": "6660001112223", "hop": 2}
   ]
 }
@@ -1408,7 +1408,7 @@ type GossipInfo struct {
 
 ```
 dst = <IP_OTHER_084>
-  → 查 claimedSubnets: 匹配 <IP_OTHER_070>/24, hop=1, nodeId=5738291046
+  → 查 claimedSubnets: 匹配 <IP_OTHER_070>/24, hop=1, nodeId=1234567890
   → mesh 转发
 
 dst = 8.8.8.8
@@ -1419,26 +1419,26 @@ dst = 8.8.8.8
 
 ### 14.7 冲突检测模拟
 
-**场景：新节点 NEW（nodeId=1111222233334）选到与 VM（nodeId=5738291046）相同的 subnet**：
+**场景：新节点 NEW（nodeId=1111222233334）选到与 VM（nodeId=1234567890）相同的 subnet**：
 
 ```
 NEW 收到 JF 的 gossip:
   claimedSubnets: [
-    {subnet: "<IP_OTHER_070>/24", nodeId: "5738291046", hop: 1},  ← VM 的
+    {subnet: "<IP_OTHER_070>/24", nodeId: "1234567890", hop: 1},  ← VM 的
     ...
   ]
 
 NEW 检测冲突:
   自己的 subnet = <IP_OTHER_070>/24
-  已知: <IP_OTHER_070>/24 → nodeId=5738291046
+  已知: <IP_OTHER_070>/24 → nodeId=1234567890
 
-  比较: 1111222233334 < 5738291046
+  比较: 1111222233334 < 1234567890
   → 自己的 nodeId 更小 → 自己让，重选 subnet
 
 NEW 重选: <IP_OTHER_085>/24 → 查 knownSubnets 无冲突 ✓
 ```
 
-**反向情况**：如果 NEW 的 nodeId 更大（9999888877776 > 5738291046），则 NEW 不变，VM 收到后会自行重选。
+**反向情况**：如果 NEW 的 nodeId 更大（9999888877776 > 1234567890），则 NEW 不变，VM 收到后会自行重选。
 
 ### 14.8 边界情况
 
@@ -1459,10 +1459,10 @@ NEW 重选: <IP_OTHER_085>/24 → 查 knownSubnets 无冲突 ✓
 
 ```
 收到 claimedSubnets:
-  {subnet: "<IP_OTHER_070>/24", nodeId: "5738291046", hop: 1}
+  {subnet: "<IP_OTHER_070>/24", nodeId: "1234567890", hop: 1}
 
 自动推导:
-  5738291046.phn → 路由到 <IP_OTHER_070>/24, hop=1
+  1234567890.phn → 路由到 <IP_OTHER_070>/24, hop=1
 ```
 
 `domainSuffixes` 只管用户自定义后缀（如 `phn`、`vmtest.local`），不需要声明 nodeId。
@@ -1470,13 +1470,13 @@ NEW 重选: <IP_OTHER_085>/24 → 查 knownSubnets 无冲突 ✓
 ### 15.2 数据流
 
 ```
-1. 源节点：应用查询 5738291046.phn
+1. 源节点：应用查询 1234567890.phn
 2. 源节点：DNS hijacker 分配 fakeIP（从 mesh subnet）
 3. 源节点：forwarder 识别 .phn 后缀 → 查 claimedSubnets
-   → 找到 nodeId=5738291046 → subnet=<IP_OTHER_070>/24, hop=1
+   → 找到 nodeId=1234567890 → subnet=<IP_OTHER_070>/24, hop=1
 4. 源节点：走 mesh 路由到目标节点
 5. 目标节点：流量从 mesh 进入 forwarder
-6. 目标节点：forwarder 还原 fakeIP → 5738291046.phn
+6. 目标节点：forwarder 还原 fakeIP → 1234567890.phn
 7. 目标节点：识别是自己的 nodeId → 替换为 127.0.0.1
 8. 目标节点：走 Direct 路径，连接 127.0.0.1:port
 9. 本地服务响应
@@ -1496,9 +1496,9 @@ if domain == localNodeID + ".phn" {
 ### 15.4 使用场景
 
 ```bash
-# 从任意节点 SSH 到 nodeId=8472639485736 的节点
-ssh 8472639485736.phn
+# 从任意节点 SSH 到 nodeId=1234567890123 的节点
+ssh 1234567890123.phn
 
 # 访问节点上的 HTTP 服务
-curl http://8472639485736.phn:8080
+curl http://1234567890123.phn:8080
 ```

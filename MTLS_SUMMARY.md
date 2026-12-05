@@ -92,14 +92,14 @@ https://<nodeid>.phn
 1. **部署新版本到 VM**
    ```bash
    make windows
-   scp -P <VM_SSH_PORT> dist/windows-amd64/phaethon.exe <user>@198.51.100.65:/c/temp/
+   scp -P <VM_SSH_PORT> dist/windows-amd64/phaethon.exe <user>@198.51.100.65:<TEMP_DIR>/
    # stop + replace + start
    ```
 
 2. **配置 mTLS**
    ```bash
    # 上传 CA 证书到 VM
-   scp -P <VM_SSH_PORT> ca.crt <user>@198.51.100.65:/c/temp/
+   scp -P <VM_SSH_PORT> ca.crt <user>@198.51.100.65:<TEMP_DIR>/
    
    # 在 VM 上设置
    ./phaethon-db set-client-ca ca.crt
@@ -111,7 +111,7 @@ https://<nodeid>.phn
    # 转换客户端证书
    openssl pkcs12 -export -out client.p12 -inkey client.key -in client.crt
    
-   # 导入到浏览器，访问 https://vm.phn
+   # 导入到浏览器，访问 https://<nodeid>.phn
    ```
 
 ## 技术细节

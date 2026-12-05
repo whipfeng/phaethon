@@ -83,7 +83,7 @@
 ## 诊断日志位置
 
 - gg: `/home/<user>/phaethon-gg/data/logs/phaethon.log`（**已静默**，最后条目 2026-12-01 01:12）
-- edge-c 活动实例: `/volume2/whipfeng/data-migrated/logs/`（`phaethon-v165.log` stdout 也静默；主日志 `/volume2/whipfeng/data/logs/phaethon.log` 为旧实例遗留）
+- edge-c 活动实例: `<DATA_VOLUME>/<user>/data-migrated/logs/`（`phaethon-v165.log` stdout 也静默；主日志 `<DATA_VOLUME>/<user>/data/logs/phaethon.log` 为旧实例遗留）
 - mb: `/Users/<user>/phaethon-test/data/logs/phaethon.log`（**已静默**）
 - qg: `/root/data/logs/phaethon.log`（**已静默**，文件 282MB）
 - 状态快照: `/tmp/evidence-topology-*.json`（mb 本地）

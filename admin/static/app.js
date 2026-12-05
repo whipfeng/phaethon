@@ -1406,7 +1406,8 @@ function updateSubscriptions(data) {
                     </label>
                 </td>
                 <td data-label="Actions">
-                    <button onclick="refreshSub('${escapeHtml(sub.name)}', this)" class="btn btn-sm btn-outline" data-i18n="sub.refresh">🔄 ${(typeof i18n !== 'undefined' ? i18n.t('sub.refresh') : null) || 'Refresh'}</button>
+                    <button onclick="viewSubNodes('${escapeHtml(sub.name)}')" class="btn btn-sm btn-outline" data-i18n="sub.viewNodes">${(typeof i18n !== 'undefined' ? i18n.t('sub.viewNodes') : null) || '📋 Nodes'}</button>
+                    <button onclick="refreshSub('${escapeHtml(sub.name)}', this)" class="btn btn-sm btn-outline" data-i18n="sub.refresh">${(typeof i18n !== 'undefined' ? i18n.t('sub.refresh') : null) || '🔄 Refresh'}</button>
                     <button onclick="editSub('${escapeHtml(sub.name)}')" class="btn btn-sm btn-outline" data-i18n="sub.btnEdit">${(typeof i18n !== 'undefined' ? i18n.t('sub.btnEdit') : null) || 'Edit'}</button>
                     <button onclick="copySub('${escapeHtml(sub.name)}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
                     <button onclick="deleteSub('${escapeHtml(sub.name)}')" class="btn btn-sm btn-danger" data-i18n="sub.btnDelete">${(typeof i18n !== 'undefined' ? i18n.t('sub.btnDelete') : null) || 'Delete'}</button>

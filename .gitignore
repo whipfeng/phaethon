@@ -57,13 +57,8 @@ subscription_cache/
 /screenshots/
 scripts/.env
 
-# AI CLI local state
-.cli-local/
-.cli-local/
+# Local tool state is kept in .git/info/exclude (not tracked in the public repo)
 scripts/signing.key
-
-# Other AI CLI local settings
-.cli-local/
 
 # Local archive (untracked clutter moved here)
 /archive/

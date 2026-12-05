@@ -256,7 +256,7 @@ qgw 因平台为 `windows7` 需单独用 windows7 包。desk-c / desk-b 离线�
   重启脚本可能死在半途；要么用与本机不共命运的通道，要么用一次性计划任务执行重启。
 - 验证（2026-11-24）：任务 `Ready / Docker / S4U / Highest`，watchdog+worker 均属
   `HOSTNAME\<user>`；内置 SSH `ssh <user>@vm.phn` 身份为 Docker、`PSMUX=[] TMUX=[]`、
-  `tmux 3.3.3` 可 `new/list/attach`，原 `agent`/`cli2` 会话不受影响。
+  `tmux 3.3.3` 可 `new/list/attach`，原 CLI 会话不受影响。
 
 ### ms9 / ms10（Linux worker）
 

@@ -1,4 +1,4 @@
-# 会话 <session-id> 交接记录（上下文不可压缩导致中断）
+# 会话交接记录（上下文不可压缩导致中断）
 
 > 创建日期: 2026-11-09
 > 故障会话: `<session-id>`（标题「继续啊」，01:06 开始，10:58 终止）
@@ -125,5 +125,5 @@
 1. **不要整篇 Read 大文件**（本项目 `gvisor-fork/pkg/buffer/*.go`、`tun/route_*` 动辄上千行）：用 `Grep` 定位 + `Read` 带 `offset/limit`。
 2. 长会话要**分批提交**，每批完成即 commit（见 §0 铁律）；本次三批改动全部未提交，一次 rewind 归零。
 3. `--resume` 前若看到 `compacted: false` / `context length has exceeded`，应立即开新会话 + 文档交接，不要继续在同一会话里加内容。
-4. 会话缓存目录 `%LOCALAPPDATA%\agent-cli\sessions\<session-id>-...\` 仍占 657 MB（`events.jsonl` 637 MB + `traces.jsonl` 17 MB）。**在恢复成果提交之前不要删**——它是唯一的历史来源。
+4. 会话缓存目录 `%LOCALAPPDATA%\session-store\sessions\<session-id>-...\` 仍占 657 MB（`events.jsonl` 637 MB + `traces.jsonl` 17 MB）。**在恢复成果提交之前不要删**——它是唯一的历史来源。
 5. 新会话开工建议顺序：先提交恢复成果 → 做批次 1 的部署验证（阶段 6.3）→ 再补完批次 4。

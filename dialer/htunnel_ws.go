@@ -71,7 +71,7 @@ func wsURLFor(proxy *config.Proxy) (*url.URL, string, error) {
 // dialWSConn opens the TCP connection to the WebSocket server, honoring the
 // proxy chain (`via`) exactly like the HTTP long-poll carrier. Dialing direct
 // here used to bypass `via`, so an h_tunnel link with via=SSH (target on the
-// via side's LAN, e.g. 192.0.2.2:<JF_SERVICE_PORT>) timed out.
+// via side's LAN, e.g. 192.0.2.2:<HT_PORT>) timed out.
 func dialWSConn(ctx context.Context, proxy *config.Proxy, u *url.URL) (net.Conn, error) {
 	host := u.Hostname()
 	port := 80

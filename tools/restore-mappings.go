@@ -27,9 +27,9 @@ func main() {
 
 	mappings := []*config.Mapping{
 		{
-			Name:     "htunnel-<JF_SERVICE_PORT>",
+			Name:     "htunnel-service",
 			Type:     "h_tunnel",
-			Port:     <JF_SERVICE_PORT>,
+			Port:     8443,
 			Password: "REDACTED-ROTATE-ME",
 		},
 		{

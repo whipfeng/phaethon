@@ -21,14 +21,14 @@
 | 13:58:00 | QG syslog 最后一条 cron 记录，随后整机失联 |
 | 13:58 之后 | 宿主卡死、无响应（用户现场确认：画面/系统已不响应） |
 | 14:2x（用户操作，时间未精确记录） | 用户在卡死状态下**手动按物理开关**关机 |
-| 14:26:36 | qgw 宿主启动（qgw-host） |
+| 14:26:36 | qgw 宿主启动 |
 | 14:27:02 | qgw EventLog 服务启动（6005），6008 记录上次 13:57:33 关机为意外 |
 | 14:30:45 | qgw 上 VirtualBox VM `phaethon` 启动 |
 | 14:31:10 | QG syslogd 启动，QG OS 恢复 |
 | 14:34:24 | QG v47 pin `succeeded` |
 | 14:47:34–14:47:43 | qgw v47 pin `succeeded` |
 
-## 宿主侧证据（qgw / qgw-host，Win7）
+## 宿主侧证据（qgw 宿主，Win7）
 
 - Event 6008：上一次关机时间为 2026-11-23 13:57:33，标记为**意外**；
 - Event 41（Kernel-Power）：`BugcheckCode=0`、`BugcheckParameter1..4=0x0`、

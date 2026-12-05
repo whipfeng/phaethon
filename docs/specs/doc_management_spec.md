@@ -125,6 +125,8 @@ src/ (生产代码)
 
 本仓库是**公开仓库**。**凡是与本项目运行环境相关的信息，一律视为敏感信息**，禁止进入版本历史（包括代码、文档、脚本、提交信息、tag 信息）。
 
+> **这是一条硬性门禁，不是建议**：任何提交都必须先通过敏感信息扫描；`pre-commit` 未安装或扫描器被绕过时，不得提交、不得推送。违反者按安全事故处理，必须走完整的历史重写流程。
+
 禁止提交的内容：
 
 - 真实公网 / 内网 IP、mesh 节点子网与节点地址；
@@ -145,10 +147,11 @@ src/ (生产代码)
 
 **提交前检查（强制）**：
 
-1. 首次克隆后安装 hook：`git config core.hooksPath .githooks`；
+1. 首次克隆后**必须**安装 hook：`git config core.hooksPath .githooks`；如果本机已有其他 `core.hooksPath`（例如 CLI 注入的 hook），必须把敏感扫描合并进现有 hook 或改用等效门禁，**不得直接跳过**；
 2. `pre-commit` 自动扫描暂存区新增行，命中即拒绝提交（`scripts/sensitive-scan.py --staged`）；
 3. 手动全量审计：`python3 scripts/sensitive-scan.py --tree`；
-4. 新增环境特征值（如新节点网段）时，用 `python3 scripts/sensitive-scan.py --add-prefix16 1.2` / `--add-ip 1.2.3.4` 写入特征表。特征表只保存 SHA-256，明文不入库。
+4. 全历史与提交信息审计：`python3 scripts/sensitive-scan.py --history`、`python3 scripts/sensitive-scan.py --messages`；
+5. 新增环境特征值（如新节点网段）时，用 `python3 scripts/sensitive-scan.py --add-prefix16 1.2` / `--add-ip 1.2.3.4` / `--add-literal <值>` 写入特征表。特征表只保存 SHA-256，明文不入库。
 
 **历史事故处理**：敏感信息一旦进入历史，仅删除当前树无效。按「全量 bundle 备份 → `git filter-repo` 重写全部 refs 与提交信息 → 全历史扫描确认零残留 → force-push → 通知协作者重新克隆」执行。GitHub 端不可达对象可能被服务端缓存一段时间，必要时联系平台清理。
 
@@ -189,7 +192,7 @@ src/ (生产代码)
 
 ## 9. 历史迁移说明
 
-- 2026-12-05：全历史脱敏（环境 IP/网段/端口/用户名/路径/MAC），并引入 `pre-commit` 敏感信息扫描与 §5.1 红线规范；本地运维用证书副本改为未跟踪。
+- 2026-12-05：全历史脱敏（环境 IP/网段/端口/用户名/路径/MAC/内部域名/环境截图），重写提交信息；引入 `pre-commit` 敏感信息扫描与 §5.1 红线规范，扫描器支持 `--tree/--history/--messages`；本地运维用证书副本改为未跟踪。
 - 2026-08-27：新增项目根目录运行时产物规范，将散落在根目录的编译产物（`phaethon*`）、日志（`py-ssh.err`、`*.log`）和 TUN 测试目录（`conf-tun-*`）分别归集到 `bin/`、`logs/`、`tests/e2e/tun/`，并更新 `.gitignore`。
 - 2026-08-26：将 `docs/mdd/` 多层目录结构扁平化为 `docs/` 下 `inputs/`、`specs/`、`plans/`、`tasks/`、`runbooks/`、`templates/`。
 - ADR 文件不再单独存放于 `decisions/`，而是合并到对应 `plans/` 文档的“关键设计决策”章节。

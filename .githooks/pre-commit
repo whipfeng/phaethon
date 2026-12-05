@@ -1,0 +1,10 @@
+#!/bin/sh
+# 敏感信息扫描（公开仓库红线，见 docs/specs/doc_management_spec.md §5.1）
+# 安装: git config core.hooksPath .githooks
+set -e
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+[ -f "$root/.githooks/sensitive-hashes.txt" ] || exit 0
+[ -f "$root/scripts/sensitive-scan.py" ] || exit 0
+
+exec python3 "$root/scripts/sensitive-scan.py" --staged

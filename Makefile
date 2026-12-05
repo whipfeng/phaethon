@@ -6,7 +6,7 @@ DIST_DIR := dist
 GIT_TAG := $(shell git describe --tags --match 'v*' --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -ldflags "-s -w -X main.Version=$(GIT_TAG)"
 
-.PHONY: all clean linux linux-arm64 windows windows7 windows-arm64 darwin-amd64 darwin-arm64 version test-race
+.PHONY: all clean linux linux-arm64 windows windows7 windows-arm64 darwin-amd64 darwin-arm64 version test-race check-sensitive
 
 all: linux linux-arm64 windows windows7 windows-arm64 darwin-amd64 darwin-arm64
 
@@ -56,6 +56,10 @@ version:
 # Linux CI gate for concurrency-sensitive packages. Requires cgo/gcc.
 test-race:
 	CGO_ENABLED=1 go test -race ./mesh ./p2p ./db
+
+# Public-repo red line: scan tracked tree for environment-sensitive values.
+check-sensitive:
+	python3 scripts/sensitive-scan.py --tree
 
 clean:
 	@echo "Cleaning dist directory..."

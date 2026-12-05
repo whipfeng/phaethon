@@ -653,7 +653,7 @@ total samples = 850ms / 15s = 5.67% of one core
 - qg 的 channelDropStats / transitFastPath / uturn / linkNIC；
 - vm 的 channelDropStats；
 - qg 的 goroutine dump（需 QG 以 `--enable-debug-api` 启动）。
-报告写到 vm 的 `/c/temp/stall_report.txt`。
+报告写到 vm 的 `<TEMP_DIR>/stall_report.txt`。
 
 ### 27.3 下一步
 

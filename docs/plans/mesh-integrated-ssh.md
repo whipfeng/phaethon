@@ -59,7 +59,7 @@ else → 维持 adminHandler.ServeConn(conn)   // 443 等行为不变
 ### 3.4 用户侧使用
 
 ```
-ssh -o StrictHostKeyChecking=accept-new admin@nodeid.phn
+ssh -o StrictHostKeyChecking=accept-new admin@example.com
 ```
 （用户名语义：v1 忽略用户名或统一映射到运行用户；页面标注 host key 指纹供比对。）
 

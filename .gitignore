@@ -84,3 +84,12 @@ scripts/signing.key
 
 # Local DB seed helper (contains plaintext proxy credentials)
 /tools/dbadd/
+
+# Local admin client certificate copies (operations only, never commit)
+/client-all.crt
+/client.crt
+/ca.crt
+/admin.pub
+/tools/client-all.crt
+*.csr
+*.srl

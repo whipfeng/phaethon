@@ -54,15 +54,27 @@ func TestMeshLegGetLoopsAdaptToWant(t *testing.T) {
 		t.Fatalf("%s: loops=%d, want %d", what, leg.loops.Count(), n)
 	}
 
+	// Count() is bumped when the controller spawns a loop, before that
+	// goroutine's GET reaches the server, so wait for the requests to land.
+	waitServed := func(what string, n int64) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if atomic.LoadInt64(&served) >= n {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("%s: served=%d, want >= %d", what, atomic.LoadInt64(&served), n)
+	}
+
 	waitCount("initial", meshLegGetLoopsMin)
 
 	// Backlog hint: the passive side says five batches are queued, so the
 	// client must open five loops in total.
 	atomic.StoreInt32(&want, 5)
 	waitCount("grow to X-N=5", 5)
-	if got := atomic.LoadInt64(&served); got < 5 {
-		t.Fatalf("served GETs after growth = %d, want >= 5", got)
-	}
+	waitServed("served GETs after growth", 5)
 
 	// Backlog drained: empty polls with X-N=1 retire loops until the floor.
 	atomic.StoreInt32(&want, 1)

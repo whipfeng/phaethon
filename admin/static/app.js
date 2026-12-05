@@ -4334,6 +4334,10 @@ window.NodeViewer = (function() {
                 td.appendChild(cb);
                 tr.appendChild(td);
             }
+            let actionsHtml = `<button type="button" class="btn btn-sm btn-outline node-viewer-test-btn" data-name="${escapeHtml(node.name)}">${t('nodeViewer.test','Test')}</button>`;
+            if (opts.context === 'subscription') {
+                actionsHtml += ` <button type="button" class="btn btn-sm btn-outline node-viewer-link-btn" data-name="${escapeHtml(node.name)}">${t('nodeViewer.link','Link')}</button>`;
+            }
             const cells = [
                 { html: `<strong>${escapeHtml(node.name)}</strong>` },
                 { html: `<code class="type-badge type-${escapeHtml((node.type || '').toLowerCase())}">${escapeHtml(node.type || '-')}</code>` },
@@ -4341,7 +4345,7 @@ window.NodeViewer = (function() {
                 { text: node.port || '-' },
                 { html: statusHtml(h) },
                 { text: formatLatency(h && h.latencyMs) },
-                { html: `<button type="button" class="btn btn-sm btn-outline node-viewer-test-btn" data-name="${escapeHtml(node.name)}">${t('nodeViewer.test','Test')}</button>` }
+                { html: actionsHtml }
             ];
             cells.forEach(c => {
                 const td = document.createElement('td');
@@ -4596,6 +4600,14 @@ window.NodeViewer = (function() {
     }
 
     document.addEventListener('click', (e) => {
+        const linkBtn = e.target.closest('.node-viewer-link-btn');
+        if (linkBtn) {
+            const node = allNodes.find(n => n.name === linkBtn.dataset.name);
+            if (!node || !opts || opts.context !== 'subscription') return;
+            e.stopPropagation();
+            LinkOverride.open(opts.name, node, () => renderTable());
+            return;
+        }
         const btn = e.target.closest('.node-viewer-test-btn');
         if (!btn) return;
         const name = btn.dataset.name;
@@ -4608,6 +4620,80 @@ window.NodeViewer = (function() {
         open, close, render, testNode, testAll,
         selectAll, clearSelection, selectAlive, toggleSelectAll, save
     };
+})();
+
+// ===== Per-node link overrides (subscription nodes) =====
+window.LinkOverride = (function() {
+    const FIELDS = ['p2p', 'p2p-udp', 'v2', 'udp'];
+    let ctx = null;
+
+    function t(key, fallback) {
+        if (typeof i18n !== 'undefined' && i18n.t) {
+            const v = i18n.t(key);
+            if (v) return v;
+        }
+        return fallback;
+    }
+
+    function fieldEl(key) { return document.getElementById('link-' + key); }
+
+    function open(subName, node, onSaved) {
+        if (!node) return;
+        ctx = { sub: subName, node, onSaved };
+        const title = document.getElementById('link-override-title');
+        if (title) title.textContent = t('link.title', 'Link Options') + ': ' + node.name;
+        const overrides = node.overrides || {};
+        const effective = node.linkOptions || {};
+        FIELDS.forEach(k => {
+            const el = fieldEl(k);
+            if (!el) return;
+            if (Object.prototype.hasOwnProperty.call(overrides, k)) {
+                el.value = overrides[k] ? 'true' : 'false';
+            } else {
+                el.value = '';
+            }
+            const eff = document.getElementById('link-eff-' + k);
+            if (eff) {
+                eff.textContent = t('link.current', 'Effective now') + ': ' +
+                    (effective[k] ? t('link.onValue', 'on') : t('link.offValue', 'off'));
+            }
+        });
+        document.getElementById('link-override-modal').classList.remove('hidden');
+    }
+
+    function close() {
+        document.getElementById('link-override-modal').classList.add('hidden');
+        ctx = null;
+    }
+
+    async function save() {
+        if (!ctx) return;
+        const body = {};
+        FIELDS.forEach(k => {
+            const el = fieldEl(k);
+            const v = el ? el.value : '';
+            body[k] = (v === '') ? null : (v === 'true');
+        });
+        try {
+            const res = await fetch(
+                `./api/subscriptions/${encodeURIComponent(ctx.sub)}/nodes/${encodeURIComponent(ctx.node.name)}/options`,
+                {method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}
+            );
+            if (!res.ok) throw new Error(await res.text());
+            const data = await res.json();
+            ctx.node.linkOptions = data.linkOptions || {};
+            ctx.node.overrides = data.overrides || {};
+            const done = ctx.onSaved;
+            const node = ctx.node;
+            close();
+            if (typeof done === 'function') done(node);
+            showToast(t('link.saved', 'Link options saved'), 'success');
+        } catch (err) {
+            showToast(t('link.saveFailed', 'Save failed') + ': ' + err.message, 'error');
+        }
+    }
+
+    return { open, close, save };
 })();
 
 // ========== Resizable Sidebar ==========

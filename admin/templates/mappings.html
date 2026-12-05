@@ -66,6 +66,32 @@
         </div>
     </div>
 
+    <!-- Subscription Publisher -->
+    <div class="card" id="publish-card">
+        <div class="card-header" data-collapse>
+            <h3><span class="collapse-icon" style="transform:rotate(90deg);">▶</span> <span data-i18n="publish.title">Subscription Publisher</span> (<span id="publish-count">0</span>)</h3>
+            <button onclick="showAddPublish()" class="btn btn-primary btn-sm" data-i18n="publish.add">+ Add Publisher</button>
+        </div>
+        <p class="text-muted text-small" style="padding: 0 1rem;" data-i18n="publish.help">Each publisher token renders one Clash subscription. The full token is shown only once when created or rotated.</p>
+        <div class="table-responsive">
+            <table class="data-table" id="publish-table">
+                <thead>
+                    <tr>
+                        <th data-i18n="publish.name">Name</th>
+                        <th data-i18n="publish.status">Status</th>
+                        <th data-i18n="publish.entries">Nodes</th>
+                        <th data-i18n="publish.address">Address</th>
+                        <th data-i18n="publish.lastUsed">Last Used</th>
+                        <th data-i18n="proxy.actions">Actions</th>
+                    </tr>
+                </thead>
+                <tbody id="publish-tbody">
+                    <tr><td colspan="6" class="text-muted" data-i18n="publish.loading">Loading...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
     <!-- Listening Ports Summary -->
     {{$hasPorts := false}}
     {{range .Mappings}}{{if and (not .ReverseAddress) .IsEnabled}}{{$hasPorts = true}}{{end}}{{end}}
@@ -213,6 +239,105 @@
         </div>
     </div>
 </div>
+
+<!-- Add/Edit Publisher Modal -->
+<div id="publish-modal" class="modal hidden">
+    <div class="modal-content modal-lg">
+        <div class="modal-header">
+            <h3 id="publish-modal-title" data-i18n="publish.modalAdd">Add Publisher</h3>
+            <button onclick="closePublishModal()" class="close-btn">&times;</button>
+        </div>
+        <div class="modal-body">
+            <div class="form-row">
+                <div class="form-group" style="flex: 1;">
+                    <label><span data-i18n="publish.name">Name</span> *</label>
+                    <input type="text" id="publish-name" placeholder="mobile">
+                </div>
+                <div class="form-group">
+                    <label data-i18n="common.enabled">Enabled</label>
+                    <label class="switch">
+                        <input type="checkbox" id="publish-enabled" checked>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+            </div>
+            <div class="form-row">
+                <div class="form-group" style="flex: 1;">
+                    <label data-i18n="publish.expiry">Expiry</label>
+                    <select id="publish-expiry" onchange="onPublishExpiryChange()">
+                        <option value="never" data-i18n="publish.expiryNever">Never</option>
+                        <option value="7" data-i18n="publish.expiry7">7 days</option>
+                        <option value="30" data-i18n="publish.expiry30">30 days</option>
+                        <option value="custom" data-i18n="publish.expiryCustom">Custom</option>
+                    </select>
+                </div>
+                <div class="form-group hidden" id="publish-expiry-custom-wrap" style="flex: 1;">
+                    <label data-i18n="publish.expiryDate">Expiry Date</label>
+                    <input type="datetime-local" id="publish-expiry-custom">
+                </div>
+            </div>
+
+            <h4 style="margin-top: 1rem;" data-i18n="publish.nodes">Nodes</h4>
+            <div class="form-row" style="align-items: flex-end;">
+                <div class="form-group" style="flex: 1;">
+                    <label data-i18n="publish.source">Source</label>
+                    <select id="publish-source-select"></select>
+                </div>
+                <div class="form-group">
+                    <button type="button" class="btn btn-outline" onclick="addPublishEntry()" data-i18n="publish.addNode">Add Node</button>
+                </div>
+            </div>
+            <div class="table-responsive">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th data-i18n="publish.nodeName">Node Name</th>
+                            <th data-i18n="publish.source">Source</th>
+                            <th>P2P</th>
+                            <th>P2P UDP</th>
+                            <th>V2</th>
+                            <th>UDP</th>
+                            <th data-i18n="publish.server">Server</th>
+                            <th data-i18n="publish.port">Port</th>
+                            <th></th>
+                        </tr>
+                    </thead>
+                    <tbody id="publish-entries-tbody"></tbody>
+                </table>
+            </div>
+        </div>
+        <div class="form-actions">
+            <button type="button" onclick="closePublishModal()" class="btn btn-outline" data-i18n="common.cancel">Cancel</button>
+            <button type="button" onclick="savePublish()" class="btn btn-primary" data-i18n="common.save">Save</button>
+        </div>
+    </div>
+</div>
+
+<!-- Publish token result (shown once) -->
+<div id="publish-result-modal" class="modal hidden">
+    <div class="modal-content">
+        <div class="modal-header">
+            <h3 data-i18n="publish.tokenTitle">Token</h3>
+            <button onclick="closePublishResult()" class="close-btn">&times;</button>
+        </div>
+        <div class="modal-body">
+            <p class="text-muted text-small" data-i18n="publish.tokenHelp">Copy it now. It will not be shown again.</p>
+            <div class="form-group">
+                <label data-i18n="publish.token">Token</label>
+                <input type="text" id="publish-result-token" readonly>
+            </div>
+            <div class="form-group">
+                <label data-i18n="publish.url">Subscription URL</label>
+                <input type="text" id="publish-result-url" readonly>
+            </div>
+        </div>
+        <div class="form-actions">
+            <button type="button" class="btn btn-outline" onclick="copyPublishResult()" data-i18n="publish.copy">Copy</button>
+            <button type="button" class="btn btn-primary" onclick="closePublishResult()" data-i18n="publish.close">Close</button>
+        </div>
+    </div>
+</div>
+
 <script>
 var mappings = {{json .Mappings}};
 
@@ -456,5 +581,356 @@ function closeMapModal() {
 }
 
 toggleMappingFields();
+
+// ===== Subscription publisher =====
+var publishState = { tokens: [], sources: null, entries: [], editing: '' };
+
+function pubT(key, fallback) {
+    if (typeof i18n !== 'undefined' && i18n.t) {
+        const v = i18n.t(key);
+        if (v) return v;
+    }
+    return fallback;
+}
+
+function fmtPublishTime(s) {
+    if (!s) return '-';
+    const d = new Date(s);
+    return isNaN(d.getTime()) ? '-' : d.toLocaleString();
+}
+
+function publishSourceLabel(e) {
+    const src = publishState.sources || {mappings: [], subscriptions: []};
+    if (e.source_kind === 'mapping') {
+        const m = (src.mappings || []).find(x => x.name === e.source_ref);
+        return m ? `[mapping] ${m.name} (${m.type}:${m.port})` : `[mapping] ${e.source_ref}`;
+    }
+    return `[sub] ${e.source_ref} / ${e.node_ref}`;
+}
+
+async function loadPublishTokens() {
+    const tbody = document.getElementById('publish-tbody');
+    if (!tbody) return;
+    try {
+        const res = await fetch('./api/publish-tokens');
+        if (!res.ok) throw new Error(await res.text());
+        publishState.tokens = await res.json() || [];
+    } catch (err) {
+        tbody.innerHTML = `<tr><td colspan="6" class="text-muted">${escapeHtml(err.message)}</td></tr>`;
+        return;
+    }
+    const count = document.getElementById('publish-count');
+    if (count) count.textContent = publishState.tokens.length;
+    if (publishState.tokens.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="6" class="text-muted">${pubT('publish.empty', 'No publishers defined.')}</td></tr>`;
+        return;
+    }
+    tbody.innerHTML = publishState.tokens.map(tok => {
+        const status = tok.enabled
+            ? `<span class="badge badge-info">${pubT('common.enabled', 'Enabled')}</span>`
+            : `<span class="badge">${pubT('common.disabled', 'Disabled')}</span>`;
+        const expiry = tok.expires_at ? `<div class="text-muted text-small">${pubT('publish.expiresAt', 'Expires')}: ${escapeHtml(fmtPublishTime(tok.expires_at))}</div>` : '';
+        const addr = `<code>…/sub/${escapeHtml(tok.prefix)}…</code>`;
+        return `<tr data-name="${escapeHtml(tok.name)}">
+            <td><strong>${escapeHtml(tok.name)}</strong></td>
+            <td>${status}${expiry}</td>
+            <td>${(tok.entries || []).length}</td>
+            <td>${addr}</td>
+            <td>${escapeHtml(fmtPublishTime(tok.last_used_at))}</td>
+            <td>
+                <label class="switch" title="${pubT('common.enabled', 'Enabled')}">
+                    <input type="checkbox" ${tok.enabled ? 'checked' : ''} onchange="togglePublish('${escapeHtml(tok.name)}', this.checked)">
+                    <span class="slider"></span>
+                </label>
+                <button type="button" class="btn btn-sm btn-outline" onclick="editPublish('${escapeHtml(tok.name)}')" data-i18n="proxy.btnEdit">Edit</button>
+                <button type="button" class="btn btn-sm btn-outline" onclick="rotatePublish('${escapeHtml(tok.name)}')" data-i18n="publish.rotate">Rotate</button>
+                <button type="button" class="btn btn-sm btn-danger" onclick="deletePublish('${escapeHtml(tok.name)}')" data-i18n="proxy.btnDelete">Delete</button>
+            </td>
+        </tr>`;
+    }).join('');
+}
+
+async function ensurePublishSources() {
+    if (publishState.sources) return publishState.sources;
+    const res = await fetch('./api/publish-sources');
+    if (!res.ok) throw new Error(await res.text());
+    publishState.sources = await res.json();
+    renderPublishSourceOptions();
+    return publishState.sources;
+}
+
+function renderPublishSourceOptions() {
+    const sel = document.getElementById('publish-source-select');
+    if (!sel) return;
+    const src = publishState.sources || {mappings: [], subscriptions: []};
+    const opts = [`<option value="">${escapeHtml(pubT('publish.selectSource', 'Select source...'))}</option>`];
+    (src.mappings || []).forEach(m => {
+        opts.push(`<option value="mapping:${encodeURIComponent(m.name)}">${escapeHtml(`[mapping] ${m.name} (${m.type}:${m.port})`)}</option>`);
+    });
+    (src.subscriptions || []).forEach(sub => {
+        (sub.nodes || []).forEach(n => {
+            opts.push(`<option value="subscription:${encodeURIComponent(sub.name)}:${encodeURIComponent(n.name)}">${escapeHtml(`[sub] ${sub.name} / ${n.name} (${n.server}:${n.port})`)}</option>`);
+        });
+    });
+    sel.innerHTML = opts.join('');
+}
+
+function renderPublishEntries() {
+    const tbody = document.getElementById('publish-entries-tbody');
+    if (!tbody) return;
+    if (publishState.entries.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="9" class="text-muted">${pubT('publish.noNodes', 'No nodes yet.')}</td></tr>`;
+        return;
+    }
+    tbody.innerHTML = publishState.entries.map((e, i) => {
+        const cb = (cls, v) => `<input type="checkbox" class="${cls}" ${v ? 'checked' : ''}>`;
+        return `<tr data-index="${i}">
+            <td><input type="text" class="pub-name" value="${escapeHtml(e.name || '')}" placeholder="${escapeHtml(e.node_ref || e.source_ref)}"></td>
+            <td class="text-small">${escapeHtml(publishSourceLabel(e))}</td>
+            <td>${cb('pub-p2p', e.p2p)}</td>
+            <td>${cb('pub-p2p-udp', e['p2p-udp'])}</td>
+            <td>${cb('pub-v2', e.v2)}</td>
+            <td>${cb('pub-udp', e.udp)}</td>
+            <td><input type="text" class="pub-server" value="${escapeHtml(e.server || '')}" placeholder="${pubT('publish.auto', 'auto')}"></td>
+            <td><input type="number" class="pub-port" min="0" max="65535" value="${e.port || ''}" placeholder="${pubT('publish.auto', 'auto')}"></td>
+            <td><button type="button" class="btn btn-sm btn-danger" onclick="removePublishEntry(${i})">×</button></td>
+        </tr>`;
+    }).join('');
+}
+
+async function showAddPublish() {
+    publishState.editing = '';
+    publishState.entries = [];
+    document.getElementById('publish-modal-title').textContent = pubT('publish.modalAdd', 'Add Publisher');
+    document.getElementById('publish-name').value = '';
+    document.getElementById('publish-enabled').checked = true;
+    document.getElementById('publish-expiry').value = 'never';
+    document.getElementById('publish-expiry-custom-wrap').classList.add('hidden');
+    document.getElementById('publish-expiry-custom').value = '';
+    renderPublishEntries();
+    document.getElementById('publish-modal').classList.remove('hidden');
+    try {
+        await ensurePublishSources();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function editPublish(name) {
+    const tok = publishState.tokens.find(x => x.name === name);
+    if (!tok) return;
+    publishState.editing = name;
+    publishState.entries = (tok.entries || []).map(e => Object.assign({}, e));
+    document.getElementById('publish-modal-title').textContent = pubT('publish.modalEdit', 'Edit Publisher');
+    document.getElementById('publish-name').value = tok.name;
+    document.getElementById('publish-enabled').checked = !!tok.enabled;
+    setPublishExpiry(tok.expires_at);
+    renderPublishEntries();
+    document.getElementById('publish-modal').classList.remove('hidden');
+    try {
+        await ensurePublishSources();
+        renderPublishEntries();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+function setPublishExpiry(expiresAt) {
+    const sel = document.getElementById('publish-expiry');
+    const wrap = document.getElementById('publish-expiry-custom-wrap');
+    const input = document.getElementById('publish-expiry-custom');
+    if (!expiresAt) {
+        sel.value = 'never';
+        wrap.classList.add('hidden');
+        input.value = '';
+        return;
+    }
+    const d = new Date(expiresAt);
+    const days = (d.getTime() - Date.now()) / 86400000;
+    if (Math.abs(days - 7) < 1) {
+        sel.value = '7';
+        wrap.classList.add('hidden');
+    } else if (Math.abs(days - 30) < 1) {
+        sel.value = '30';
+        wrap.classList.add('hidden');
+    } else {
+        sel.value = 'custom';
+        wrap.classList.remove('hidden');
+        input.value = new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    }
+}
+
+function onPublishExpiryChange() {
+    const v = document.getElementById('publish-expiry').value;
+    document.getElementById('publish-expiry-custom-wrap').classList.toggle('hidden', v !== 'custom');
+}
+
+function collectPublishExpiry() {
+    const v = document.getElementById('publish-expiry').value;
+    if (v === 'never') return null;
+    if (v === 'custom') {
+        const raw = document.getElementById('publish-expiry-custom').value;
+        if (!raw) return null;
+        return new Date(raw).toISOString();
+    }
+    return new Date(Date.now() + parseInt(v, 10) * 86400000).toISOString();
+}
+
+async function addPublishEntry() {
+    const sel = document.getElementById('publish-source-select');
+    const val = sel ? sel.value : '';
+    if (!val) return;
+    const parts = val.split(':');
+    const e = {
+        name: '',
+        source_kind: parts[0],
+        source_ref: decodeURIComponent(parts[1] || ''),
+        node_ref: parts[0] === 'subscription' ? decodeURIComponent(parts[2] || '') : '',
+        p2p: false,
+        'p2p-udp': false,
+        v2: false,
+        udp: false,
+        server: '',
+        port: 0,
+    };
+    if (e.source_kind === 'subscription') {
+        const src = publishState.sources || {subscriptions: []};
+        const sub = (src.subscriptions || []).find(s => s.name === e.source_ref);
+        const node = sub && (sub.nodes || []).find(n => n.name === e.node_ref);
+        if (node) {
+            e.p2p = !!node.p2p;
+            e['p2p-udp'] = !!node['p2p-udp'];
+            e.v2 = !!node.v2;
+            e.udp = !!node.udp;
+        }
+    }
+    const dup = publishState.entries.some(x => x.source_kind === e.source_kind && x.source_ref === e.source_ref && x.node_ref === e.node_ref);
+    if (dup) {
+        showToast(pubT('publish.duplicate', 'Node already added'), 'info');
+        return;
+    }
+    publishState.entries.push(e);
+    renderPublishEntries();
+}
+
+function removePublishEntry(index) {
+    publishState.entries.splice(index, 1);
+    renderPublishEntries();
+}
+
+function collectPublishEntries() {
+    const rows = document.querySelectorAll('#publish-entries-tbody tr[data-index]');
+    return Array.from(rows).map(tr => {
+        const base = publishState.entries[parseInt(tr.dataset.index, 10)];
+        return {
+            name: tr.querySelector('.pub-name').value.trim(),
+            source_kind: base.source_kind,
+            source_ref: base.source_ref,
+            node_ref: base.node_ref,
+            p2p: tr.querySelector('.pub-p2p').checked,
+            'p2p-udp': tr.querySelector('.pub-p2p-udp').checked,
+            v2: tr.querySelector('.pub-v2').checked,
+            udp: tr.querySelector('.pub-udp').checked,
+            server: tr.querySelector('.pub-server').value.trim(),
+            port: parseInt(tr.querySelector('.pub-port').value, 10) || 0,
+        };
+    });
+}
+
+async function savePublish() {
+    const name = document.getElementById('publish-name').value.trim();
+    if (!name) {
+        showToast(pubT('publish.nameRequired', 'Name is required'), 'error');
+        return;
+    }
+    const payload = {
+        name: name,
+        enabled: document.getElementById('publish-enabled').checked,
+        expires_at: collectPublishExpiry(),
+        entries: collectPublishEntries(),
+    };
+    const editing = publishState.editing;
+    try {
+        const res = editing
+            ? await fetch(`./api/publish-tokens/${encodeURIComponent(editing)}`, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)})
+            : await fetch('./api/publish-tokens', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        closePublishModal();
+        await loadPublishTokens();
+        if (data.token) showPublishResult(data.token);
+        showToast(pubT('publish.saved', 'Publisher saved'), 'success');
+    } catch (err) {
+        showToast(pubT('publish.saveFailed', 'Save failed') + ': ' + err.message, 'error');
+    }
+}
+
+async function togglePublish(name, enabled) {
+    const tok = publishState.tokens.find(x => x.name === name);
+    if (!tok) return;
+    const payload = {name: tok.name, enabled: enabled, expires_at: tok.expires_at || null, entries: tok.entries || []};
+    try {
+        const res = await fetch(`./api/publish-tokens/${encodeURIComponent(name)}`, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+        if (!res.ok) throw new Error(await res.text());
+        await loadPublishTokens();
+    } catch (err) {
+        showToast(pubT('publish.saveFailed', 'Save failed') + ': ' + err.message, 'error');
+    }
+}
+
+function rotatePublish(name) {
+    showConfirm(pubT('publish.confirmRotate', 'Rotate this token? The old token stops working immediately.') + ' "' + name + '"?', async () => {
+        try {
+            const res = await fetch(`./api/publish-tokens/${encodeURIComponent(name)}/rotate`, {method: 'POST'});
+            if (!res.ok) throw new Error(await res.text());
+            const data = await res.json();
+            await loadPublishTokens();
+            if (data.token) showPublishResult(data.token);
+        } catch (err) {
+            showToast(pubT('publish.saveFailed', 'Save failed') + ': ' + err.message, 'error');
+        }
+    });
+}
+
+function deletePublish(name) {
+    showConfirm(pubT('publish.confirmDelete', 'Delete publisher') + ' "' + name + '"?', async () => {
+        try {
+            const res = await fetch(`./api/publish-tokens/${encodeURIComponent(name)}`, {method: 'DELETE'});
+            if (!res.ok) throw new Error(await res.text());
+            await loadPublishTokens();
+        } catch (err) {
+            showToast(pubT('publish.saveFailed', 'Save failed') + ': ' + err.message, 'error');
+        }
+    });
+}
+
+function publishURL(token) {
+    return new URL(`sub/${token}`, document.baseURI).href;
+}
+
+function showPublishResult(token) {
+    document.getElementById('publish-result-token').value = token;
+    document.getElementById('publish-result-url').value = publishURL(token);
+    document.getElementById('publish-result-modal').classList.remove('hidden');
+}
+
+function closePublishResult() {
+    document.getElementById('publish-result-modal').classList.add('hidden');
+}
+
+function copyPublishResult() {
+    const url = document.getElementById('publish-result-url').value;
+    navigator.clipboard.writeText(url).then(() => {
+        showToast(pubT('publish.copied', 'Copied'), 'success');
+    }).catch(err => {
+        showToast(pubT('publish.copyFailed', 'Copy failed') + ': ' + err.message, 'error');
+    });
+}
+
+function closePublishModal() {
+    document.getElementById('publish-modal').classList.add('hidden');
+}
+
+loadPublishTokens();
 </script>
 {{end}}

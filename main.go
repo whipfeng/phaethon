@@ -3059,6 +3059,11 @@ func startSubscriptionRefresh(subscriptions []*config.Subscription) chan struct{
 }
 
 func refreshSubscription(sub *config.Subscription) error {
+	// Pick up consumer-side overrides edited since startup so the runtime pool
+	// keeps honoring them.
+	if fresh, ferr := db.GetSubscription(sub.Name); ferr == nil && fresh != nil {
+		sub.Overrides = fresh.Overrides
+	}
 	// Resolve proxy for subscription URL via rules
 	subHost, subPort, _ := parseTestURL(sub.URL)
 	req := config.NewConnectRequest("tcp", subHost, subPort)
@@ -3120,6 +3125,11 @@ func refreshSubscription(sub *config.Subscription) error {
 	}
 
 	sub.SetNodes(proxies)
+	if sub.SyncOverrides() {
+		if perr := db.PutSubscription(sub); perr != nil {
+			util.LogModuleWarn("system", "prune subscription overrides %s failed: %v", sub.Name, perr)
+		}
+	}
 	if !fromDB {
 		// Persist the freshly fetched pool; the DB fallback path is already there.
 		sub.SubMu.RLock()

@@ -35,6 +35,7 @@
                             </label>
                         </td>
                         <td data-label="Actions">
+                            <button onclick="viewSubNodes('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="sub.viewNodes">📋 Nodes</button>
                             <button onclick="refreshSub('{{.Name}}', this)" class="btn btn-sm btn-outline" data-i18n="sub.refresh">🔄 Refresh</button>
                             <button onclick="editSub('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="sub.btnEdit">Edit</button>
                             <button onclick="copySub('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
@@ -213,6 +214,24 @@ async function refreshSub(name, btn) {
         btn.disabled = false;
         btn.innerHTML = originalHTML;
     }
+}
+
+function viewSubNodes(name) {
+    const title = (typeof i18n !== 'undefined' ? i18n.t('sub.nodesTitle') : 'Subscription Nodes') + ': ' + name;
+    NodeViewer.open({
+        context: 'subscription',
+        name: name,
+        title: title,
+        mode: 'table',
+        selectable: false,
+        showHealthUrl: false,
+        nodes: async () => {
+            const res = await fetch(`./api/subscriptions/${encodeURIComponent(name)}/nodes`);
+            if (!res.ok) throw new Error(await res.text());
+            return await res.json();
+        },
+        healthEndpoint: (nodeName) => `./api/subscriptions/${encodeURIComponent(name)}/health-check/${encodeURIComponent(nodeName)}`,
+    });
 }
 
 function closeSubModal() {

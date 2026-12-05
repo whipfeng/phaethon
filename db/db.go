@@ -32,6 +32,7 @@ var (
 	BucketPackages          = []byte("packages")           // 套餐配置
 	BucketCertificates      = []byte("certificates")       // TLS 证书
 	BucketAPIKeys           = []byte("api-keys")           // API 密钥
+	BucketPublishTokens     = []byte("publish-tokens")     // 订阅发布 token
 	BucketWebhooks          = []byte("webhooks")           // Webhook 配置
 	BucketLogs              = []byte("logs")               // 日志配置
 
@@ -69,6 +70,7 @@ func configBuckets() [][]byte {
 		BucketPackages,
 		BucketCertificates,
 		BucketAPIKeys,
+		BucketPublishTokens,
 		BucketWebhooks,
 		BucketLogs,
 	}

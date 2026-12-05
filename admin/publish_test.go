@@ -1,0 +1,151 @@
+package admin
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"phaethon/config"
+	"phaethon/db"
+)
+
+func initPublishTestDB(t *testing.T) {
+	t.Helper()
+	if err := db.Init(filepath.Join(t.TempDir(), "publish-test.db")); err != nil {
+		t.Fatalf("db init: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+}
+
+func putPublishToken(t *testing.T, secret string, enabled bool, expiresAt *time.Time) {
+	t.Helper()
+	if err := db.PutPublishToken(&config.PublishToken{
+		ID: db.HashAPIKey(secret), Name: secret, Prefix: secret[:12],
+		Enabled: enabled, ExpiresAt: expiresAt, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("put publish token: %v", err)
+	}
+}
+
+func TestHandlePublishSubFailuresLookIdentical(t *testing.T) {
+	initPublishTestDB(t)
+	past := time.Now().Add(-time.Minute)
+	putPublishToken(t, "phs_unknown0000", true, nil)
+	putPublishToken(t, "phs_disabled00", false, nil)
+	putPublishToken(t, "phs_expired000", true, &past)
+	putPublishToken(t, "phs_valid00000", true, nil)
+
+	s := &AdminServer{}
+	do := func(path, method string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		s.handlePublishSub(rec, httptest.NewRequest(method, path, nil))
+		return rec
+	}
+
+	for _, secret := range []string{"phs_doesnotexist", "phs_disabled00", "phs_expired000"} {
+		if rec := do("/sub/"+secret, http.MethodGet); rec.Code != http.StatusNotFound {
+			t.Fatalf("%s: status %d, want 404", secret, rec.Code)
+		}
+	}
+	if rec := do("/sub/phk_admin_token", http.MethodGet); rec.Code != http.StatusNotFound {
+		t.Fatalf("admin token must not authenticate: status %d, want 404", rec.Code)
+	}
+	if rec := do("/sub/"+"phs_valid00000", http.MethodPost); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST: status %d, want 405", rec.Code)
+	}
+
+	rec := do("/sub/"+"phs_valid00000", http.MethodGet)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid token: status %d body %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/yaml") {
+		t.Fatalf("content type = %q", ct)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("cache-control = %q", rec.Header().Get("Cache-Control"))
+	}
+	if strings.TrimSpace(rec.Body.String()) != "proxies: []" {
+		t.Fatalf("body = %q", rec.Body.String())
+	}
+
+	// A successful fetch records last-used once.
+	tok, err := db.FindPublishTokenBySecret("phs_valid00000")
+	if err != nil || tok == nil || tok.LastUsedAt == nil {
+		t.Fatalf("last_used_at not recorded: %+v err=%v", tok, err)
+	}
+}
+
+func TestHandlePublishSubRateLimit(t *testing.T) {
+	initPublishTestDB(t)
+	secret := "phs_ratelimit00"
+	putPublishToken(t, secret, true, nil)
+
+	s := &AdminServer{}
+	do := func() int {
+		rec := httptest.NewRecorder()
+		s.handlePublishSub(rec, httptest.NewRequest(http.MethodGet, "/sub/"+secret, nil))
+		return rec.Code
+	}
+	for i := 0; i < publishRateLimit; i++ {
+		if code := do(); code != http.StatusOK {
+			t.Fatalf("request %d: status %d, want 200", i+1, code)
+		}
+	}
+	if code := do(); code != http.StatusTooManyRequests {
+		t.Fatalf("over limit: status %d, want 429", code)
+	}
+}
+
+func TestSubscriptionNodeOptionsPatchAndClear(t *testing.T) {
+	initPublishTestDB(t)
+	if err := db.PutSubscription(&config.Subscription{Name: "s", URL: "https://example.com/sub"}); err != nil {
+		t.Fatalf("put subscription: %v", err)
+	}
+	if err := db.PutSubscriptionNodes("s", map[string]*config.Proxy{
+		"a/b": {Name: "a/b", Type: "trojan", Server: "1.1.1.1", Port: 443},
+	}); err != nil {
+		t.Fatalf("put nodes: %v", err)
+	}
+
+	s := &AdminServer{}
+	patch := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPatch,
+			"/api/subscriptions/s/nodes/a%2Fb/options", strings.NewReader(body))
+		s.apiSubscriptionActions(rec, req)
+		return rec
+	}
+
+	rec := patch(`{"p2p":true,"udp":false}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch: status %d body %s", rec.Code, rec.Body.String())
+	}
+	sub, err := db.GetSubscription("s")
+	if err != nil || sub == nil {
+		t.Fatalf("load subscription: %v", err)
+	}
+	ov, ok := sub.Overrides["a/b"]
+	if !ok || ov.P2P == nil || !*ov.P2P || ov.UDP == nil || *ov.UDP {
+		t.Fatalf("overrides not stored: %+v", sub.Overrides)
+	}
+
+	rec = patch(`{"p2p":null,"p2p-udp":null,"v2":null,"udp":null}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear: status %d body %s", rec.Code, rec.Body.String())
+	}
+	sub, err = db.GetSubscription("s")
+	if err != nil || sub == nil {
+		t.Fatalf("reload subscription: %v", err)
+	}
+	if len(sub.Overrides) != 0 {
+		t.Fatalf("all-nil patch must clear overrides: %+v", sub.Overrides)
+	}
+
+	rec = patch(`{"nope":true}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown option: status %d, want 400", rec.Code)
+	}
+}

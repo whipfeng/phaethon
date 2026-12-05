@@ -18,8 +18,8 @@ func TestInteractiveInitAsksOneQuestionAtATime(t *testing.T) {
 	}
 	defer Close()
 
-	// answer 1: default bind, 2: default port, 3: no auth, 4: explicit node id.
-	in := strings.NewReader("\n\n\nint-test-node\n")
+	// answer 1: default bind, 2: default port, 3: no auth, 4: node id, 5: skip subscription.
+	in := strings.NewReader("\n\n\nint-test-node\n\n")
 	out := new(strings.Builder)
 
 	if err := interactiveInit(bufio.NewReader(in), out, false); err != nil {
@@ -49,10 +49,33 @@ func TestInteractiveInitAsksOneQuestionAtATime(t *testing.T) {
 	}
 
 	printed := out.String()
-	for _, want := range []string{"[1/4]", "[2/4]", "[3/4]", "[4/4]"} {
+	for _, want := range []string{"[1/5]", "[2/5]", "[3/5]", "[4/5]", "[5/5]"} {
 		if !strings.Contains(printed, want) {
 			t.Fatalf("output missing %s:\n%s", want, printed)
 		}
+	}
+}
+
+// TestInteractiveInitStoresSubscription covers the optional 5th step: a valid
+// http(s) URL becomes the default subscription, and the wizard still completes.
+func TestInteractiveInitStoresSubscription(t *testing.T) {
+	if err := Init(filepath.Join(t.TempDir(), "test.db")); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer Close()
+
+	in := strings.NewReader("\n\n\nint-sub-node\nhttps://example.com/sub\n")
+	out := new(strings.Builder)
+	if err := interactiveInit(bufio.NewReader(in), out, false); err != nil {
+		t.Fatalf("interactiveInit failed: %v\noutput:\n%s", err, out.String())
+	}
+
+	sub, err := GetSubscription("default")
+	if err != nil {
+		t.Fatalf("GetSubscription failed: %v", err)
+	}
+	if sub == nil || sub.URL != "https://example.com/sub" {
+		t.Fatalf("subscription = %+v, want default with URL", sub)
 	}
 }
 

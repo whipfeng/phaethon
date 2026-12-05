@@ -1,0 +1,440 @@
+package admin
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"phaethon/config"
+	"phaethon/db"
+	"phaethon/util"
+)
+
+const publishTokenPrefix = "phs_"
+
+func newPublishSecret() (string, string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", "", err
+	}
+	secret := publishTokenPrefix + base64.RawURLEncoding.EncodeToString(buf)
+	prefix := secret
+	if len(prefix) > 12 {
+		prefix = prefix[:12]
+	}
+	return secret, prefix, nil
+}
+
+// apiPublishTokens handles GET/POST /api/publish-tokens.
+func (s *AdminServer) apiPublishTokens(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		tokens, err := db.ListPublishTokens()
+		if err != nil {
+			httpError(w, "load fail: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		jsonResponse(w, tokens)
+
+	case http.MethodPost:
+		var req publishTokenRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			httpError(w, "parse fail: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		name, entries, err := req.normalize()
+		if err != nil {
+			httpError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if existing, _ := findPublishTokenByName(name); existing != nil {
+			httpError(w, "name already exists", http.StatusConflict)
+			return
+		}
+		secret, prefix, err := newPublishSecret()
+		if err != nil {
+			httpError(w, "generate token fail: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		now := time.Now()
+		t := &config.PublishToken{
+			ID:        db.HashAPIKey(secret),
+			Name:      name,
+			Prefix:    prefix,
+			Enabled:   req.enabled(),
+			ExpiresAt: req.ExpiresAt,
+			CreatedAt: now,
+			Entries:   entries,
+		}
+		if err := db.PutPublishToken(t); err != nil {
+			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		util.LogModuleInfo("admin", "publish token created: name=%s prefix=%s entries=%d", name, prefix, len(entries))
+		jsonResponse(w, map[string]interface{}{"token": secret, "record": t})
+
+	default:
+		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// apiPublishTokenItem handles /api/publish-tokens/{name} and its actions.
+func (s *AdminServer) apiPublishTokenItem(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/publish-tokens/")
+	if rest == "" {
+		httpError(w, "invalid name", http.StatusBadRequest)
+		return
+	}
+	parts := strings.SplitN(rest, "/", 2)
+	name, _ := url.PathUnescape(parts[0])
+	action := ""
+	if len(parts) == 2 {
+		action = parts[1]
+	}
+	if name == "" {
+		httpError(w, "invalid name", http.StatusBadRequest)
+		return
+	}
+	t, err := findPublishTokenByName(name)
+	if err != nil || t == nil {
+		httpError(w, "not found", http.StatusNotFound)
+		return
+	}
+
+	switch {
+	case action == "rotate":
+		if r.Method != http.MethodPost {
+			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		secret, prefix, err := newPublishSecret()
+		if err != nil {
+			httpError(w, "generate token fail: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		oldID := t.ID
+		t.ID = db.HashAPIKey(secret)
+		t.Prefix = prefix
+		t.LastUsedAt = nil
+		// Write the new record first so a failed write leaves the old token
+		// working instead of locking the publisher out.
+		if err := db.PutPublishToken(t); err != nil {
+			httpError(w, "rotate fail: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if oldID != "" && oldID != t.ID {
+			if err := db.DeletePublishToken(oldID); err != nil {
+				util.LogModuleWarn("admin", "publish token rotate: drop old %s failed: %v", t.Name, err)
+			}
+		}
+		util.LogModuleInfo("admin", "publish token rotated: name=%s prefix=%s", name, prefix)
+		jsonResponse(w, map[string]interface{}{"token": secret, "record": t})
+
+	case action == "renew":
+		if r.Method != http.MethodPost {
+			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			ExpiresAt *time.Time `json:"expires_at"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			httpError(w, "parse fail: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		t.ExpiresAt = req.ExpiresAt
+		if err := db.PutPublishToken(t); err != nil {
+			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		jsonResponse(w, t)
+
+	case action != "":
+		httpError(w, "not found", http.StatusNotFound)
+
+	case r.Method == http.MethodPut:
+		var req publishTokenRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			httpError(w, "parse fail: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		newName, entries, err := req.normalize()
+		if err != nil {
+			httpError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if newName != name {
+			if other, _ := findPublishTokenByName(newName); other != nil {
+				httpError(w, "name already exists", http.StatusConflict)
+				return
+			}
+		}
+		t.Name = newName
+		t.Enabled = req.enabled()
+		t.ExpiresAt = req.ExpiresAt
+		t.Entries = entries
+		if err := db.PutPublishToken(t); err != nil {
+			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		jsonResponse(w, t)
+
+	case r.Method == http.MethodDelete:
+		if err := db.DeletePublishToken(t.ID); err != nil {
+			httpError(w, "delete fail: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		util.LogModuleInfo("admin", "publish token deleted: name=%s prefix=%s", t.Name, t.Prefix)
+		jsonResponse(w, map[string]interface{}{"ok": true})
+
+	default:
+		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// apiPublishSources lists mappings and subscription nodes available as publish
+// sources. Reverse/direct mappings are excluded because they cannot be dialed.
+func (s *AdminServer) apiPublishSources(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	type mappingSource struct {
+		Name string `json:"name"`
+		Type string `json:"type"`
+		Port int    `json:"port"`
+	}
+	type nodeSource struct {
+		Name   string `json:"name"`
+		Type   string `json:"type"`
+		Server string `json:"server"`
+		Port   int    `json:"port"`
+		P2P    bool   `json:"p2p"`
+		P2PUDP bool   `json:"p2p-udp"`
+		V2     bool   `json:"v2"`
+		UDP    bool   `json:"udp"`
+	}
+	type subSource struct {
+		Name  string       `json:"name"`
+		Nodes []nodeSource `json:"nodes"`
+	}
+
+	mappings, _ := db.ListMappings()
+	outMappings := make([]mappingSource, 0, len(mappings))
+	for _, m := range mappings {
+		if m == nil || !m.IsEnabled() || m.ReverseAddress != "" || m.ReverseProxy != "" {
+			continue
+		}
+		if m.Type == "direct" || m.Type == "DIRECT" {
+			continue
+		}
+		outMappings = append(outMappings, mappingSource{Name: m.Name, Type: m.Type, Port: m.Port})
+	}
+
+	subs, _ := db.ListSubscriptions()
+	outSubs := make([]subSource, 0, len(subs))
+	for _, sub := range subs {
+		if sub == nil || !sub.IsEnabled() {
+			continue
+		}
+		nodes, _ := db.GetSubscriptionNodes(sub.Name)
+		list := make([]nodeSource, 0, len(nodes))
+		for _, p := range nodes {
+			if p == nil {
+				continue
+			}
+			list = append(list, nodeSource{
+				Name: p.Name, Type: p.Type, Server: p.Server, Port: p.Port,
+				P2P:    p.P2P != nil && *p.P2P,
+				P2PUDP: p.P2PUDP != nil && *p.P2PUDP,
+				V2:     p.V2,
+				UDP:    p.UDP != nil && *p.UDP,
+			})
+		}
+		outSubs = append(outSubs, subSource{Name: sub.Name, Nodes: list})
+	}
+
+	jsonResponse(w, map[string]interface{}{"mappings": outMappings, "subscriptions": outSubs})
+}
+
+type publishTokenRequest struct {
+	Name      string                `json:"name"`
+	Enabled   *bool                 `json:"enabled"`
+	ExpiresAt *time.Time            `json:"expires_at"`
+	Entries   []config.PublishEntry `json:"entries"`
+}
+
+func (r *publishTokenRequest) enabled() bool {
+	if r == nil || r.Enabled == nil {
+		return true
+	}
+	return *r.Enabled
+}
+
+func (r *publishTokenRequest) normalize() (string, []config.PublishEntry, error) {
+	name := strings.TrimSpace(r.Name)
+	if name == "" {
+		return "", nil, errBadRequest("name required")
+	}
+	if len(name) > 64 {
+		return "", nil, errBadRequest("name too long")
+	}
+	entries := make([]config.PublishEntry, 0, len(r.Entries))
+	for _, e := range r.Entries {
+		e.Name = strings.TrimSpace(e.Name)
+		e.SourceRef = strings.TrimSpace(e.SourceRef)
+		e.NodeRef = strings.TrimSpace(e.NodeRef)
+		switch e.SourceKind {
+		case config.PublishSourceMapping:
+			if e.SourceRef == "" {
+				return "", nil, errBadRequest("mapping entry needs source_ref")
+			}
+		case config.PublishSourceSubscription:
+			if e.SourceRef == "" || e.NodeRef == "" {
+				return "", nil, errBadRequest("subscription entry needs source_ref and node_ref")
+			}
+		default:
+			return "", nil, errBadRequest("invalid source_kind: " + e.SourceKind)
+		}
+		if e.Port < 0 || e.Port > 65535 {
+			return "", nil, errBadRequest("port out of range")
+		}
+		entries = append(entries, e)
+	}
+	return name, entries, nil
+}
+
+func errBadRequest(msg string) error { return fmt.Errorf("%s", msg) }
+
+func findPublishTokenByName(name string) (*config.PublishToken, error) {
+	tokens, err := db.ListPublishTokens()
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range tokens {
+		if t.Name == name {
+			return t, nil
+		}
+	}
+	return nil, nil
+}
+
+// ===== Public subscription endpoint =====
+
+const (
+	publishRateLimit  = 60
+	publishRateWindow = time.Minute
+)
+
+type publishRateState struct {
+	count int
+	reset time.Time
+}
+
+var (
+	publishRateMu sync.Mutex
+	publishRates  = make(map[string]*publishRateState)
+)
+
+func publishRateAllowed(token string) bool {
+	now := time.Now()
+	publishRateMu.Lock()
+	defer publishRateMu.Unlock()
+	st, ok := publishRates[token]
+	if !ok || now.After(st.reset) {
+		publishRates[token] = &publishRateState{count: 1, reset: now.Add(publishRateWindow)}
+		if len(publishRates) > 1024 {
+			for k, v := range publishRates {
+				if now.After(v.reset) {
+					delete(publishRates, k)
+				}
+			}
+		}
+		return true
+	}
+	if st.count >= publishRateLimit {
+		return false
+	}
+	st.count++
+	return true
+}
+
+// handlePublishSub serves GET /sub/{token} as Clash YAML. It is public: the
+// path token is the only credential and every failure looks like 404 so the
+// endpoint cannot be used to probe token existence or state.
+func (s *AdminServer) handlePublishSub(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	token := strings.TrimPrefix(r.URL.Path, "/sub/")
+	if !strings.HasPrefix(token, publishTokenPrefix) {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if !publishRateAllowed(token) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
+
+	t, err := db.FindPublishTokenBySecret(token)
+	if err != nil || t == nil || !t.IsUsable(time.Now()) {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+
+	src := config.PublishSources{Mappings: nil, NodesBySubscription: map[string]map[string]*config.Proxy{}}
+	if mesh, err := db.GetMeshConfig(); err == nil && mesh != nil {
+		src.NodeID = mesh.NodeID
+	}
+	if mappings, err := db.ListMappings(); err == nil {
+		src.Mappings = mappings
+	}
+	for _, e := range t.Entries {
+		if e.SourceKind != config.PublishSourceSubscription {
+			continue
+		}
+		if _, ok := src.NodesBySubscription[e.SourceRef]; ok {
+			continue
+		}
+		nodes, _ := db.GetSubscriptionNodes(e.SourceRef)
+		src.NodesBySubscription[e.SourceRef] = nodes
+	}
+
+	body, err := config.RenderPublishYAML(t, src)
+	if err != nil {
+		util.LogModuleWarn("admin", "render publish %s failed: %v", t.Prefix, err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	if t.LastUsedAt == nil || time.Since(*t.LastUsedAt) > time.Minute {
+		if terr := db.TouchPublishToken(t.ID, time.Now()); terr != nil {
+			util.LogModuleWarn("admin", "touch publish token %s failed: %v", t.Prefix, terr)
+		}
+	}
+
+	util.LogModuleInfo("admin", "publish subscription served: prefix=%s ip=%s entries=%s",
+		t.Prefix, remoteIP(r), strconv.Itoa(len(t.Entries)))
+	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+	w.Write(body)
+}
+
+func remoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}

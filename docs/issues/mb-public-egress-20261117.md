@@ -12,7 +12,7 @@ MB（macOS，<IP_MB_LAN>）无法访问部分公网地址，DNS 解析超时。
    的启停无关。
 
 2. **IPv4 出访被 MB 的网关 QG 阻断。** MB 的默认路由是
-   `<IP_QG_LAN>`（QG，DHCP 静态绑定 `aa:bb:cc:dd:ee:01 → <IP_MB_LAN>`）。
+   `<IP_QG_LAN>`（QG，DHCP 静态绑定 `<MAC-MB-LAN> → <IP_MB_LAN>`）。
    QG 上 `iptables -P FORWARD DROP`（Docker 的默认策略），且没有
    <IP_QG_LAN_NET>/24 的 MASQUERADE 规则，因此 MB 的转发流量被丢弃。
    `route -n get 223.5.5.5` 确认走 en0→<IP_QG_LAN>；`traceroute` 只到

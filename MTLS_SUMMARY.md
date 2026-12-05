@@ -56,7 +56,7 @@ openssl pkcs12 -export -out client.p12 -inkey client.key -in client.crt
 
 ```bash
 # 浏览器访问
-https://vm.phn
+https://<nodeid>.phn
 
 # 浏览器会提示选择客户端证书
 # 选择刚导入的证书

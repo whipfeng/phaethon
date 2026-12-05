@@ -2253,7 +2253,7 @@ DSACK undo 后 4 次台阶全部完成、无多分钟停滞。仍待观察：长
 4MB 是否带来内存/缓冲膨胀副作用；以及台阶恰好命中慢启动早期时的退化
 （§93 末尾）。
 
-（部署注记：qg 部署按 `.cli-local/skills/qg-deploy`：传 `/root/phaethon.new` →
+（部署注记：qg 部署按 内部部署手册：传 `/root/phaethon.new` →
 `rc-service phaethon stop; zap; start`，重启会断当前 SSH。jf 必须走真实
 sshd `<IP_JF_HT>:<JF_SSH_PORT>`，否则 `pkill` 会杀掉承载部署会话的内置 SSH。）
 

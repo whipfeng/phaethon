@@ -14,14 +14,14 @@ func TestHTServerWSDisabled(t *testing.T) {
 		t.Fatal("默认应关闭（WS 正常提供）")
 	}
 	t.Setenv("PHAETHON_HT_SERVER_NO_WS", "1")
-	if !htServerWSDisabledFor(39001) || !htServerWSDisabledFor(<HT_PORT>) {
+	if !htServerWSDisabledFor(39001) || !htServerWSDisabledFor(39002) {
 		t.Fatal("=1 应对所有端口开启")
 	}
 	t.Setenv("PHAETHON_HT_SERVER_NO_WS", "39001")
 	if !htServerWSDisabledFor(39001) {
 		t.Fatal("端口命中应开启")
 	}
-	if htServerWSDisabledFor(<HT_PORT>) {
+	if htServerWSDisabledFor(39002) {
 		t.Fatal("未命中端口应关闭（生产端点不受影响）")
 	}
 	t.Setenv("PHAETHON_HT_SERVER_NO_WS", "0")

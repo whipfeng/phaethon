@@ -1,5 +1,21 @@
 // Phaethon Admin - Frontend JavaScript
 
+// 跳转方式由当前页面的访问上下文决定：
+// 1) 已被反代嵌入（本节点反代注入的 __PH_MESH_PROXY）：平级替换，仍走反代前缀；
+// 2) 经内建直通（ServeConn）访问：直接域名跳转，不套反代；
+// 3) 其余（本机 OS/LAN 直开）：走本节点反代嵌入目标，避免跨域/证书问题。
+function meshProxyURL(nodeId) {
+    const seg = encodeURIComponent(nodeId) + '/';
+    const marker = window.__PH_MESH_PROXY;
+    if (marker && marker.siblingPrefix) {
+        return marker.siblingPrefix + seg;
+    }
+    if (window.__PH_BUILTIN_DIRECT) {
+        return 'https://' + encodeURIComponent(nodeId) + '.phn/';
+    }
+    return './mesh-proxy/' + seg;
+}
+
 // ========== Button loading state helper ==========
 function withButtonLoading(btn, asyncFn) {
     const originalText = btn.textContent;
@@ -1240,7 +1256,7 @@ function renderProxyRows(proxiesData) {
 
 async function toggleProxy(name, enabled) {
     try {
-        const resp = await fetch(`/api/proxies/${encodeURIComponent(name)}`, {
+        const resp = await fetch(`./api/proxies/${encodeURIComponent(name)}`, {
             method: 'PATCH',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({enabled: enabled})
@@ -1673,10 +1689,9 @@ async function fetchMeshStatus() {
                 const statusText = isLocal ? i18n.t('mesh.local') : (isDirect ? i18n.t('mesh.direct') : i18n.t('mesh.relay'));
                 const peerData = directPeers[nodeId];
                 const lastSeen = isLocal ? '-' : (peerData && peerData.lastSeen ? timeAgo(new Date(peerData.lastSeen)) : '-');
-                const adminUrl = isLocal ? '#' : ('https://' + escapeHtml(nodeId) + '.phn/');
-                const btnClass = isLocal ? 'btn btn-sm btn-secondary' : 'btn btn-sm btn-outline';
-                const btnText = isLocal ? i18n.t('mesh.current') : i18n.t('mesh.open');
-                const btnDisabled = isLocal ? 'disabled' : '';
+                const adminCell = isLocal
+                    ? '<button class="btn btn-sm btn-secondary" disabled>' + i18n.t('mesh.current') + '</button>'
+                    : '<a href="' + meshProxyURL(nodeId) + '" class="btn btn-sm btn-outline" target="_blank" rel="noopener">' + i18n.t('mesh.open') + '</a>';
                 const neighbors = neighborsMap[nodeId] || [];
                 const neighborsStr = neighbors.length > 0 
                     ? neighbors.map((n, idx) => {
@@ -1700,7 +1715,7 @@ async function fetchMeshStatus() {
                 html += '<td data-label="' + i18n.t('mesh.neighbors') + '" class="neighbors-cell">' + neighborsStr + '</td>';
                 html += '<td data-label="' + i18n.t('dash.listenerStatus') + '"><span class="mesh-status-dot ' + statusClass + '"></span>' + statusText + '</td>';
                 html += '<td data-label="' + i18n.t('mesh.lastSeen') + '">' + lastSeen + '</td>';
-                html += '<td data-label="' + i18n.t('mesh.admin') + '"><a href="' + adminUrl + '" class="' + btnClass + '" ' + btnDisabled + ' target="_blank">' + btnText + '</a></td>';
+                html += '<td data-label="' + i18n.t('mesh.admin') + '">' + adminCell + '</td>';
                 html += '</tr>';
             });
             tbody.innerHTML = html || '<tr><td colspan="6" class="text-muted">' + i18n.t('mesh.noNodes') + '</td></tr>';
@@ -2823,9 +2838,8 @@ function drawMeshTopology(localNodeId, peers, directPeers, fullTopology) {
                     const nodeId = _topologyState.dragging;
                     const localId = _topologyState.localNodeId;
                     if (nodeId && nodeId !== localId) {
-                        // Open the node's admin page in new tab
-                        const url = 'https://' + nodeId + '.phn/';
-                        window.open(url, '_blank');
+                        // 统一走反代入口：未嵌入则本节点反代嵌入，已嵌入则平级替换。
+                        window.open(meshProxyURL(nodeId), '_blank');
                     }
                 }
             }
@@ -2926,7 +2940,7 @@ function drawMeshTopology(localNodeId, peers, directPeers, fullTopology) {
                     const localId = _topologyState.localNodeId;
                     const now = Date.now();
                     if (now - (_topologyState.lastTapAt || 0) < 300 && nodeId && nodeId !== localId) {
-                        window.open('https://' + nodeId + '.phn/', '_blank');
+                        window.open(meshProxyURL(nodeId), '_blank');
                     }
                     // 触摸设备浏览器不合成 dblclick（touch preventDefault 所致）：
                     // 手动检测双击轻点——两次轻点间隔 <300ms 且无拖动位移 → 重新上锁
@@ -3451,7 +3465,7 @@ async function openConnsPopup() {
             countEl.textContent = i18n.t('connpip.connCount').replace('{}', conns.length);
         }
 
-        const baseUrl = window.location.origin;
+        const baseUrl = new URL('./', document.baseURI).href.replace(/\/$/, '');
 
         async function fetchPipConns() {
             try {
@@ -3861,7 +3875,7 @@ async function openLogsPopup() {
             const logsEl = pipWindow.document.getElementById('pip-logs');
             const countEl = pipWindow.document.getElementById('pip-count');
             const autoScrollEl = pipWindow.document.getElementById('pip-autoscroll');
-            const baseUrl = window.location.origin;
+            const baseUrl = new URL('./', document.baseURI).href.replace(/\/$/, '');
             let lastSeq = 0;
             let pipLogBoot = null;
             let logCount = 0;

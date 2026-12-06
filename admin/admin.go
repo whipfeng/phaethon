@@ -1555,6 +1555,9 @@ func (s *AdminServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/login", s.handleLoginPage)
 	mux.HandleFunc("/setup", s.handleSetupPage)
 
+	// 跨节点控制台反代入口（页面资源为相对路径，前缀剥离后复用目标节点页面）。
+	mux.HandleFunc(meshProxyPrefix, s.handleMeshProxy)
+
 	// Debug endpoints: pprof profiles and on-demand stall dump. These sit on the
 	// same mux, so the existing auth middleware applies. They are additionally
 	// gated by the debug API switch (disabled by default).
@@ -6393,6 +6396,9 @@ func (s *AdminServer) render(w http.ResponseWriter, r *http.Request, pageName st
 		if mc, err := db.GetMeshConfig(); err == nil && mc != nil && mc.NodeID != "" {
 			m["NodeID"] = mc.NodeID
 		}
+		// 内建直通（ServeConn）入口的页面跳其它节点时直接走 .phn 域名，
+		// 不套本节点反代；普通 OS/LAN 访问才用反代嵌入。
+		m["BuiltinDirect"] = isBuiltinDirect(r)
 		if v, _ := m["Version"].(string); v == "" {
 			if s.GetCurrentVersion != nil {
 				if version := s.GetCurrentVersion(); version != "" {

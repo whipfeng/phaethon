@@ -5,6 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{if .NodeID}}[{{.NodeID}}] {{end}}{{.Title}} - Phaethon Manager</title>
+    {{if .BuiltinDirect}}<script>window.__PH_BUILTIN_DIRECT=true;</script>{{end}}
     <link rel="stylesheet" href="./static/style.css?v={{.Version}}">
     <script src="./static/i18n.js?v={{.Version}}"></script>
     <script src="./static/htmx.min.js?v={{.Version}}"></script>

@@ -1629,7 +1629,15 @@ async function fetchMeshStatus() {
                     }
                     // Show all links with their quality and seq
                     // Format: #localSeq#remoteSeq, srtt, loss (friendlyName)
-                    const qualities = links.map(link => {
+                    // links 来自后端 map 遍历，顺序不稳定；按 seq/名称排序保证每次渲染一致。
+                    const ordered = links.slice().sort((a, b) => {
+                        const al = Number(a.localSeq) || 0, bl = Number(b.localSeq) || 0;
+                        if (al !== bl) return al - bl;
+                        const ar = Number(a.remoteSeq) || 0, br = Number(b.remoteSeq) || 0;
+                        if (ar !== br) return ar - br;
+                        return String(a.friendlyName || '').localeCompare(String(b.friendlyName || ''));
+                    });
+                    const qualities = ordered.map(link => {
                         const srtt = (link.srtt !== undefined && link.srtt !== null) ? link.srtt.toFixed(1) : '?';
                         const loss = link.lossRate ? (link.lossRate * 100).toFixed(1) : '0';
                         const retx = link.retransRate ? (link.retransRate * 100).toFixed(4) : '0';
@@ -1661,6 +1669,10 @@ async function fetchMeshStatus() {
                 const neighborFrom = formatNeighbor(edge.from, edge.to, edge.links);
                 neighborsMap[edge.from].push(neighborFrom);
             });
+            // edges 同样来自后端 map 遍历：每个节点的邻居列表按 nodeID 固定排序。
+            Object.keys(neighborsMap).forEach(k => {
+                neighborsMap[k].sort((a, b) => a.id.localeCompare(b.id));
+            });
             
             // Sort nodes: local node first, then direct peers, then relay nodes, alphabetically within each group
             allNodes.sort((a, b) => {
@@ -1691,7 +1703,8 @@ async function fetchMeshStatus() {
                 const lastSeen = isLocal ? '-' : (peerData && peerData.lastSeen ? timeAgo(new Date(peerData.lastSeen)) : '-');
                 const adminCell = isLocal
                     ? '<button class="btn btn-sm btn-secondary" disabled>' + i18n.t('mesh.current') + '</button>'
-                    : '<a href="' + meshProxyURL(nodeId) + '" class="btn btn-sm btn-outline" target="_blank" rel="noopener">' + i18n.t('mesh.open') + '</a>';
+                    : '<a href="https://' + encodeURIComponent(nodeId) + '.phn/" class="btn btn-sm btn-outline" target="_blank" rel="noopener">' + i18n.t('mesh.openDirect') + '</a>'
+                        + ' <a href="' + meshProxyURL(nodeId) + '" class="btn btn-sm btn-outline" target="_blank" rel="noopener">' + i18n.t('mesh.openProxy') + '</a>';
                 const neighbors = neighborsMap[nodeId] || [];
                 const neighborsStr = neighbors.length > 0 
                     ? neighbors.map((n, idx) => {
@@ -2838,8 +2851,7 @@ function drawMeshTopology(localNodeId, peers, directPeers, fullTopology) {
                     const nodeId = _topologyState.dragging;
                     const localId = _topologyState.localNodeId;
                     if (nodeId && nodeId !== localId) {
-                        // 统一走反代入口：未嵌入则本节点反代嵌入，已嵌入则平级替换。
-                        window.open(meshProxyURL(nodeId), '_blank');
+                        window.open('https://' + nodeId + '.phn/', '_blank');
                     }
                 }
             }
@@ -2940,7 +2952,7 @@ function drawMeshTopology(localNodeId, peers, directPeers, fullTopology) {
                     const localId = _topologyState.localNodeId;
                     const now = Date.now();
                     if (now - (_topologyState.lastTapAt || 0) < 300 && nodeId && nodeId !== localId) {
-                        window.open(meshProxyURL(nodeId), '_blank');
+                        window.open('https://' + nodeId + '.phn/', '_blank');
                     }
                     // 触摸设备浏览器不合成 dblclick（touch preventDefault 所致）：
                     // 手动检测双击轻点——两次轻点间隔 <300ms 且无拖动位移 → 重新上锁

@@ -16,6 +16,18 @@ import (
 	"phaethon/util"
 )
 
+// Keepalive probes detect clients that vanished without a TCP FIN/RST (laptop
+// sleep, network change, NAT idle timeout). Without a probe the SSH mux never
+// notices the dead peer: `for ch := range chans` blocks forever and the shell /
+// tmux attach started for that client is never reaped, so every silent
+// disconnect leaks a live process tree.
+//
+// Interval and reply timeout are variables so tests can shorten them.
+var (
+	sshKeepaliveInterval = 30 * time.Second
+	sshKeepaliveTimeout  = 90 * time.Second
+)
+
 // SSHServer 是内建于每个节点的 SSH 服务。连接由 mesh 连接处理层直接移交
 // （nodeID.phn:22 经 netstack 终止，不经 OS 监听端口），与 AdminServer.ServeConn
 // 同一模式。仅公钥认证；shell/exec 拉起系统默认 shell。
@@ -105,15 +117,88 @@ func (s *SSHServer) ServeConn(conn net.Conn) {
 		sshConn.User(), sshConn.ClientVersion(), sshConn.RemoteAddr())
 	defer sshConn.Close()
 
+	// connDone is the single "this SSH connection is dead" signal. It fires both
+	// on a clean disconnect (client sends FIN/DISCONNECT, Wait returns) and on a
+	// silent one detected by the keepalive probe below. Active sessions watch it
+	// and terminate their process tree; without that a graceful disconnect still
+	// leaves the shell (and tmux attach) running forever, because closing the
+	// SSH channel never signals the PTY.
+	connDone := make(chan struct{})
+	go func() {
+		_ = sshConn.Wait()
+		close(connDone)
+	}()
+	stopKeepalive := startSSHKeepalive(sshConn)
+	defer stopKeepalive()
+
 	go ssh.DiscardRequests(reqs)
 	for ch := range chans {
 		if ch.ChannelType() != "session" {
 			ch.Reject(ssh.UnknownChannelType, "only session channels are supported")
 			continue
 		}
-		go s.handleSession(ch)
+		go s.handleSession(ch, connDone)
 	}
 	util.LogModuleInfo("ssh", "session closed user=%s remote=%s", sshConn.User(), sshConn.RemoteAddr())
+}
+
+// sshKeepaliveConn is the slice of ssh.Conn the keepalive probe needs. It is an
+// interface so tests can drive the probe without a real handshake.
+type sshKeepaliveConn interface {
+	SendRequest(name string, wantReply bool, payload []byte) (bool, []byte, error)
+	Close() error
+	RemoteAddr() net.Addr
+}
+
+// startSSHKeepalive probes the client on a fixed interval. A global request with
+// wantReply=true makes the mux wait for a response; when the peer is unreachable
+// the write/reply stalls, so the reply timeout fires and the connection is
+// closed. Closing wakes sshConn.Wait(), which signals every active session to
+// terminate its process. A live but idle client answers the probes, so genuine
+// idle sessions are never killed.
+func startSSHKeepalive(sshConn sshKeepaliveConn) func() {
+	// Snapshot the tunables synchronously; the goroutine must not read the
+	// package vars after start (tests shorten them, and a concurrent read
+	// would race with the restore).
+	interval, timeout := sshKeepaliveInterval, sshKeepaliveTimeout
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+			}
+
+			// Run the probe off-loop: SendRequest blocks until the peer replies
+			// or the transport fails, which can be far longer than the timeout.
+			replied := make(chan error, 1)
+			go func() {
+				_, _, err := sshConn.SendRequest("keepalive@openssh.com", true, nil)
+				replied <- err
+			}()
+
+			select {
+			case err := <-replied:
+				if err != nil {
+					util.LogModuleInfo("ssh", "keepalive failed, closing dead connection remote=%s: %v",
+						sshConn.RemoteAddr(), err)
+					_ = sshConn.Close()
+					return
+				}
+			case <-time.After(timeout):
+				util.LogModuleWarn("ssh", "keepalive timeout after %s, closing dead connection remote=%s",
+					timeout, sshConn.RemoteAddr())
+				_ = sshConn.Close()
+				return
+			case <-done:
+				return
+			}
+		}
+	}()
+	return func() { close(done) }
 }
 
 // publicKeyCallback 每次认证从 db 实时读取公钥列表——节点规模下 bbolt 读代价
@@ -136,7 +221,7 @@ func (e sshAuthError) Error() string { return string(e) }
 const errAuthDenied = sshAuthError("public key not authorized")
 
 // handleSession 处理 session channel：pty-req / env 先行，shell 或 exec 触发执行。
-func (s *SSHServer) handleSession(ch ssh.NewChannel) {
+func (s *SSHServer) handleSession(ch ssh.NewChannel, connDone <-chan struct{}) {
 	channel, reqs, err := ch.Accept()
 	if err != nil {
 		util.LogModuleDebug("ssh", "session channel accept fail: %v", err)
@@ -255,7 +340,7 @@ func (s *SSHServer) handleSession(ch ssh.NewChannel) {
 				started = true
 				req.Reply(true, nil)
 				stopResize := watchSessionResize(reqs, proc.Resize)
-				runSession(channel, proc, true)
+				runSession(channel, proc, true, connDone)
 				stopResize()
 				return
 			}
@@ -282,7 +367,7 @@ func (s *SSHServer) handleSession(ch ssh.NewChannel) {
 			// exec sessions must drain their output pipe even when a pty was
 			// requested, otherwise the last 32KB pipe buffer is truncated.
 			stopResize := watchSessionResize(reqs, proc.Resize)
-			runSession(channel, proc, false)
+			runSession(channel, proc, false, connDone)
 			stopResize()
 			return
 
@@ -368,6 +453,11 @@ func runBuiltinShellWithResize(channel ssh.Channel, reqs <-chan *ssh.Request, co
 
 // runSession 在 shell/exec 应答成功后双向搬运数据，进程结束后上报 exit-status。
 //
+// connDone 关闭表示 SSH 连接已失效（正常断开或 keepalive 判定死链）。此时必须
+// 主动终止进程树：关闭 SSH channel 并不会给 PTY 的 shell 送去 EOF/SIGHUP，
+// proc.Wait() 会一直阻塞，bash 与它拉起的 tmux attach 就被永久保留——这正是
+// 之前 12 个僵尸会话的来源。
+//
 // 退出时会卡住的两个原因（都真实存在）：
 //   - Windows ConPTY：shell 进程退出后伪控制台仍然持有输出管道，Read 不会返回
 //     EOF，只有 Close 才会解除阻塞；
@@ -379,7 +469,7 @@ func runBuiltinShellWithResize(channel ssh.Channel, reqs <-chan *ssh.Request, co
 // 非 pty 的 exec（如 ssh host cat bigfile）没有这个句柄问题：进程退出后管道会
 // 正常 EOF。此时必须等 io.Copy 把已读出的数据全部写完再关闭 channel，
 // 否则最后一批（实测约 26KB）会被截断。
-func runSession(channel ssh.Channel, proc sessionProc, needFastClose bool) {
+func runSession(channel ssh.Channel, proc sessionProc, needFastClose bool, connDone <-chan struct{}) {
 	util.LogModuleInfo("ssh", "session start needFastClose=%v", needFastClose)
 	done := make(chan struct{})
 	var copied atomic.Int64
@@ -394,7 +484,20 @@ func runSession(channel ssh.Channel, proc sessionProc, needFastClose bool) {
 		close(done)
 	}()
 
+	// Reap the process as soon as the SSH connection dies, otherwise Wait blocks
+	// forever and the shell/tmux tree leaks (see the comment above).
+	procDone := make(chan struct{})
+	go func() {
+		select {
+		case <-connDone:
+			util.LogModuleInfo("ssh", "connection closed while session running, terminating process")
+			proc.Kill()
+		case <-procDone:
+		}
+	}()
+
 	err := proc.Wait()
+	close(procDone)
 
 	if needFastClose {
 		// Grace window for the last chunk (e.g. shell's logout message), then

@@ -2,6 +2,7 @@ package db
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"path/filepath"
 	"strings"
@@ -48,6 +49,14 @@ func TestInteractiveInitAsksOneQuestionAtATime(t *testing.T) {
 		t.Fatalf("mesh node id = %v, want int-test-node", mesh)
 	}
 
+	sub, err := GetSubscription("default")
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetSubscription failed: %v", err)
+	}
+	if sub != nil {
+		t.Fatalf("subscription stored despite blank answer: %+v", sub)
+	}
+
 	printed := out.String()
 	for _, want := range []string{"[1/5]", "[2/5]", "[3/5]", "[4/5]", "[5/5]"} {
 		if !strings.Contains(printed, want) {
@@ -76,6 +85,37 @@ func TestInteractiveInitStoresSubscription(t *testing.T) {
 	}
 	if sub == nil || sub.URL != "https://example.com/sub" {
 		t.Fatalf("subscription = %+v, want default with URL", sub)
+	}
+}
+
+// TestInteractiveInitInvalidSubscriptionSkipsUpsert covers the rejection branch:
+// a non-http(s) URL is skipped with a hint, nothing is stored, and the wizard
+// still completes.
+func TestInteractiveInitInvalidSubscriptionSkipsUpsert(t *testing.T) {
+	if err := Init(filepath.Join(t.TempDir(), "test.db")); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer Close()
+
+	in := strings.NewReader("\n\n\nint-bad-sub\nftp://example.com/sub\n")
+	out := new(strings.Builder)
+	if err := interactiveInit(bufio.NewReader(in), out, false); err != nil {
+		t.Fatalf("interactiveInit failed: %v\noutput:\n%s", err, out.String())
+	}
+
+	sub, err := GetSubscription("default")
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetSubscription failed: %v", err)
+	}
+	if sub != nil {
+		t.Fatalf("subscription stored for invalid URL: %+v", sub)
+	}
+	if !strings.Contains(out.String(), "已跳过") {
+		t.Fatalf("output missing skip hint:\n%s", out.String())
+	}
+	mesh, err := GetMeshConfig()
+	if err != nil || mesh == nil || mesh.NodeID != "int-bad-sub" {
+		t.Fatalf("init did not complete: mesh=%+v err=%v", mesh, err)
 	}
 }
 

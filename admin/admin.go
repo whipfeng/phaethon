@@ -44,6 +44,7 @@ import (
 	"phaethon/connlog"
 	"phaethon/db"
 	"phaethon/dialer"
+	"phaethon/identity"
 	"phaethon/mesh"
 	"phaethon/p2p"
 	"phaethon/reverse"
@@ -803,6 +804,24 @@ func (s *AdminServer) parseTemplates() {
 	}
 }
 
+// buildTLSConfigFromIdentity 用节点身份证书构建 admin TLS 配置：
+// 服务端证书即身份证书（CN=nodeID），ClientCA 池取同一 mesh CA——
+// 节点互信与运维证书同源，校验逻辑与文件 CA 分支一致。
+func buildTLSConfigFromIdentity(id *identity.Identity, authEnabled bool) *tls.Config {
+	cfg := &tls.Config{
+		Certificates: []tls.Certificate{id.Certificate},
+		MinVersion:   tls.VersionTLS12,
+		ClientCAs:    id.CACertPool,
+		ClientAuth:   tls.VerifyClientCertIfGiven,
+	}
+	if authEnabled {
+		util.LogModuleInfo("admin", "TLS from identity cert CN=%s (auth enabled: mTLS or password)", id.NodeID)
+	} else {
+		util.LogModuleInfo("admin", "TLS from identity cert CN=%s (auth disabled for OS listener; built-in direct still requires auth)", id.NodeID)
+	}
+	return cfg
+}
+
 // Start launches the admin HTTP server.
 func (s *AdminServer) Start() error {
 	util.Logger.Printf("[INFO] [admin] Start() method entered, Enabled=%v", s.config.Enabled)
@@ -904,6 +923,11 @@ func (s *AdminServer) Start() error {
 			}
 		}
 
+		s.server.TLSConfig = s.tlsConfig
+	} else if id := identity.Current(); id != nil {
+		// identity/ 已部署且未显式配置证书文件：直接用身份证书服务 TLS，
+		// 一套文件双用（serverAuth 服务端 + mTLS 客户端互信），见设计 §3/§4。
+		s.tlsConfig = buildTLSConfigFromIdentity(id, s.config.AuthEnabled)
 		s.server.TLSConfig = s.tlsConfig
 	} else if s.config.MeshOnly || s.config.Enabled {
 		// Fallback: load from state/tls-cert or auto-generate

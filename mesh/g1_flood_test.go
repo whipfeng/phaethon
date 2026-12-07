@@ -94,19 +94,20 @@ func TestUpsertRejectsSameVersionRefresh(t *testing.T) {
 	}
 }
 
-// TestLSATTLLinkedToInterval：TTL = max(45s, 3×interval)，刷新周期 = TTL/3
-// （保证 origin 刷新在老化前到达，OSPF refresh < MaxAge）。
+// TestLSATTLLinkedToInterval：TTL = max(45s, 4×interval)，刷新周期 = TTL/3
+// （保证 origin 刷新在老化前到达，OSPF refresh < MaxAge；4× 留 1× 余量给
+// 3 跳传播链——2026-12-07 deskll/deskzq 振荡实锤后的修正）。
 func TestLSATTLLinkedToInterval(t *testing.T) {
 	m := g1Manager(t)
 	m.SetGossipInterval(60)
-	if got := m.lsaTTL(); got != 180*time.Second {
-		t.Fatalf("ttl = %v, want 180s", got)
+	if got := m.lsaTTL(); got != 240*time.Second {
+		t.Fatalf("ttl = %v, want 240s", got)
 	}
-	if got := m.refreshInterval(); got != 60*time.Second {
-		t.Fatalf("refresh = %v, want 60s", got)
+	if got := m.refreshInterval(); got != 80*time.Second {
+		t.Fatalf("refresh = %v, want 80s", got)
 	}
 	m.SetGossipInterval(10) // 低于下限钳制到 15
-	if got := m.lsaTTL(); got != LSATTL {
-		t.Fatalf("ttl floor = %v, want %v", got, LSATTL)
+	if got := m.lsaTTL(); got != 60*time.Second {
+		t.Fatalf("ttl floor = %v, want 60s (4×15)", got)
 	}
 }

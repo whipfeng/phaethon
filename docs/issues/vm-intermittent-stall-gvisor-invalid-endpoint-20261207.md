@@ -110,7 +110,7 @@
   创建未注销。下一会话：mb 侧日志（register/unregister 计数对比）+
   CreateLinkNIC/UnregisterPeer 配对审计。
 
-
+## 泄漏兜底修复验证（mb v0.8.7+1，18:06-18:09）✅
 
 - **已升级**：vm、qgw、mb、qg、ylaio、jf、ms9、ms10（pin=succeeded）；
 - **deskll/deskzq**：已 pulled，activate 波次 pending（批任务 op-20261207-074645-37e0a92a 推进中/待复查）；
@@ -121,7 +121,22 @@
 - **回滚状态**：qg 已 OS 层回滚 v0.8.6（环境恢复正常）；其余 v0.8.7 节点因
   activate 防降级拦截暂未回滚（等待 deskll 抖动修复后重新决策）。
 
-## 泄漏兜底修复验证（mb v0.8.7+1，18:06-18:09）✅
+## 全网性确认与 fork 回归嫌疑（ylaio OS SSH 取证）
+
+- ylaio（OS SSH aiops 通道）同样刷 invalid state（18:39-18:41 持续），且**双向**：
+  ylaio→ms10 控制台（出站）、ms9/ms10→ylaio 控制台的入站转发。至此 vm/qg/
+  ylaio 三个 v0.8.7 节点全部中招——**全网性**，非个别节点。
+- **fork 回归嫌疑（重要）**：v0.8.6 包构建于 12/03（fork 旧代码）；v0.8.7 包
+  构建于 12/07（fork 含 11/27 之后的新提交）——`0a391cf 内层预算覆盖全部
+  mesh egress 路由`（RouteDecision.MeshEgress/ExplicitMTU/IsMeshOuter）、
+  `18821f1 TTL 递减语义`、分片 ID 系列都改了 mesh egress 的 route 构造路径。
+  **invalid state（localAddressEndpoint==nil 被拒）疑似这些 route 构造改动的
+  回归**——qg 11/12 起的失败早于 11/27 提交，属更早的同类缺陷；v0.8.7 把
+  它扩散到全网（MeshEgress 覆盖"全部 mesh egress 路由"= 命中面扩大）。
+- 下一会话：fork 审查 0a391cf/18821f1 的 route 构造 diff 与 findRouteInner
+  的 LinkNIC/转发分支，定位 addressEndpoint 缺失的确切引入点，修复。
+
+
 
 - mb 激活 v0.8.7+1（泄漏兜底版，pin=succeeded）后连续采样：**96 个快照零变化**
   （修复前每 2-5 秒一次 CHANGED、deskzq 条目 x18 暴涨）。

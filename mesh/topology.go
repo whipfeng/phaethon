@@ -373,6 +373,11 @@ type Topology struct {
 	// identityRequired：required 模式（设计 §10 步三）——无签名/无法验签的
 	// 拓扑 LSA 一律拒绝，不再有 optional 的"接受+标记"通道。
 	identityRequired bool
+	// sigCache 验签结果缓存（gossip v2 G4）：键 = origin|version|签名指纹——
+	// 同一 LSA 每 15s/60s 被重复收到，避免逐次 ECDSA 验签。签名变 → 键变。
+	sigCache map[string]bool
+	// certParseCache 证书解析缓存：DER sha256 → 证书（G4，消除每帧 x509 解析）。
+	certParseCache map[string]*x509.Certificate
 }
 
 // NewTopology creates an empty topology owned by selfID.
@@ -382,6 +387,8 @@ func NewTopology(selfID string) *Topology {
 		lsaFloor:         make(map[lsaKey]uint64),
 		certTable:        make(map[string]*x509.Certificate),
 		unverifiedWarned: make(map[string]bool),
+		sigCache:         make(map[string]bool),
+		certParseCache:   make(map[string]*x509.Certificate),
 		selfID:           selfID,
 	}
 }
@@ -403,9 +410,16 @@ func (t *Topology) setPeerCertLocked(nodeID string, certDER []byte) error {
 	if nodeID == "" || len(certDER) == 0 {
 		return fmt.Errorf("cert: nodeID/der empty")
 	}
-	cert, err := x509.ParseCertificate(certDER)
-	if err != nil {
-		return fmt.Errorf("cert parse: %w", err)
+	// G4：DER sha256 → 证书解析缓存（同一证书重复分发不再逐次 x509.Parse）。
+	fp := fmt.Sprintf("%x", sha256.Sum256(certDER))
+	cert, cached := t.certParseCache[fp]
+	if !cached {
+		parsed, err := x509.ParseCertificate(certDER)
+		if err != nil {
+			return fmt.Errorf("cert parse: %w", err)
+		}
+		cert = parsed
+		t.certParseCache[fp] = cert
 	}
 	if cert.Subject.CommonName != nodeID {
 		return fmt.Errorf("cert CN %q != node %q", cert.Subject.CommonName, nodeID)
@@ -422,7 +436,6 @@ func (t *Topology) setPeerCertLocked(nodeID string, certDER []byte) error {
 	}
 	// 名单在场 → nodeID 必须在名单且指纹一致（换证 = 名单先行更新）。
 	if rosterLSA != nil && rosterLSA.Roster != nil && len(rosterLSA.Roster.Entries) > 0 {
-		fp := fmt.Sprintf("%x", sha256.Sum256(cert.Raw))
 		found := false
 		for _, e := range rosterLSA.Roster.Entries {
 			if strings.EqualFold(e.NodeID, nodeID) {
@@ -818,14 +831,26 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 		//      LSA 无签名或无法验签 → 强制验签语义，拒绝；
 		//   3) 对端旧版本（无身份能力）→ optional 接受，标记 Unverified 并
 		//      按 origin 一次性告警；required 模式（S9）将无条件拒绝。
+		// G4：验签结果缓存（origin|version|sigHash → bool），同一 LSA 周期性
+		// 重复收到时不再逐次 ECDSA。
 		verified := false
 		if len(cs.Sig) > 0 {
 			if originCert := t.certTable[cs.NodeID]; originCert != nil && identity.Current() != nil {
-				if err := VerifyTopologyLSA(&cs, originCert); err != nil {
+				sigKey := fmt.Sprintf("%s|%d|%x", cs.NodeID, cs.Version, sha256.Sum256(cs.Sig))
+				if okRes, cached := t.sigCache[sigKey]; cached {
+					if !okRes {
+						util.LogModuleWarn("mesh", "LSA from %s rejected: cached invalid signature", cs.NodeID)
+						continue
+					}
+					verified = true
+				} else if err := VerifyTopologyLSA(&cs, originCert); err != nil {
+					t.sigCache[sigKey] = false
 					util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
 					continue
+				} else {
+					t.sigCache[sigKey] = true
+					verified = true
 				}
-				verified = true
 			}
 		}
 		bothCapable := sender.SupportsIdentity() && identity.Current() != nil

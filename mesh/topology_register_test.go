@@ -23,6 +23,7 @@ func (s *linkTestSender) LaneAckFields() (bool, bool, bool, []GossipLaneRx, int)
 func (s *linkTestSender) MeshCapable() bool { return false }
 func (s *linkTestSender) GetNodeID() string       { return s.nodeID }
 func (s *linkTestSender) GetProxyName() string    { return s.proxy }
+func (s *linkTestSender) SendGossipPull(data []byte) {}
 func (s *linkTestSender) GetLocalSeq() uint16     { return s.localSeq }
 func (s *linkTestSender) GetRemoteSeq() uint16    { return s.remoteQ }
 func (s *linkTestSender) GetFriendlyName() string { return s.proxy }

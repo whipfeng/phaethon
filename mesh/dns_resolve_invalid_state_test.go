@@ -21,6 +21,7 @@ func (f *fakePeerSender) Send(data []byte) error {
 	return nil
 }
 func (f *fakePeerSender) SendGossip(data []byte)    {}
+func (f *fakePeerSender) SendGossipPull(data []byte) {}
 func (f *fakePeerSender) GossipFields() (bool, int) { return false, 0 }
 func (f *fakePeerSender) LaneAckFields() (bool, bool, bool, []GossipLaneRx, int) {
 	return false, false, false, nil, 0
@@ -59,7 +60,7 @@ func (f *fakePeerSender) GetLinkNIC() *LinkNIC     { return f.linkNIC }
 func TestOrdinaryUDPViaLinkNICWrite(t *testing.T) {
 	subnet := &net.IPNet{IP: net.ParseIP("100.0.0.0").To4(), Mask: net.CIDRMask(16, 32)}
 	peerSubnet := &net.IPNet{IP: net.ParseIP("100.83.0.0").To4(), Mask: net.CIDRMask(16, 32)}
-	peerGIP := tcpip.AddrFrom4([4]byte{100, 209, 0, 3})
+	peerGIP := tcpip.AddrFrom4([4]byte{100, 83, 0, 3})
 
 	n := NewNetstack()
 	n.WriteLoopCloseCh = func() <-chan struct{} { return nil } // no TUN device in test

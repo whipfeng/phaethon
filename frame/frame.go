@@ -33,6 +33,7 @@ const (
 	FrameLaneGauge    byte = 0x18 // Lane gauge: urgent gauge report, single byte 0-255
 	FramePathProbe    byte = 0x19 // Path MTU probe: {seq u32, size u16, padding} sized to candidate path MTU
 	FramePathProbeAck byte = 0x1A // Path MTU probe ack: echoes {seq u32, size u16}
+	FrameGossipPull   byte = 0x1B // Gossip pull: request latest LSAs by {type u8, origin} JSON list（设计 §7 LSR）
 
 	// Data frames (fire-and-forget, no seq/ack)
 	FrameMeshPacket byte = 0x20 // Mesh overlay IP packet

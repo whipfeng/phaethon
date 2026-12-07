@@ -111,3 +111,15 @@ func TestRegisterPeerKeepsDifferentNodes(t *testing.T) {
 		t.Fatalf("peers for two nodes = %d, want 2", got)
 	}
 }
+
+func TestRegisterPeerDoesNotCapLinksToSameNode(t *testing.T) {
+	topo := NewTopology("self")
+	for i := 0; i < 12; i++ {
+		topo.RegisterPeer(&linkTestSender{
+			nodeID: "jf", proxy: string(rune('A' + i)), localSeq: uint16(i + 1),
+		})
+	}
+	if got := len(topo.GetAllPeers()); got != 12 {
+		t.Fatalf("peers for 12 distinct links = %d, want 12", got)
+	}
+}

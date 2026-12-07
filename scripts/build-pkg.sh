@@ -14,7 +14,15 @@ fi
 # Parse arguments
 PLATFORM=${1:-$(go env GOOS)}
 ARCH=${2:-$(go env GOARCH)}
-VERSION=$(git describe --tags --match 'v*' --always --dirty 2>/dev/null || echo "dev")
+# 版本戳只认 git describe 原文；显式传值仅用于多平台构建时核对一致性，
+# 不允许自定义后缀或手工编号（历史事故：CompareVersions 对自定义后缀误判）。
+DESCRIBED_VERSION=$(git describe --tags --match 'v*' --always --dirty 2>/dev/null || echo "dev")
+if [ -n "$PHAETHON_PKG_VERSION" ] && [ "$PHAETHON_PKG_VERSION" != "$DESCRIBED_VERSION" ]; then
+    echo "Error: PHAETHON_PKG_VERSION must exactly match git describe: $DESCRIBED_VERSION"
+    echo "Custom version suffixes and manual version numbers are forbidden."
+    exit 1
+fi
+VERSION="$DESCRIBED_VERSION"
 
 # Map platform for windows7 special case
 if [ "$PLATFORM" = "windows7" ]; then

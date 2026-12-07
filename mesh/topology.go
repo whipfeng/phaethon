@@ -699,11 +699,6 @@ func linkIdentity(s PeerSender) string {
 	return fmt.Sprintf("seq:%d/%d", s.GetLocalSeq(), s.GetRemoteSeq())
 }
 
-// maxLinksPerNode 同一 nodeID 的 peers 条目上限（多链路语义的防御上限）。
-// 超限按 LastSeen 最旧清理——链路条目泄漏（Sender 未注销/重连失配）会在此
-// 被兜住，防止拓扑快照随条目数暴涨而振荡（2026-12-07 mb 实锤 deskzq x18）。
-const maxLinksPerNode = 8
-
 // RegisterPeer creates a new PeerInfo entry for a connected peer.
 func (t *Topology) RegisterPeer(sender PeerSender) {
 	t.mu.Lock()
@@ -721,74 +716,11 @@ func (t *Topology) RegisterPeer(sender PeerSender) {
 			kept = append(kept, p)
 		}
 		t.peers = kept
-		// 泄漏兜底（2026-12-07）：同一 nodeID 条目数超限时清理 LastSeen 最旧的
-		// 条目。正常多链路（几条）远低于此上限；触发即说明存在未注销泄漏。
-		var same []*PeerInfo
-		for _, p := range t.peers {
-			if p.NodeID() == id {
-				same = append(same, p)
-			}
-		}
-		if len(same) > maxLinksPerNode {
-			sort.Slice(same, func(i, j int) bool { return same[i].LastSeen.Before(same[j].LastSeen) })
-			drop := make(map[*PeerInfo]bool)
-			for _, p := range same[:len(same)-maxLinksPerNode] {
-				drop[p] = true
-			}
-			kept := t.peers[:0]
-			for _, p := range t.peers {
-				if !drop[p] {
-					kept = append(kept, p)
-				}
-			}
-			t.peers = kept
-			util.LogModuleWarn("mesh", "[MESH] peer entries for %s exceeded %d, pruned %d oldest（条目泄漏兜底）",
-				id, maxLinksPerNode, len(same)-maxLinksPerNode)
-		}
 	}
 	t.peers = append(t.peers, &PeerInfo{
 		Sender:   sender,
 		LastSeen: time.Now(),
 	})
-}
-
-// PruneExcessPeerEntries 周期性条目泄漏兜底（gossipWorker 15s tick 调用）：
-// 同一 nodeID 条目数超过上限时清理 LastSeen 最旧的条目。
-// RegisterPeer 只在建链时触发——注册风暴结束后 Sender 稳定，兜底不再被
-// 触发，泄漏条目会冻结残留（2026-12-07 mb deskzq x12 实锤），故必须周期跑。
-func (t *Topology) PruneExcessPeerEntries() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	byNode := make(map[string][]*PeerInfo)
-	for _, p := range t.peers {
-		if id := p.NodeID(); id != "" {
-			byNode[id] = append(byNode[id], p)
-		}
-	}
-	drop := make(map[*PeerInfo]bool)
-	changed := false
-	for id, list := range byNode {
-		if len(list) <= maxLinksPerNode {
-			continue
-		}
-		sort.Slice(list, func(i, j int) bool { return list[i].LastSeen.Before(list[j].LastSeen) })
-		for _, p := range list[:len(list)-maxLinksPerNode] {
-			drop[p] = true
-		}
-		changed = true
-		util.LogModuleWarn("mesh", "[MESH] peer entries for %s exceeded %d, pruned %d oldest（条目泄漏兜底）",
-			id, maxLinksPerNode, len(list)-maxLinksPerNode)
-	}
-	if !changed {
-		return
-	}
-	kept := t.peers[:0]
-	for _, p := range t.peers {
-		if !drop[p] {
-			kept = append(kept, p)
-		}
-	}
-	t.peers = kept
 }
 
 // UnregisterPeer removes a peer entry by Sender pointer.

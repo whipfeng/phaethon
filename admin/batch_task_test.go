@@ -91,6 +91,7 @@ func batchInitDB(t *testing.T) {
 	if err := db.Init(filepath.Join(t.TempDir(), "batch-task-test.db")); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = db.Close() })
 }
 
 func TestBatchActivateWaveDependencyWiring(t *testing.T) {

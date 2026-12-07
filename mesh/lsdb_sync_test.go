@@ -148,3 +148,42 @@ func TestRosterFloorMonotonic(t *testing.T) {
 		t.Fatal("replayed roster epoch must be rejected by floor")
 	}
 }
+
+type gossipCaptureSender struct {
+	linkTestSender
+	gossip [][]byte
+}
+
+func (s *gossipCaptureSender) SendGossip(data []byte) {
+	s.gossip = append(s.gossip, data)
+}
+
+func TestIncrementalGossipCarriesProtocolVersion(t *testing.T) {
+	m := &MeshManager{nodeID: "self", topology: NewTopology("self")}
+	m.topology.mu.Lock()
+	m.topology.upsertLSALocked(&NodeLSA{Type: LSATypeTopology, Origin: "nodeB", Version: 10})
+	m.topology.mu.Unlock()
+	sender := &gossipCaptureSender{linkTestSender: linkTestSender{nodeID: "peer"}}
+
+	assertProtocol := func(name string) {
+		t.Helper()
+		if len(sender.gossip) != 1 {
+			t.Fatalf("%s sent %d gossip frames, want 1", name, len(sender.gossip))
+		}
+		var info GossipInfo
+		if err := json.Unmarshal(sender.gossip[0], &info); err != nil {
+			t.Fatalf("%s frame decode: %v", name, err)
+		}
+		if info.ProtocolVersion != P2PProtocolVersion || info.MinProtocolVersion != P2PProtocolVersionMin {
+			t.Fatalf("%s protocol = %d/%d, want %d/%d", name,
+				info.ProtocolVersion, info.MinProtocolVersion, P2PProtocolVersion, P2PProtocolVersionMin)
+		}
+		sender.gossip = nil
+	}
+
+	m.handleDigestSync(sender, []LSADigest{{Type: LSATypeTopology, Origin: "nodeB", Version: 9}})
+	assertProtocol("digest push")
+
+	m.HandleGossipPull(sender, []LSADigest{{Type: LSATypeTopology, Origin: "nodeB", Version: 10}})
+	assertProtocol("pull response")
+}

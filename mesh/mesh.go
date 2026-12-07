@@ -2734,7 +2734,11 @@ func (m *MeshManager) handleDigestSync(sender PeerSender, digests []LSADigest) {
 		return
 	}
 	push, want := m.topology.SyncDiff(digests, m.nodeID)
-	info := GossipInfo{Cmd: "gossip"}
+	info := GossipInfo{
+		Cmd:                "gossip",
+		ProtocolVersion:    P2PProtocolVersion,
+		MinProtocolVersion: P2PProtocolVersionMin,
+	}
 	for _, l := range push {
 		if l.Origin == "" {
 			continue
@@ -2863,7 +2867,11 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 	if sender == nil || len(wanted) == 0 {
 		return
 	}
-	info := GossipInfo{Cmd: "gossip"}
+	info := GossipInfo{
+		Cmd:                "gossip",
+		ProtocolVersion:    P2PProtocolVersion,
+		MinProtocolVersion: P2PProtocolVersionMin,
+	}
 	for _, w := range wanted {
 		if w.Origin == m.nodeID {
 			continue // 自己的 LSA 由周期宣告，不响应回声拉取
@@ -2933,9 +2941,6 @@ func (m *MeshManager) gossipWorker() {
 				db.BumpRuntimeVersion("mesh")
 				util.LogModuleInfo("mesh", "[MESH] expired stale LSAs (ttl=%s)", ttl)
 			}
-			// peers 条目泄漏周期兜底（G2 修订：RegisterPeer 只在建链时触发，
-			// 注册风暴残留条目会冻结——必须周期清理）。
-			m.topology.PruneExcessPeerEntries()
 			// per-link 信令帧（独立节奏，FSM 宣告；与 LSDB 解耦）。
 			m.sendLinkSignals()
 		case <-fullTicker.C:

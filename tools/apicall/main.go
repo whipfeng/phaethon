@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 func main() {
@@ -41,7 +42,7 @@ func main() {
 		}
 		tlsCfg.Certificates = []tls.Certificate{pair}
 	}
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}, Timeout: 120 * time.Second}
 
 	var reqBody io.Reader
 	contentType := ""

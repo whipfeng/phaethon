@@ -1,0 +1,346 @@
+// ca-issue 离线 CA 工作台：在部署机上生成/使用 mesh CA，为节点签发身份证书，
+// 维护节点注册清单（一 nodeID 一张有效证书）。
+//
+// 设计：docs/plans/mesh-node-identity-pki-design.md §2/§4/§12 S2。
+// CA 私钥永不入网；身份文件（node.key/node.crt/ca.crt）与发布包解耦，
+// 由 S8 的部署脚本推送到节点工作目录 identity/。
+//
+// 用法：
+//
+//	ca-issue init   [--ca-dir DIR]                      # 首次生成 CA（已存在则报错）
+//	ca-issue issue  [--ca-dir DIR] --node ID [--out DIR] [--renew]
+//	ca-issue revoke [--ca-dir DIR] --node ID            # 登记层面吊销（名单下发在 S5）
+//	ca-issue list   [--ca-dir DIR]
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"crypto/sha256"
+	"errors"
+	"flag"
+	"fmt"
+	"math/big"
+	"os"
+	"path/filepath"
+	"regexp"
+	"time"
+)
+
+const (
+	caKeyFile  = "ca.key"
+	caCertFile = "ca.crt"
+	regFile    = "registry.json"
+	// nodeIDTTL 证书有效期；轮换走 issue --renew（旧证书登记层面失效）。
+	nodeIDTTL = 365 * 24 * time.Hour
+)
+
+// nodeIDPattern 与 identity 包同一命名空间：字母/数字开头，含字母数字 . _ -。
+var nodeIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// registryEntry 登记清单条目。一 nodeID 同时只允许一个 active 条目。
+type registryEntry struct {
+	NodeID      string `json:"nodeId"`
+	Serial      string `json:"serial"`
+	Fingerprint string `json:"fingerprint"` // 证书 SHA-256 指纹（hex）
+	IssuedAt    string `json:"issuedAt"`
+	NotAfter    string `json:"notAfter"`
+	Active      bool   `json:"active"`
+}
+
+type registry struct {
+	Nodes []registryEntry `json:"nodes"`
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	cmd := os.Args[1]
+	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+	caDir := fs.String("ca-dir", filepath.Join("scripts", ".ca"), "CA 工作目录（ca.key/ca.crt/registry.json）")
+	node := fs.String("node", "", "节点 nodeID")
+	out := fs.String("out", "", "identity 三文件输出目录（issue 用，缺省 dist/identity/<nodeID>）")
+	renew := fs.Bool("renew", false, "允许为已有 active 证书的 nodeID 重签（旧条目自动失效）")
+	if err := fs.Parse(os.Args[2:]); err != nil {
+		usage()
+		os.Exit(2)
+	}
+
+	var err error
+	switch cmd {
+	case "init":
+		err = cmdInit(*caDir)
+	case "issue":
+		if *node == "" {
+			fatal("issue 需要 --node <nodeID>")
+		}
+		outDir := *out
+		if outDir == "" {
+			outDir = filepath.Join("dist", "identity", *node)
+		}
+		err = cmdIssue(*caDir, *node, outDir, *renew)
+	case "revoke":
+		if *node == "" {
+			fatal("revoke 需要 --node <nodeID>")
+		}
+		err = cmdRevoke(*caDir, *node)
+	case "list":
+		err = cmdList(*caDir)
+	default:
+		usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fatal("%v", err)
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, "用法: ca-issue <init|issue|revoke|list> [--ca-dir DIR] [--node ID] [--out DIR] [--renew]")
+}
+
+func fatal(format string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, "ca-issue: "+format+"\n", args...)
+	os.Exit(1)
+}
+
+// validateNodeID 命名空间校验：形态约束 + 保留名（all 归运维万能证书）。
+func validateNodeID(nodeID string) error {
+	if !nodeIDPattern.MatchString(nodeID) {
+		return fmt.Errorf("nodeID %q 不符合命名规范（字母/数字开头，[A-Za-z0-9._-]，1-64 字节）", nodeID)
+	}
+	if nodeID == "all" {
+		return fmt.Errorf("nodeID %q 为运维证书保留名，不可用作节点身份", nodeID)
+	}
+	return nil
+}
+
+func cmdInit(caDir string) error {
+	keyPath := filepath.Join(caDir, caKeyFile)
+	certPath := filepath.Join(caDir, caCertFile)
+	if _, err := os.Stat(keyPath); err == nil {
+		return fmt.Errorf("CA 已存在（%s），拒绝覆盖", keyPath)
+	}
+	if err := os.MkdirAll(caDir, 0700); err != nil {
+		return err
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return fmt.Errorf("generate ca key: %w", err)
+	}
+	tpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "phaethon-mesh-ca", Organization: []string{"phaethon"}},
+		NotBefore:             time.Now().Add(-time.Minute),
+		NotAfter:              time.Now().Add(10 * 365 * 24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
+	if err != nil {
+		return fmt.Errorf("create ca cert: %w", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return err
+	}
+	if err := writePEM(keyPath, "PRIVATE KEY", keyDER, 0600); err != nil {
+		return err
+	}
+	if err := writePEM(certPath, "CERTIFICATE", der, 0644); err != nil {
+		return err
+	}
+	if err := saveRegistry(caDir, &registry{}); err != nil {
+		return err
+	}
+	fmt.Printf("CA 已生成: %s / %s\n请像保管 pkg 签名密钥一样保管 ca.key，切勿入网或入库。\n", keyPath, certPath)
+	return nil
+}
+
+func cmdIssue(caDir, nodeID, outDir string, renew bool) error {
+	if err := validateNodeID(nodeID); err != nil {
+		return err
+	}
+	caKey, caCert, err := loadCA(caDir)
+	if err != nil {
+		return err
+	}
+	reg, err := loadRegistry(caDir)
+	if err != nil {
+		return err
+	}
+	// 一 nodeID 一张有效证书；已有 active 条目必须显式 --renew。
+	for i := range reg.Nodes {
+		if reg.Nodes[i].NodeID == nodeID && reg.Nodes[i].Active {
+			if !renew {
+				return fmt.Errorf("nodeID %q 已有有效证书（serial %s），换证请加 --renew", nodeID, reg.Nodes[i].Serial)
+			}
+			reg.Nodes[i].Active = false // 换证即吊销旧条目
+		}
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return fmt.Errorf("generate node key: %w", err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 80))
+	if err != nil {
+		return fmt.Errorf("generate serial: %w", err)
+	}
+	tpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: nodeID, Organization: []string{"phaethon"}},
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(nodeIDTTL),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, caCert, &key.PublicKey, caKey)
+	if err != nil {
+		return fmt.Errorf("issue cert: %w", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(outDir, 0700); err != nil {
+		return err
+	}
+	if err := writePEM(filepath.Join(outDir, "node.key"), "PRIVATE KEY", keyDER, 0600); err != nil {
+		return err
+	}
+	if err := writePEM(filepath.Join(outDir, "node.crt"), "CERTIFICATE", der, 0644); err != nil {
+		return err
+	}
+	caPEM, err := os.ReadFile(filepath.Join(caDir, caCertFile))
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "ca.crt"), caPEM, 0644); err != nil {
+		return err
+	}
+
+	fp := fmt.Sprintf("%x", sha256.Sum256(der))
+	reg.Nodes = append(reg.Nodes, registryEntry{
+		NodeID:      nodeID,
+		Serial:      serial.String(),
+		Fingerprint: fp,
+		IssuedAt:    time.Now().UTC().Format(time.RFC3339),
+		NotAfter:    tpl.NotAfter.UTC().Format(time.RFC3339),
+		Active:      true,
+	})
+	if err := saveRegistry(caDir, reg); err != nil {
+		return err
+	}
+	fmt.Printf("已签发 %s → %s（serial %s，有效期至 %s）\n", nodeID, outDir, serial.String(), tpl.NotAfter.Format("2006-01-02"))
+	return nil
+}
+
+func cmdRevoke(caDir, nodeID string) error {
+	reg, err := loadRegistry(caDir)
+	if err != nil {
+		return err
+	}
+	found := false
+	for i := range reg.Nodes {
+		if reg.Nodes[i].NodeID == nodeID && reg.Nodes[i].Active {
+			reg.Nodes[i].Active = false
+			found = true
+		}
+	}
+	if !found {
+		return fmt.Errorf("nodeID %q 无有效证书可吊销", nodeID)
+	}
+	if err := saveRegistry(caDir, reg); err != nil {
+		return err
+	}
+	fmt.Printf("已吊销 %s（登记层面；全网名单下发在同步底座切片）\n", nodeID)
+	return nil
+}
+
+func cmdList(caDir string) error {
+	reg, err := loadRegistry(caDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range reg.Nodes {
+		status := "active"
+		if !e.Active {
+			status = "revoked"
+		}
+		fmt.Printf("%-16s %-8s serial=%s notAfter=%s\n", e.NodeID, status, e.Serial, e.NotAfter)
+	}
+	return nil
+}
+
+func loadCA(caDir string) (*ecdsa.PrivateKey, *x509.Certificate, error) {
+	keyPEM, err := os.ReadFile(filepath.Join(caDir, caKeyFile))
+	if err != nil {
+		return nil, nil, fmt.Errorf("读取 CA: %w（先执行 ca-issue init）", err)
+	}
+	certPEM, err := os.ReadFile(filepath.Join(caDir, caCertFile))
+	if err != nil {
+		return nil, nil, fmt.Errorf("读取 CA 证书: %w", err)
+	}
+	keyBlock, _ := pem.Decode(keyPEM)
+	if keyBlock == nil {
+		return nil, nil, errors.New("ca.key 无 PEM 内容")
+	}
+	keyAny, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse ca.key: %w", err)
+	}
+	key, ok := keyAny.(*ecdsa.PrivateKey)
+	if !ok {
+		return nil, nil, fmt.Errorf("ca.key 类型 %T 非 ECDSA", keyAny)
+	}
+	certBlock, _ := pem.Decode(certPEM)
+	if certBlock == nil {
+		return nil, nil, errors.New("ca.crt 无 PEM 内容")
+	}
+	cert, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return key, cert, nil
+}
+
+func loadRegistry(caDir string) (*registry, error) {
+	data, err := os.ReadFile(filepath.Join(caDir, regFile))
+	if os.IsNotExist(err) {
+		return &registry{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	reg := &registry{}
+	if err := json.Unmarshal(data, reg); err != nil {
+		return nil, fmt.Errorf("解析 %s: %w", regFile, err)
+	}
+	return reg, nil
+}
+
+func saveRegistry(caDir string, reg *registry) error {
+	data, err := json.MarshalIndent(reg, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(caDir, regFile+".tmp")
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(caDir, regFile))
+}
+
+func writePEM(path, blockType string, der []byte, mode os.FileMode) error {
+	return os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der}), mode)
+}

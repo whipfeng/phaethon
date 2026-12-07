@@ -38,6 +38,7 @@ import (
 	"phaethon/config"
 	"phaethon/db"
 	"phaethon/dialer"
+	"phaethon/identity"
 	"phaethon/handler"
 	"phaethon/mesh"
 	"phaethon/p2p"
@@ -312,11 +313,16 @@ func run(prev *activeResources) (*activeResources, error) {
 			}
 		}
 
-		// Generate nodeID if still empty. node-id is the instance identity,
-		// also used as the reverse proxy client ID, so it must be persisted
-		// before anything reads it.
+		// nodeID 唯一来源是身份证书 CN（docs/plans/mesh-node-identity-pki-design.md §5）。
+		// 身份未部署（optional 混跑期）时回落旧流程：config / 向导生成。
 		meshConfigDirty := false
-		if meshConfig.NodeID == "" {
+		if id := identity.Current(); id != nil {
+			if meshConfig.NodeID != "" && meshConfig.NodeID != id.NodeID {
+				util.LogModuleWarn("system", "residual config node-id %q ignored; identity cert CN %q is authoritative",
+					meshConfig.NodeID, id.NodeID)
+			}
+			meshConfig.NodeID = id.NodeID
+		} else if meshConfig.NodeID == "" {
 			meshConfig.NodeID, err = mesh.GenerateNodeID()
 			if err != nil {
 				return nil, fmt.Errorf("mesh generate node id fail: %w", err)
@@ -792,6 +798,17 @@ func main() {
 
 	util.LogModuleInfo("system", "Working directory: %s", workDir)
 	util.LogModuleInfo("system", "------------------------starting------------------------")
+
+	// Load node identity（identity/ 三文件，证书 CN 即 nodeID 唯一来源）。
+	// optional 阶段：缺失不阻断启动，回落旧流程；存在但无效仅告警。
+	if id, err := identity.Load(identity.Dir(workDir)); err == nil {
+		identity.SetCurrent(id)
+		util.LogModuleInfo("system", "Node identity loaded: nodeID=%s (cert CN)", id.NodeID)
+	} else if errors.Is(err, identity.ErrNotDeployed) {
+		util.LogModuleInfo("system", "identity/ not deployed (optional mode); nodeID falls back to config/wizard")
+	} else {
+		util.LogModuleWarn("system", "identity/ invalid, ignoring: %v", err)
+	}
 
 	// Initialize database
 	// Database should be in data/ directory alongside logs, certs, cache, etc.

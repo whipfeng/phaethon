@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/x509"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,6 +97,48 @@ func TestNamespaceValidation(t *testing.T) {
 		if err := validateNodeID(ok); err != nil {
 			t.Fatalf("validateNodeID(%q) = %v, want nil", ok, err)
 		}
+	}
+}
+
+// TestRosterCmdProducesVerifiableRoster：ca-issue roster 产物经 identity
+// 包验签通过（跨包一致性——签发在部署机，验证在节点）。
+func TestRosterCmdProducesVerifiableRoster(t *testing.T) {
+	caDir := setupCA(t)
+	out := t.TempDir()
+	if err := cmdIssue(caDir, "vm", out, false); err != nil {
+		t.Fatalf("issue: %v", err)
+	}
+	rosterFile := filepath.Join(t.TempDir(), "roster.json")
+	if err := cmdRoster(caDir, 42, rosterFile); err != nil {
+		t.Fatalf("roster: %v", err)
+	}
+	data, err := os.ReadFile(rosterFile)
+	if err != nil {
+		t.Fatalf("read roster: %v", err)
+	}
+	var roster identity.RosterLSA
+	if err := json.Unmarshal(data, &roster); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if roster.Epoch != 42 || len(roster.Entries) != 1 || roster.Entries[0].NodeID != "vm" {
+		t.Fatalf("roster content = %+v", roster)
+	}
+	// 用 CA 证书验签（identity.CACertFromPEM 即节点侧解析路径）。
+	caPEM, err := os.ReadFile(filepath.Join(caDir, caCertFile))
+	if err != nil {
+		t.Fatalf("read ca.crt: %v", err)
+	}
+	caCert, err := identity.CACertFromPEM(caPEM)
+	if err != nil {
+		t.Fatalf("parse ca: %v", err)
+	}
+	if err := identity.VerifyRoster(&roster, caCert); err != nil {
+		t.Fatalf("verify roster: %v", err)
+	}
+
+	// 空清单拒绝签发。
+	if err := cmdRoster(filepath.Join(t.TempDir(), "empty"), 1, ""); err == nil {
+		t.Fatal("empty registry roster must fail")
 	}
 }
 

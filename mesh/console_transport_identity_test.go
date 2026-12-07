@@ -46,8 +46,8 @@ func testCA(t *testing.T) (*ecdsa.PrivateKey, []byte, []byte, *x509.CertPool) {
 	return key, der, pemBytes, pool
 }
 
-// issueTestCert 用指定 CA 签发双用证书（CN 可指定）。
-func issueTestCert(t *testing.T, caKey *ecdsa.PrivateKey, caDER []byte, cn string) tls.Certificate {
+// issueTestCert 用指定 CA 签发双用证书（CN 可指定），返回 tls.Certificate 与 PEM。
+func issueTestCert(t *testing.T, caKey *ecdsa.PrivateKey, caDER []byte, cn string) (tls.Certificate, []byte, []byte) {
 	t.Helper()
 	caCert, err := x509.ParseCertificate(caDER)
 	if err != nil {
@@ -79,18 +79,18 @@ func issueTestCert(t *testing.T, caKey *ecdsa.PrivateKey, caDER []byte, cn strin
 	if err != nil {
 		t.Fatalf("x509 key pair: %v", err)
 	}
-	return cert
+	return cert, certPEM, keyPEM
 }
 
 func newTestIdentity(t *testing.T, nodeID string, caKey *ecdsa.PrivateKey, caDER []byte, caPool *x509.CertPool) *identity.Identity {
 	t.Helper()
-	cert := issueTestCert(t, caKey, caDER, nodeID)
-	return &identity.Identity{
-		NodeID:      nodeID,
-		Certificate: cert,
-		CACertPool:  caPool,
-		Leaf:        cert.Leaf,
+	_, certPEM, keyPEM := issueTestCert(t, caKey, caDER, nodeID)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	id, err := identity.Parse(certPEM, keyPEM, caPEM)
+	if err != nil {
+		t.Fatalf("identity.Parse: %v", err)
 	}
+	return id
 }
 
 // startTLSServer 起一个 TLS 测试服务；返回拨号地址。
@@ -133,7 +133,7 @@ func TestConsoleTransportVerifiesPeerAndPresentsClient(t *testing.T) {
 	identity.SetCurrent(clientID)
 	t.Cleanup(func() { identity.SetCurrent(nil) })
 
-	srvCert := issueTestCert(t, caKey, caDER, "nodeB")
+	srvCert, _, _ := issueTestCert(t, caKey, caDER, "nodeB")
 	var peerCN atomic.Value
 	host := startTLSServer(t, srvCert, caPool, tls.RequireAnyClientCert, &peerCN)
 
@@ -160,7 +160,7 @@ func TestConsoleTransportRejectsWrongCN(t *testing.T) {
 	t.Cleanup(func() { identity.SetCurrent(nil) })
 
 	// 对端是真节点 nodeB 的证书，但客户端期望的是 nodeX → 必须拒绝。
-	srvCert := issueTestCert(t, caKey, caDER, "nodeB")
+	srvCert, _, _ := issueTestCert(t, caKey, caDER, "nodeB")
 	host := startTLSServer(t, srvCert, nil, tls.NoClientCert, nil)
 
 	tr := &consoleTransport{
@@ -185,7 +185,7 @@ func TestConsoleTransportRejectsForeignCA(t *testing.T) {
 
 	// 冒充者的证书由另一个 CA 签发 → 链验必须拒绝。
 	foreignKey, foreignCADER, _, _ := testCA(t)
-	srvCert := issueTestCert(t, foreignKey, foreignCADER, "nodeB")
+	srvCert, _, _ := issueTestCert(t, foreignKey, foreignCADER, "nodeB")
 	host := startTLSServer(t, srvCert, nil, tls.NoClientCert, nil)
 
 	tr := &consoleTransport{
@@ -235,7 +235,7 @@ func TestConsoleTransportNoPlaintextFallback(t *testing.T) {
 
 func TestConsoleTransportUnverifiedWithoutIdentity(t *testing.T) {
 	caKey, caDER, _, _ := testCA(t)
-	srvCert := issueTestCert(t, caKey, caDER, "nodeB")
+	srvCert, _, _ := issueTestCert(t, caKey, caDER, "nodeB")
 	host := startTLSServer(t, srvCert, nil, tls.NoClientCert, nil)
 
 	// optional 混跑：本节点未部署身份 → TLS 但跳过校验，仍然可用。

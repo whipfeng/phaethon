@@ -23,6 +23,8 @@ import (
 	"encoding/pem"
 	"crypto/sha256"
 	"errors"
+
+	"phaethon/identity"
 	"flag"
 	"fmt"
 	"math/big"
@@ -39,6 +41,9 @@ const (
 	// nodeIDTTL 证书有效期；轮换走 issue --renew（旧证书登记层面失效）。
 	nodeIDTTL = 365 * 24 * time.Hour
 )
+
+// rosterEpochFlag 名单 epoch 缺省值：Unix 秒（部署机时钟单调，足够防回退）。
+func defaultRosterEpoch() uint64 { return uint64(time.Now().Unix()) }
 
 // nodeIDPattern 与 identity 包同一命名空间：字母/数字开头，含字母数字 . _ -。
 var nodeIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
@@ -68,6 +73,7 @@ func main() {
 	node := fs.String("node", "", "节点 nodeID")
 	out := fs.String("out", "", "identity 三文件输出目录（issue 用，缺省 dist/identity/<nodeID>）")
 	renew := fs.Bool("renew", false, "允许为已有 active 证书的 nodeID 重签（旧条目自动失效）")
+	epoch := fs.Uint64("epoch", defaultRosterEpoch(), "名单 epoch（roster 用，必须大于全网当前值）")
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		usage()
 		os.Exit(2)
@@ -93,6 +99,8 @@ func main() {
 		err = cmdRevoke(*caDir, *node)
 	case "list":
 		err = cmdList(*caDir)
+	case "roster":
+		err = cmdRoster(*caDir, *epoch, *out)
 	default:
 		usage()
 		os.Exit(2)
@@ -103,7 +111,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "用法: ca-issue <init|issue|revoke|list> [--ca-dir DIR] [--node ID] [--out DIR] [--renew]")
+	fmt.Fprintln(os.Stderr, "用法: ca-issue <init|issue|revoke|list|roster> [--ca-dir DIR] [--node ID] [--out DIR|FILE] [--renew] [--epoch N]")
 }
 
 func fatal(format string, args ...interface{}) {
@@ -265,6 +273,48 @@ func cmdRevoke(caDir, nodeID string) error {
 	}
 	fmt.Printf("已吊销 %s（登记层面；全网名单下发在同步底座切片）\n", nodeID)
 	return nil
+}
+
+// cmdRoster 从登记清单的 active 条目生成 CA 签名的名单（identity.RosterLSA），
+// 输出 JSON（--out 指定文件；缺省打印 stdout）。注入全网走节点 admin API。
+func cmdRoster(caDir string, epoch uint64, outPath string) error {
+	if epoch == 0 {
+		return fmt.Errorf("名单 epoch 必须为正")
+	}
+	caKey, _, err := loadCA(caDir)
+	if err != nil {
+		return err
+	}
+	reg, err := loadRegistry(caDir)
+	if err != nil {
+		return err
+	}
+	var entries []identity.RosterEntry
+	for _, e := range reg.Nodes {
+		if e.Active {
+			entries = append(entries, identity.RosterEntry{NodeID: e.NodeID, Fingerprint: e.Fingerprint})
+		}
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("登记清单无 active 节点，拒绝签发空名单")
+	}
+	roster := identity.RosterLSA{
+		Epoch:    epoch,
+		Entries:  entries,
+		IssuedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := identity.SignRoster(caKey, &roster); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(roster, "", "  ")
+	if err != nil {
+		return err
+	}
+	if outPath == "" {
+		fmt.Println(string(data))
+		return nil
+	}
+	return os.WriteFile(outPath, append(data, '\n'), 0644)
 }
 
 func cmdList(caDir string) error {

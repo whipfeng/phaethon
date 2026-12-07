@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"bytes"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 
 	"phaethon/config"
 	"phaethon/db"
+	"phaethon/identity"
 	"phaethon/util"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -2681,6 +2683,8 @@ func (m *MeshManager) criticalWorker() {
 				}
 				// LSDB 摘要对账（设计 §7）：本端更新者推送、对端更新者拉取。
 				m.handleDigestSync(ev.sender, info.Digests)
+				// 名单 LSA：CA 签名验证后入 LSDB（设计 §8）。
+				m.handleRosters(ev.sender, info.Rosters)
 				// Subnet conflict: reselectSubnet persists the new subnet and exits
 				// the process (exit 0) — the watchdog restarts us with the new identity.
 				// If allocation/persist fails it returns false and we keep the old subnet.
@@ -2700,39 +2704,39 @@ func (m *MeshManager) topologyDigests(ownVersion uint64) []LSADigest {
 	return out
 }
 
-// topologyClaims 把拓扑 LSA 转成线上 ClaimedSubnets 形式。
-func topologyClaims(lsas []*NodeLSA) []GossipClaimedSubnet {
-	claims := make([]GossipClaimedSubnet, 0, len(lsas))
-	for _, l := range lsas {
-		if l.Origin == "" {
-			continue
-		}
-		claims = append(claims, GossipClaimedSubnet{
-			Subnet:    l.Subnet,
-			NodeID:    l.Origin,
-			Version:   l.Version,
-			Hop:       1,
-			Neighbors: l.Neighbors,
-			Routes:    l.Routes,
-			Domains:   l.Domains,
-		})
-	}
-	return claims
-}
-
 // handleDigestSync 处理对端 gossip 携带的 LSDB 摘要（设计 §7）：
 // 本端更新者单播推送；对端更新者发 FrameGossipPull 拉取。
+// 拓扑负载走 ClaimedSubnets，名单负载走 Rosters 字段。
 func (m *MeshManager) handleDigestSync(sender PeerSender, digests []LSADigest) {
 	if sender == nil || len(digests) == 0 {
 		return
 	}
 	push, want := m.topology.SyncDiff(digests, m.nodeID)
-	if len(push) > 0 {
-		claims := topologyClaims(push)
-		if len(claims) > 0 {
-			if data, err := json.Marshal(GossipInfo{Cmd: "gossip", ClaimedSubnets: claims}); err == nil {
-				sender.SendGossip(data)
+	info := GossipInfo{Cmd: "gossip"}
+	for _, l := range push {
+		if l.Origin == "" {
+			continue
+		}
+		switch l.Type {
+		case LSATypeRoster:
+			if l.Roster != nil {
+				info.Rosters = append(info.Rosters, *l.Roster)
 			}
+		default: // LSATypeTopology / 0
+			info.ClaimedSubnets = append(info.ClaimedSubnets, GossipClaimedSubnet{
+				Subnet:    l.Subnet,
+				NodeID:    l.Origin,
+				Version:   l.Version,
+				Hop:       1,
+				Neighbors: l.Neighbors,
+				Routes:    l.Routes,
+				Domains:   l.Domains,
+			})
+		}
+	}
+	if info.ClaimedSubnets != nil || info.Rosters != nil {
+		if data, err := json.Marshal(info); err == nil {
+			sender.SendGossip(data)
 		}
 	}
 	if len(want) > 0 {
@@ -2742,13 +2746,101 @@ func (m *MeshManager) handleDigestSync(sender PeerSender, digests []LSADigest) {
 	}
 }
 
+// handleRosters 验证并吸收对端洪泛来的名单 LSA（设计 §8）：
+//   - 本节点已部署身份：CA 签名必须有效，否则丢弃并告警（疑似伪造名单）；
+//   - 未部署（optional 混跑）：无法验签，接受但告警（untrusted，S7 收敛）；
+//   - epoch 单调由 LSDB floor 保证（旧名单不可复活）。
+func (m *MeshManager) handleRosters(sender PeerSender, rosters []RosterLSA) {
+	if sender == nil || len(rosters) == 0 {
+		return
+	}
+	id := identity.Current()
+	caCert := (*x509.Certificate)(nil)
+	if id != nil {
+		caCert, _ = identity.CACertFromPEM(id.CACertPEM)
+	}
+	for i := range rosters {
+		r := rosters[i]
+		if id == nil {
+			util.LogModuleWarn("mesh", "roster epoch %d accepted UNVERIFIED (identity/ 未部署, optional 混跑期)", r.Epoch)
+		} else if err := identity.VerifyRoster(&r, caCert); err != nil {
+			util.LogModuleWarn("mesh", "roster epoch %d from %s rejected: %v", r.Epoch, sender.GetNodeID(), err)
+			continue
+		}
+		if len(r.Entries) == 0 {
+			continue // 空名单多为异常签发，不吸收
+		}
+		m.topology.mu.Lock()
+		accepted, _ := m.topology.upsertLSALocked(&NodeLSA{
+			Type:    LSATypeRoster,
+			Origin:  RosterOrigin,
+			Version: r.Epoch,
+			Roster:  &r,
+		})
+		m.topology.mu.Unlock()
+		if accepted {
+			util.LogModuleInfo("mesh", "[MESH] cert roster updated: epoch=%d entries=%d (via %s)",
+				r.Epoch, len(r.Entries), sender.GetNodeID())
+			db.BumpRuntimeVersion("mesh")
+		}
+	}
+}
+
+// PublishRoster 注入一份 CA 签发的名单（admin API 调用，部署机下发入口）。
+// 必须本节点已部署身份（否则无法验签）；验签通过且 epoch 更新才入 LSDB，
+// 并触发立即洪泛。
+func (m *MeshManager) PublishRoster(r *RosterLSA) error {
+	id := identity.Current()
+	if id == nil {
+		return fmt.Errorf("identity/ 未部署，无法验证名单签名（先部署节点身份）")
+	}
+	caCert, err := identity.CACertFromPEM(id.CACertPEM)
+	if err != nil {
+		return fmt.Errorf("解析本地 CA 证书: %w", err)
+	}
+	if err := identity.VerifyRoster(r, caCert); err != nil {
+		return fmt.Errorf("名单签名无效: %w", err)
+	}
+	if r.Epoch == 0 {
+		return fmt.Errorf("名单 epoch 必须为正")
+	}
+	if cur := m.topology.GetRoster(); cur != nil && r.Epoch <= cur.Version {
+		return fmt.Errorf("名单 epoch %d 不大于当前 %d（拒绝旧名单/重放）", r.Epoch, cur.Version)
+	}
+	m.topology.mu.Lock()
+	accepted, _ := m.topology.upsertLSALocked(&NodeLSA{
+		Type:    LSATypeRoster,
+		Origin:  RosterOrigin,
+		Version: r.Epoch,
+		Roster:  r,
+	})
+	m.topology.mu.Unlock()
+	if !accepted {
+		return fmt.Errorf("名单未被 LSDB 接受（epoch %d 不高于现有版本）", r.Epoch)
+	}
+	util.LogModuleInfo("mesh", "[MESH] cert roster published: epoch=%d entries=%d", r.Epoch, len(r.Entries))
+	db.BumpRuntimeVersion("mesh")
+	m.TriggerGossip()
+	return nil
+}
+
+// CurrentRoster 返回当前生效名单（只读副本）；无名单时返回 nil。
+func (m *MeshManager) CurrentRoster() *RosterLSA {
+	rl := m.topology.GetRoster()
+	if rl == nil || rl.Roster == nil {
+		return nil
+	}
+	out := *rl.Roster
+	return &out
+}
+
 // HandleGossipPull 响应对端的 FrameGossipPull（LSR）：回送所请求 (type,origin)
 // 的最新 LSA。由 p2p 层收到拉取帧时调用；MeshHandler 接口成员。
 func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 	if sender == nil || len(wanted) == 0 {
 		return
 	}
-	lsas := make([]*NodeLSA, 0, len(wanted))
+	info := GossipInfo{Cmd: "gossip"}
 	for _, w := range wanted {
 		if w.Origin == m.nodeID {
 			continue // 自己的 LSA 由周期宣告，不响应回声拉取
@@ -2757,17 +2849,32 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 		if ty == 0 {
 			ty = LSATypeTopology
 		}
-		if ty != LSATypeTopology {
-			continue // 非拓扑类型的拉取响应随各自负载路径扩展（设计 §7）
-		}
-		if l := m.topology.GetLSA(w.Origin); l != nil {
-			lsas = append(lsas, l)
+		switch ty {
+		case LSATypeRoster:
+			if w.Origin != RosterOrigin {
+				continue
+			}
+			if rl := m.topology.GetRoster(); rl != nil && rl.Roster != nil {
+				info.Rosters = append(info.Rosters, *rl.Roster)
+			}
+		default: // LSATypeTopology
+			if l := m.topology.GetLSA(w.Origin); l != nil {
+				info.ClaimedSubnets = append(info.ClaimedSubnets, GossipClaimedSubnet{
+					Subnet:    l.Subnet,
+					NodeID:    l.Origin,
+					Version:   l.Version,
+					Hop:       1,
+					Neighbors: l.Neighbors,
+					Routes:    l.Routes,
+					Domains:   l.Domains,
+				})
+			}
 		}
 	}
-	if len(lsas) == 0 {
+	if info.ClaimedSubnets == nil && info.Rosters == nil {
 		return
 	}
-	if data, err := json.Marshal(GossipInfo{Cmd: "gossip", ClaimedSubnets: topologyClaims(lsas)}); err == nil {
+	if data, err := json.Marshal(info); err == nil {
 		sender.SendGossip(data)
 	}
 }
@@ -2913,6 +3020,10 @@ func (m *MeshManager) broadcastGossip() {
 		// LSDB 摘要（版本向量）：对端据此双向对账（设计 §7）——本端更新者由
 		// 对端拉取，对端更新者由本端拉取；重启/分区恢复不再依赖下一次周期洪泛。
 		info.Digests = m.topologyDigests(ownLSA.Version)
+		// 名单 LSA（CA 签名白名单）随每次 gossip 洪泛：体量小、变更低频。
+		if rl := m.topology.GetRoster(); rl != nil && rl.Roster != nil {
+			info.Rosters = []RosterLSA{*rl.Roster}
+		}
 		// UDP 腿协商字段必须经每条 gossip 路径注入（设计 §3 R1）：缺省即"停止宣告"，
 		// 会把对端 FSM 协商状态周期性强拆。
 		info.UDP, info.UDPPort = peer.Sender.GossipFields()

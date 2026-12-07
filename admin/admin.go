@@ -1582,6 +1582,9 @@ func (s *AdminServer) registerRoutes(mux *http.ServeMux) {
 	// 跨节点控制台反代入口（页面资源为相对路径，前缀剥离后复用目标节点页面）。
 	mux.HandleFunc(meshProxyPrefix, s.handleMeshProxy)
 
+	// 节点身份名单注入（CA 签发白名单的部署机下发入口，设计 §8）。
+	mux.HandleFunc("/api/identity/roster", s.handleIdentityRoster)
+
 	// Debug endpoints: pprof profiles and on-demand stall dump. These sit on the
 	// same mux, so the existing auth middleware applies. They are additionally
 	// gated by the debug API switch (disabled by default).

@@ -20,17 +20,17 @@ func (s *AdminServer) SetConsoleMesh(m *mesh.MeshManager) {
 	s.consoleMesh = m
 }
 
-// consoleClient 控制面 HTTP 客户端（TLS 自签跳过 + 无证书明文降级）。
-func (s *AdminServer) consoleClient() (*http.Client, error) {
+// consoleClient 控制面 HTTP 客户端：TLS-only + 对端链验/CN 核对（S4 加固）。
+func (s *AdminServer) consoleClient(nodeID string) (*http.Client, error) {
 	if s.consoleMesh == nil {
 		return nil, fmt.Errorf("console mesh 未注入")
 	}
-	return s.consoleMesh.ConsoleHTTPClient(15 * time.Second)
+	return s.consoleMesh.ConsoleHTTPClientForNode(nodeID, 15*time.Second)
 }
 
 // consoleGet 向目标节点控制台发起带 token 的 GET，解析 JSON 应答到 out。
 func (s *AdminServer) consoleGet(nodeID, path string, out interface{}) error {
-	client, err := s.consoleClient()
+	client, err := s.consoleClient(nodeID)
 	if err != nil {
 		return err
 	}
@@ -67,7 +67,7 @@ func (s *AdminServer) consoleGet(nodeID, path string, out interface{}) error {
 
 // consolePost 向目标节点控制台发起带 token 的 POST。
 func (s *AdminServer) consolePost(nodeID, path string, payload interface{}, out interface{}) error {
-	client, err := s.consoleClient()
+	client, err := s.consoleClient(nodeID)
 	if err != nil {
 		return err
 	}
@@ -109,7 +109,7 @@ func (s *AdminServer) consolePost(nodeID, path string, payload interface{}, out 
 
 // consoleGetRaw GET 并返回原始应答体（1MB 兜底上限内）。
 func (s *AdminServer) consoleGetRaw(nodeID, path string) ([]byte, error) {
-	client, err := s.consoleClient()
+	client, err := s.consoleClient(nodeID)
 	if err != nil {
 		return nil, err
 	}

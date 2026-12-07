@@ -1,4 +1,5 @@
-// 控制台静态地址与跨节点控制面传输（设计 docs/plans/node-task-orchestration-design.md §5）。
+// 控制台静态地址与跨节点控制面传输（设计 docs/plans/node-task-orchestration-design.md §5；
+// 身份加固 docs/plans/mesh-node-identity-pki-design.md §6/§9）。
 //
 // 地址计划（mesh.go fakeIP 池注释实锤）：subnet 内 .0=网络、.1=VIP、.2=hostIP、
 // .3=GIP、.4=EIP、.5-.8=保留、.9=控制台、.10+=fakeIP 池（skip=9 不变）。
@@ -6,16 +7,16 @@
 package mesh
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
-	"sync"
 	"time"
 
+	"phaethon/identity"
 	"phaethon/util"
 )
 
@@ -65,73 +66,91 @@ func (m *MeshManager) subnetForNode(nodeID string) *net.IPNet {
 	return nil
 }
 
-// consoleTransport 控制面 HTTP 传输：TLS 优先（自签跳过校验），对端无证书时
-// 明文重试一次并缓存方案，避免混合舰队（如 mb 无证书、qg 有证书）反复双拨。
+// verifyPeerCertForNode 控制面对端校验：mesh CA 链 + CN == 期望 nodeID。
+// 对端按 IP 拨号（无 DNS），证书名是 nodeID 而非 IP，系统校验必然失败；
+// 链与 CN 由本函数接管（设计 §6 互信四步中的 1/2/3，第 4 步由 TLS 握手自带）。
+func verifyPeerCertForNode(rawCerts [][]byte, expectedNodeID string, roots *x509.CertPool) error {
+	if len(rawCerts) == 0 {
+		return errors.New("对端未出示证书（未部署 identity/？）")
+	}
+	certs := make([]*x509.Certificate, 0, len(rawCerts))
+	for _, der := range rawCerts {
+		c, err := x509.ParseCertificate(der)
+		if err != nil {
+			return fmt.Errorf("解析对端证书: %w", err)
+		}
+		certs = append(certs, c)
+	}
+	leaf := certs[0]
+	intermediates := x509.NewCertPool()
+	for _, c := range certs[1:] {
+		intermediates.AddCert(c)
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: intermediates}); err != nil {
+		return fmt.Errorf("对端证书不在 mesh CA 链上: %w", err)
+	}
+	if leaf.Subject.CommonName != expectedNodeID {
+		return fmt.Errorf("对端证书 CN %q 与目标节点 %q 不符（疑似冒充）", leaf.Subject.CommonName, expectedNodeID)
+	}
+	return nil
+}
+
+// consoleTLSConfigForNode 构建控制面拨号的 TLS 配置。
+// id 已部署：mTLS 双向 + 链验 + CN 核对；未部署（optional 混跑）：TLS-only 但
+// 跳过校验并告警（untrusted，S7 协商后收敛）。明文路径不存在（D6）。
+func consoleTLSConfigForNode(nodeID string, id *identity.Identity) *tls.Config {
+	if id == nil {
+		util.LogModuleWarn("mesh", "console to %s: identity/ 未部署，TLS 跳过校验（optional 混跑期）", nodeID)
+		return &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true, // optional 期明示的 untrusted 通道；required 模式（S9）将拒绝
+		}
+	}
+	roots := id.CACertPool
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{id.Certificate},
+		// 对端地址是 IP、证书名是 nodeID：链与 CN 由 VerifyPeerCertificate 接管。
+		InsecureSkipVerify: true,
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			return verifyPeerCertForNode(rawCerts, nodeID, roots)
+		},
+	}
+}
+
+// consoleTransport 控制面 HTTP 传输：仅 TLS，无明文回退（D6）。
 type consoleTransport struct {
-	ns          *Netstack
-	schemeCache sync.Map // host("ip:port") → string("https"|"http")
+	dialFn func(network, addr string) (net.Conn, error) // 缺省 ns.NetDial；测试注入点
+	tlsCfg *tls.Config
 }
 
 func (t *consoleTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// 缓存 body 以支持 TLS→明文重放。
-	var body []byte
-	if req.Body != nil {
-		b, err := io.ReadAll(req.Body)
-		_ = req.Body.Close()
-		if err != nil {
-			return nil, err
-		}
-		body = b
-	}
-	rebuild := func() {
-		if body != nil {
-			req.Body = io.NopCloser(bytes.NewReader(body))
-		} else {
-			req.Body = nil
-		}
-	}
-
-	host := req.URL.Host
-	scheme := "https"
-	if v, ok := t.schemeCache.Load(host); ok {
-		scheme = v.(string)
-	}
-	rebuild()
-	resp, err := t.roundTripScheme(req, host, scheme)
-	if err == nil {
-		if _, cached := t.schemeCache.Load(host); !cached {
-			t.schemeCache.Store(host, scheme)
-		}
-		return resp, nil
-	}
-	// TLS 尝试失败且未缓存方案：对端可能无证书（明文控制台）→ 明文重试一次。
-	if scheme == "https" {
-		rebuild()
-		if resp2, err2 := t.roundTripScheme(req, host, "http"); err2 == nil {
-			t.schemeCache.Store(host, "http")
-			util.LogModuleDebug("mesh", "console: %s plaintext fallback ok", host)
-			return resp2, nil
-		}
-	}
-	return nil, err
-}
-
-// roundTripScheme 以指定 scheme 走 netstack socket 发一次请求。
-func (t *consoleTransport) roundTripScheme(req *http.Request, host, scheme string) (*http.Response, error) {
-	r2 := req.Clone(req.Context())
-	r2.URL.Scheme = scheme
-	r2.URL.Host = host
-	transport := &http.Transport{
+	dialFn := t.dialFn
+	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return t.ns.NetDial(network, addr)
+			return dialFn(network, addr)
 		},
-		TLSClientConfig: insecureTLSConfig(),
+		TLSClientConfig:   t.tlsCfg.Clone(),
+		DisableKeepAlives: true,
 	}
-	return transport.RoundTrip(r2)
+	return tr.RoundTrip(req)
 }
 
-func insecureTLSConfig() *tls.Config {
-	return &tls.Config{InsecureSkipVerify: true} // 控制面自签证书，语义同既有 meshHTTPClient
+// ConsoleHTTPClientForNode 构建到目标节点控制台的 HTTP 客户端（TLS-only + 身份校验）。
+// 目标地址由 nodeID→subnet 本地计算（无 DNS）；目标未同步/身份异常在此显式报错。
+func (m *MeshManager) ConsoleHTTPClientForNode(nodeID string, timeout time.Duration) (*http.Client, error) {
+	if m.netstack == nil {
+		return nil, fmt.Errorf("netstack not bound")
+	}
+	// 预检：gossip 未同步/未知节点在此显式失败，不进入拨号。
+	if _, err := m.ConsoleAddrForNode(nodeID); err != nil {
+		return nil, err
+	}
+	t := &consoleTransport{
+		dialFn: m.netstack.NetDial,
+		tlsCfg: consoleTLSConfigForNode(nodeID, identity.Current()),
+	}
+	return &http.Client{Timeout: timeout, Transport: t}, nil
 }
 
 // DialConsole 建立到目标节点控制台的原始 netstack 连接（非 HTTP 场景备用）。
@@ -160,16 +179,4 @@ func (m *MeshManager) DialConsole(nodeID string, timeout time.Duration) (net.Con
 	case <-ctx.Done():
 		return nil, fmt.Errorf("dial console %s timeout: %w", addr, ctx.Err())
 	}
-}
-
-// ConsoleHTTPClient 构建经 gVisor netstack socket 直达目标控制台的 HTTP 客户端。
-// 目标地址由 nodeID→subnet 本地计算（无 DNS）；TLS 自签跳过校验，对端无证书自动降级明文。
-func (m *MeshManager) ConsoleHTTPClient(timeout time.Duration) (*http.Client, error) {
-	if m.netstack == nil {
-		return nil, fmt.Errorf("netstack not bound")
-	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: &consoleTransport{ns: m.netstack},
-	}, nil
 }

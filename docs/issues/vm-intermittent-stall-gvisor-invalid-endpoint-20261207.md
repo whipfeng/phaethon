@@ -121,6 +121,17 @@
 - **回滚状态**：qg 已 OS 层回滚 v0.8.6（环境恢复正常）；其余 v0.8.7 节点因
   activate 防降级拦截暂未回滚（等待 deskll 抖动修复后重新决策）。
 
+## 泄漏兜底修复验证（mb v0.8.7+1，18:06-18:09）✅
+
+- mb 激活 v0.8.7+1（泄漏兜底版，pin=succeeded）后连续采样：**96 个快照零变化**
+  （修复前每 2-5 秒一次 CHANGED、deskzq 条目 x18 暴涨）。
+- **泄漏兜底修复验证成功**：拓扑振荡止血。RegisterPeer 的 nodeID 条目上限
+  （8 条）为兜底措施，泄漏的确切代码路径（register/unregister 失配）仍需
+  后续审计。
+- vm 同版本运行中（TTL=240s + 泄漏兜底）。
+- mb 部署路径备忘：vm 协调器出站间歇失败（invalid state），重试 4 次内成功；
+  ylaio 协调器缺 mb peer token（401）不可用。
+
 ## 发布前修复的关键 bug
 
 - `DeclaredCapability`（p2p）：`SupportsCapability` 对空 capabilities 的老 build 返回 unrestricted，导致新节点丢弃老节点内嵌信令、拒绝其无签名 LSA（f46d6452）。

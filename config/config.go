@@ -1608,7 +1608,8 @@ type MeshConfig struct {
 	// nodeID 唯一来源是身份证书 CN（identity/）。字段仅为 optional 混跑期
 	// 回落与首次向导保留；身份部署后运行时忽略残留值并告警，改名走换证流程。
 	NodeID               string                   `yaml:"node-id,omitempty" json:"node-id,omitempty"`
-	IdentityMode         string                   `yaml:"identity-mode,omitempty" json:"identity-mode,omitempty"` // optional（缺省）| required
+	IdentityMode         string                   `yaml:"identity-mode,omitempty" json:"identity-mode,omitempty"`                   // optional（缺省）| required
+	GossipInterval       int                      `yaml:"gossip-interval,omitempty" json:"gossip-interval,omitempty"`               // LSDB 兜底全量周期秒（缺省 60）；LSA TTL=3×
 	Network              string                   `yaml:"network,omitempty" json:"network,omitempty"`                             // Overall mesh network (e.g., "100.0.0.0/8"), default "100.0.0.0/8"
 	Subnet               string                   `yaml:"subnet,omitempty" json:"subnet,omitempty"`                               // This node's subnet (e.g., "100.0.0.0/16")
 	DomainSuffixes       []string                 `yaml:"domain-suffixes,omitempty" json:"domain-suffixes,omitempty"`             // Advertised domain suffixes (dynamic, via gossip)
@@ -1635,6 +1636,21 @@ func (m *MeshConfig) GetIdentityMode() string {
 		return IdentityModeRequired
 	}
 	return IdentityModeOptional
+}
+
+// GetGossipInterval LSDB 兜底全量周期（秒）：缺省 60，钳制 [15, 600]。
+func (m *MeshConfig) GetGossipInterval() int {
+	v := 60
+	if m != nil && m.GossipInterval > 0 {
+		v = m.GossipInterval
+	}
+	if v < 15 {
+		v = 15
+	}
+	if v > 600 {
+		v = 600
+	}
+	return v
 }
 
 var activeHTunnel atomic.Pointer[HTunnelConfig]

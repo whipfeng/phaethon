@@ -243,6 +243,10 @@ type GossipInfo struct {
 	WantGauge bool           `json:"wantGauge,omitempty"`
 	LaneRx    []GossipLaneRx `json:"laneRx,omitempty"`
 	Gauge     int            `json:"gauge,omitempty"`
+
+	// Digests 是发送方 LSDB 摘要（版本向量）：对端据此双向对账——本端更新的
+	// LSA 单播推送，对端更新的经 FrameGossipPull 拉取（设计 §7）。旧节点忽略。
+	Digests []LSADigest `json:"digests,omitempty"`
 }
 
 // GossipLaneRx is one lane's cumulative rx bytes in the LaneAck gossip
@@ -257,32 +261,83 @@ type GossipLaneRx struct {
 // relayed copy keeps the origin's version and never refreshes LastSeen. That
 // is what lets an origin disappear (crash, partition) after LSATTL instead of
 // being kept alive by a circular relay.
+//
+// Type 字段把 LSA 按负载分类（设计 §7）：不同类型共享同一条洪泛/对账/老化
+// 管线，但签名者与老化策略各自声明（lsaAges / lsaSigner）。
 type NodeLSA struct {
-	Origin    string
-	Version   uint64
-	Subnet    string
+	Type    uint8 // LSATypeTopology（缺省 0 兼容旧载荷）等
+	Origin  string
+	Version uint64
+	Subnet  string
 	Neighbors []GossipNeighbor
 	Routes    []string
 	Domains   []string
 	LastSeen  time.Time
+
+	// Roster 是 type=LSATypeRoster 的负载：CA 签发的 nodeID→指纹名单。
+	Roster *RosterLSA
 
 	// via is the direct peer that delivered this version ("" for our own LSA).
 	// It is used as split horizon: the copy is not sent straight back.
 	via string
 }
 
+// LSA 类型常量（设计 §7）。0 读取为拓扑类型，兼容旧载荷/旧测试。
+const (
+	LSATypeTopology uint8 = 0x01 // 拓扑通告：origin 节点私钥签名（S6），TTL 老化
+	LSATypeRoster   uint8 = 0x02 // CA 名单：离线 CA 签名，无 TTL（显式吊销 + epoch）
+)
+
+// RosterOrigin 名单 LSA 的固定 origin：全网唯一信任锚（离线 CA）。
+const RosterOrigin = "mesh-ca"
+
+// lsaKey 是 LSDB 的存储键：(类型, origin)。同一 origin 的拓扑与名单互不覆盖。
+type lsaKey struct {
+	typ    uint8
+	origin string
+}
+
+func lsaKeyOf(l *NodeLSA) lsaKey {
+	ty := l.Type
+	if ty == 0 {
+		ty = LSATypeTopology
+	}
+	return lsaKey{typ: ty, origin: l.Origin}
+}
+
+// lsaAges 报告该类型是否参与 TTL 老化。名单不老化：身份靠显式吊销 + epoch，
+// "CA 消失"不应导致全网身份表蒸发（设计 §7 per-store 老化语义）。
+func lsaAges(typ uint8) bool {
+	return typ == LSATypeTopology || typ == 0
+}
+
+// RosterEntry 名单条目：nodeID → 证书指纹（SHA-256 hex）。
+type RosterEntry struct {
+	NodeID      string `json:"nodeId"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+// RosterLSA 是 type=LSATypeRoster 的负载：CA 签发的白名单快照（设计 §8）。
+// Version 复用 NodeLSA.Version = epoch（单调递增，防重放旧名单）。
+type RosterLSA struct {
+	Epoch    uint64        `json:"epoch"`
+	Entries  []RosterEntry `json:"entries"`
+	IssuedAt string        `json:"issuedAt,omitempty"`
+	CAsig    []byte        `json:"caSig,omitempty"` // ECDSA over canonical bytes，见 VerifyRoster
+}
+
 // Topology tracks mesh peers and the flooded link-state database.
 type Topology struct {
 	mu       sync.RWMutex
 	peers    []*PeerInfo
-	lsaTable map[string]*NodeLSA
-	// lsaFloor is the highest pruned version per origin. Without it a frozen
-	// LSA could be resurrected by a peer that still holds it: the receiver no
-	// longer has an entry, accepts the old version again, and the two keep
-	// trading the same version forever. A version at or below the floor is
-	// dead for good (a restarted origin issues wall-clock versions, so its new
-	// incarnation is safely above the floor).
-	lsaFloor map[string]uint64
+	lsaTable map[lsaKey]*NodeLSA
+	// lsaFloor is the highest pruned version per (type, origin). Without it a
+	// frozen LSA could be resurrected by a peer that still holds it: the
+	// receiver no longer has an entry, accepts the old version again, and the
+	// two keep trading the same version forever. A version at or below the
+	// floor is dead for good (a restarted origin issues wall-clock versions,
+	// so its new incarnation is safely above the floor).
+	lsaFloor map[lsaKey]uint64
 	// selfID is this node's own ID. An advertisement whose origin is self is
 	// never stored: our own LSA is authoritative and produced on demand.
 	selfID string
@@ -291,8 +346,8 @@ type Topology struct {
 // NewTopology creates an empty topology owned by selfID.
 func NewTopology(selfID string) *Topology {
 	return &Topology{
-		lsaTable: make(map[string]*NodeLSA),
-		lsaFloor: make(map[string]uint64),
+		lsaTable: make(map[lsaKey]*NodeLSA),
+		lsaFloor: make(map[lsaKey]uint64),
 		selfID:   selfID,
 	}
 }
@@ -309,11 +364,18 @@ func (t *Topology) GetLSAs() []*NodeLSA {
 	return out
 }
 
-// GetLSA returns the stored advertisement for origin, or nil.
+// GetLSA returns the stored topology advertisement for origin, or nil.
 func (t *Topology) GetLSA(origin string) *NodeLSA {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.lsaTable[origin]
+	return t.lsaTable[lsaKey{typ: LSATypeTopology, origin: origin}]
+}
+
+// GetRoster returns the current cert-roster LSA, or nil when unknown.
+func (t *Topology) GetRoster() *NodeLSA {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.lsaTable[lsaKey{typ: LSATypeRoster, origin: RosterOrigin}]
 }
 
 // SubnetForNode returns the subnet an origin advertised, or nil when unknown.
@@ -322,7 +384,7 @@ func (t *Topology) SubnetForNode(nodeID string) *net.IPNet {
 		return nil
 	}
 	t.mu.RLock()
-	l := t.lsaTable[nodeID]
+	l := t.lsaTable[lsaKey{typ: LSATypeTopology, origin: nodeID}]
 	t.mu.RUnlock()
 	if l == nil || l.Subnet == "" {
 		return nil
@@ -340,16 +402,17 @@ func (t *Topology) upsertLSALocked(adv *NodeLSA) (accepted, contentChanged bool)
 	if adv.Origin == "" {
 		return false, false
 	}
-	if floor, ok := t.lsaFloor[adv.Origin]; ok && adv.Version <= floor {
+	key := lsaKeyOf(adv)
+	if floor, ok := t.lsaFloor[key]; ok && adv.Version <= floor {
 		return false, false
 	}
-	cur, ok := t.lsaTable[adv.Origin]
+	cur, ok := t.lsaTable[key]
 	if ok && adv.Version <= cur.Version {
 		return false, false
 	}
 	changed := !ok || !lsaContentEqual(cur, adv)
 	adv.LastSeen = time.Now()
-	t.lsaTable[adv.Origin] = adv
+	t.lsaTable[key] = adv
 	return true, changed
 }
 
@@ -397,22 +460,79 @@ func stringSetEqual(a, b []string) bool {
 
 // pruneStaleLSAs drops advertisements not refreshed within maxAge and records
 // their version as a floor so they cannot be resurrected. Returns true if the
-// table changed.
+// table changed. Non-aging types（如名单）跳过：见 lsaAges。
 func (t *Topology) pruneStaleLSAs(maxAge time.Duration) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	cutoff := time.Now().Add(-maxAge)
 	changed := false
-	for origin, l := range t.lsaTable {
+	for key, l := range t.lsaTable {
+		if !lsaAges(key.typ) {
+			continue
+		}
 		if l.LastSeen.Before(cutoff) {
-			if l.Version > t.lsaFloor[origin] {
-				t.lsaFloor[origin] = l.Version
+			if l.Version > t.lsaFloor[key] {
+				t.lsaFloor[key] = l.Version
 			}
-			delete(t.lsaTable, origin)
+			delete(t.lsaTable, key)
 			changed = true
 		}
 	}
 	return changed
+}
+
+// LSADigest 是 LSDB 摘要的一个条目：每条 gossip 携带全部已知 (type,origin)
+// 的最高版本，形成版本向量对账（设计 §7 邻接三段式：DBD 摘要 + 按需增量）。
+type LSADigest struct {
+	Type    uint8  `json:"t"`
+	Origin  string `json:"o"`
+	Version uint64 `json:"v"`
+}
+
+// Digests 返回本节点 LSDB 全部 LSA 的版本向量（含名单等所有类型）。
+// 自身 origin 的拓扑版本由 broadcastGossip 用 ownLSA.Version 补充。
+func (t *Topology) Digests() []LSADigest {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	out := make([]LSADigest, 0, len(t.lsaTable))
+	for key, l := range t.lsaTable {
+		out = append(out, LSADigest{Type: key.typ, Origin: key.origin, Version: l.Version})
+	}
+	return out
+}
+
+// SyncDiff 把对端摘要与本端 LSDB 对比（双向增量）：
+//   - push：本端更新或对端缺失的 LSA → 由调用方单播推给对端；
+//   - want：对端更新或本端缺失的 → 由调用方按 FrameGossipPull 拉取。
+//
+// 对端摘要中 origin == selfID 的条目忽略：自己的拓扑 LSA 永远权威（永不接受
+// 回声覆盖），而名单的 origin 是固定信任锚，不可能是 selfID。
+func (t *Topology) SyncDiff(digests []LSADigest, selfID string) (push []*NodeLSA, want []LSADigest) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	peerHas := make(map[lsaKey]uint64, len(digests))
+	for _, d := range digests {
+		ty := d.Type
+		if ty == 0 {
+			ty = LSATypeTopology
+		}
+		peerHas[lsaKey{typ: ty, origin: d.Origin}] = d.Version
+		if d.Origin == selfID {
+			continue // 自身权威，见上
+		}
+		if cur, ok := t.lsaTable[lsaKey{typ: ty, origin: d.Origin}]; !ok || d.Version > cur.Version {
+			want = append(want, LSADigest{Type: ty, Origin: d.Origin, Version: d.Version})
+		}
+	}
+	for key, l := range t.lsaTable {
+		if key.origin == selfID {
+			continue // 自己的 LSA 由 ownLSA 周期宣告，不需要 push
+		}
+		if v, ok := peerHas[key]; !ok || l.Version > v {
+			push = append(push, l)
+		}
+	}
+	return push, want
 }
 
 // linkIdentity identifies one physical link to a node. An outbound link is

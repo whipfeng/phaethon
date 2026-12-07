@@ -20,6 +20,7 @@ type recordingMeshHandler struct {
 func (h *recordingMeshHandler) HandleMeshFrame(string, *mesh.LinkNIC, []byte) {}
 func (h *recordingMeshHandler) HandleTopologyGossip(mesh.PeerSender, mesh.GossipInfo) {
 }
+func (h *recordingMeshHandler) HandleGossipPull(mesh.PeerSender, []mesh.LSADigest) {}
 func (h *recordingMeshHandler) RegisterPeer(sender mesh.PeerSender) {
 	h.registerCalled = true
 	h.linkAtRegister = sender.GetLinkNIC()

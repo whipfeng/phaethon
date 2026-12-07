@@ -79,6 +79,9 @@ func dnsPacketInfo(packet []byte) (net.IP, net.IP, uint16, bool) {
 type PeerSender interface {
 	Send(data []byte) error
 	SendGossip(data []byte)
+	// SendGossipPull 按对端摘要请求缺失的 LSA（设计 §7 LSR）：payload 为
+	// []LSADigest 的 JSON；对端以 SendGossip 回送最新版本。
+	SendGossipPull(data []byte)
 	GetNodeID() string
 	GetProxyName() string    // proxy name (active peers only, empty for passive)
 	GetLocalSeq() uint16     // local sequence number (link identity key, for gossip advertisement)
@@ -2676,6 +2679,8 @@ func (m *MeshManager) criticalWorker() {
 					m.recomputeRoutes()
 					db.BumpRuntimeVersion("mesh")
 				}
+				// LSDB 摘要对账（设计 §7）：本端更新者推送、对端更新者拉取。
+				m.handleDigestSync(ev.sender, info.Digests)
 				// Subnet conflict: reselectSubnet persists the new subnet and exits
 				// the process (exit 0) — the watchdog restarts us with the new identity.
 				// If allocation/persist fails it returns false and we keep the old subnet.
@@ -2685,6 +2690,85 @@ func (m *MeshManager) criticalWorker() {
 				m.recomputeRoutes()
 			}
 		}
+	}
+}
+
+// topologyDigests 汇总自身拓扑 LSA 版本 + LSDB 全部条目的版本向量（含名单等）。
+func (m *MeshManager) topologyDigests(ownVersion uint64) []LSADigest {
+	out := m.topology.Digests()
+	out = append(out, LSADigest{Type: LSATypeTopology, Origin: m.nodeID, Version: ownVersion})
+	return out
+}
+
+// topologyClaims 把拓扑 LSA 转成线上 ClaimedSubnets 形式。
+func topologyClaims(lsas []*NodeLSA) []GossipClaimedSubnet {
+	claims := make([]GossipClaimedSubnet, 0, len(lsas))
+	for _, l := range lsas {
+		if l.Origin == "" {
+			continue
+		}
+		claims = append(claims, GossipClaimedSubnet{
+			Subnet:    l.Subnet,
+			NodeID:    l.Origin,
+			Version:   l.Version,
+			Hop:       1,
+			Neighbors: l.Neighbors,
+			Routes:    l.Routes,
+			Domains:   l.Domains,
+		})
+	}
+	return claims
+}
+
+// handleDigestSync 处理对端 gossip 携带的 LSDB 摘要（设计 §7）：
+// 本端更新者单播推送；对端更新者发 FrameGossipPull 拉取。
+func (m *MeshManager) handleDigestSync(sender PeerSender, digests []LSADigest) {
+	if sender == nil || len(digests) == 0 {
+		return
+	}
+	push, want := m.topology.SyncDiff(digests, m.nodeID)
+	if len(push) > 0 {
+		claims := topologyClaims(push)
+		if len(claims) > 0 {
+			if data, err := json.Marshal(GossipInfo{Cmd: "gossip", ClaimedSubnets: claims}); err == nil {
+				sender.SendGossip(data)
+			}
+		}
+	}
+	if len(want) > 0 {
+		if data, err := json.Marshal(want); err == nil {
+			sender.SendGossipPull(data)
+		}
+	}
+}
+
+// HandleGossipPull 响应对端的 FrameGossipPull（LSR）：回送所请求 (type,origin)
+// 的最新 LSA。由 p2p 层收到拉取帧时调用；MeshHandler 接口成员。
+func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
+	if sender == nil || len(wanted) == 0 {
+		return
+	}
+	lsas := make([]*NodeLSA, 0, len(wanted))
+	for _, w := range wanted {
+		if w.Origin == m.nodeID {
+			continue // 自己的 LSA 由周期宣告，不响应回声拉取
+		}
+		ty := w.Type
+		if ty == 0 {
+			ty = LSATypeTopology
+		}
+		if ty != LSATypeTopology {
+			continue // 非拓扑类型的拉取响应随各自负载路径扩展（设计 §7）
+		}
+		if l := m.topology.GetLSA(w.Origin); l != nil {
+			lsas = append(lsas, l)
+		}
+	}
+	if len(lsas) == 0 {
+		return
+	}
+	if data, err := json.Marshal(GossipInfo{Cmd: "gossip", ClaimedSubnets: topologyClaims(lsas)}); err == nil {
+		sender.SendGossip(data)
 	}
 }
 
@@ -2826,6 +2910,9 @@ func (m *MeshManager) broadcastGossip() {
 			Seq:             peer.Sender.GetLocalSeq(), // 对端用它设置 RemoteSeq（§5.3）
 			ClaimedSubnets:  claims,
 		}
+		// LSDB 摘要（版本向量）：对端据此双向对账（设计 §7）——本端更新者由
+		// 对端拉取，对端更新者由本端拉取；重启/分区恢复不再依赖下一次周期洪泛。
+		info.Digests = m.topologyDigests(ownLSA.Version)
 		// UDP 腿协商字段必须经每条 gossip 路径注入（设计 §3 R1）：缺省即"停止宣告"，
 		// 会把对端 FSM 协商状态周期性强拆。
 		info.UDP, info.UDPPort = peer.Sender.GossipFields()
@@ -3341,6 +3428,7 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 		DomainSuffixes: ds,
 		Routes:         routes,
 		ClaimedSubnets: claims,
+		Digests:        m.topologyDigests(own.Version),
 	}
 }
 

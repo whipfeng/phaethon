@@ -308,6 +308,9 @@ type ownedMeshHandler interface {
 type MeshHandler interface {
 	HandleMeshFrame(fromNodeID string, linkNIC *mesh.LinkNIC, frame []byte)
 	HandleTopologyGossip(sender mesh.PeerSender, info mesh.GossipInfo)
+	// HandleGossipPull 响应对端 FrameGossipPull（LSR）：按 (type,origin) 回送
+	// 最新 LSA（设计 §7 增量对账）。
+	HandleGossipPull(sender mesh.PeerSender, wanted []mesh.LSADigest)
 	RegisterPeer(sender mesh.PeerSender)
 	UnregisterPeer(sender mesh.PeerSender)
 	BuildGossipInfo() *mesh.GossipInfo
@@ -333,6 +336,11 @@ func (s *peerSender) Send(data []byte) error {
 
 func (s *peerSender) SendGossip(data []byte) {
 	enqueueWrite(s.peer, frame.FrameGossip, data, true) // control frame, reliable delivery
+}
+
+// SendGossipPull 按摘要请求缺失 LSA（设计 §7 LSR）：可靠控制帧。
+func (s *peerSender) SendGossipPull(data []byte) {
+	enqueueWrite(s.peer, frame.FrameGossipPull, data, true)
 }
 
 // GossipFields returns this link's UDP leg negotiation fields (udp/udpPort)
@@ -2412,6 +2420,10 @@ func (m *P2PManager) runSession(peer *Peer) {
 			if len(payload) > 0 {
 				m.handleGossip(peer, payload)
 			}
+		case frame.FrameGossipPull:
+			if len(payload) > 0 {
+				m.handleGossipPull(peer, payload)
+			}
 		case frame.FrameLinkPing:
 			if len(payload) > 0 {
 				m.handlePing(peer, payload)
@@ -2514,6 +2526,19 @@ func updateRemoteSeq(peer *Peer, seq uint16) bool {
 	}
 	peer.RemoteSeq = seq
 	return true
+}
+
+// handleGossipPull processes an LSR pull (设计 §7)：按对端请求的 (type,origin)
+// 回送本地 LSDB 最新 LSA。payload 为 []mesh.LSADigest 的 JSON。
+func (m *P2PManager) handleGossipPull(peer *Peer, payload []byte) {
+	var wanted []mesh.LSADigest
+	if err := json.Unmarshal(payload, &wanted); err != nil {
+		util.LogModuleDebug("p2p", "[P2P] invalid gossip pull from %s: %v", peer.ID, err)
+		return
+	}
+	if sender := peer.GetMeshSender(); m.meshHandler != nil && sender != nil {
+		m.meshHandler.HandleGossipPull(sender, wanted)
+	}
 }
 
 // hashString generates a simple hash from a string (for sequence number generation)

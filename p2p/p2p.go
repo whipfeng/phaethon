@@ -21,6 +21,7 @@ import (
 	"phaethon/config"
 	"phaethon/db"
 	"phaethon/dialer"
+	"phaethon/identity"
 	"phaethon/mesh"
 	"phaethon/util"
 )
@@ -858,7 +859,14 @@ func (p *Peer) resetDataQueues() {
 // localCapabilities is the capability set this build advertises in hello and
 // gossip (D25). Optional features are enabled per peer from the intersection
 // of both sides' sets.
-var localCapabilities = []string{mesh.CapabilityStripe, mesh.CapabilityMTUBudget, mesh.CapabilityMTUProbe}
+// Identity 能力位按部署状态动态附加（设计 §7/§10）：identity/ 在场才声明。
+func localCapabilities() []string {
+	caps := []string{mesh.CapabilityStripe, mesh.CapabilityMTUBudget, mesh.CapabilityMTUProbe}
+	if identity.Current() != nil {
+		caps = append(caps, mesh.CapabilityIdentity)
+	}
+	return caps
+}
 
 func (p *Peer) recordCapabilities(list []string) {
 	if len(list) == 0 {
@@ -3513,7 +3521,7 @@ func (m *P2PManager) broadcastGossipToPeer(peer *Peer) {
 		Cmd:                "gossip",
 		ProtocolVersion:    P2PProtocolVersion,
 		MinProtocolVersion: mesh.P2PProtocolVersionMin,
-		Capabilities:       localCapabilities,
+		Capabilities:       localCapabilities(),
 		Seq:                peer.Seq,
 		Mesh:               peer.meshCapable,
 	}

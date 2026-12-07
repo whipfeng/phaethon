@@ -1,0 +1,168 @@
+package mesh
+
+import (
+	"testing"
+
+	"phaethon/identity"
+)
+
+// TestCanonicalTopologyLSADeterministic：规范签名体确定性——邻居顺序无关、
+// 质量字段（RTT/丢包）不参与签名（它们每 ping 周期变化且不触发重洪泛）。
+func TestCanonicalTopologyLSADeterministic(t *testing.T) {
+	a := GossipClaimedSubnet{
+		NodeID:  "nodeX",
+		Version: 5,
+		Subnet:  "203.0.113.0/16",
+		Routes:  []string{"10.0.0.0/24", "10.0.1.0/24"},
+		Neighbors: []GossipNeighbor{
+			{NodeID: "b", Links: []GossipLink{{LocalSeq: 2, RemoteSeq: 3}}},
+			{NodeID: "a", Links: []GossipLink{{LocalSeq: 1, RemoteSeq: 2}}},
+		},
+	}
+	b := a
+	b.Routes = []string{"10.0.1.0/24", "10.0.0.0/24"}           // 顺序不同
+	b.Neighbors = []GossipNeighbor{a.Neighbors[1], a.Neighbors[0]} // 顺序不同
+	if string(CanonicalTopologyLSA(&a)) != string(CanonicalTopologyLSA(&b)) {
+		t.Fatal("canonical bytes must be order-independent")
+	}
+
+	c := a
+	c.Neighbors[0].Links[0].SRTT = 42.0 // 质量字段不进签名
+	if string(CanonicalTopologyLSA(&a)) != string(CanonicalTopologyLSA(&c)) {
+		t.Fatal("quality fields must not affect signature body")
+	}
+
+	d := a
+	d.Version = 6
+	if string(CanonicalTopologyLSA(&a)) == string(CanonicalTopologyLSA(&d)) {
+		t.Fatal("version must affect signature body")
+	}
+}
+
+// TestSignVerifyTopologyLSA：签发/验签往返 + 篡改检测。
+func TestSignVerifyTopologyLSA(t *testing.T) {
+	caKey, caDER, _, caPool := testCA(t)
+	id := newTestIdentity(t, "nodeX", caKey, caDER, caPool)
+	identity.SetCurrent(id)
+	t.Cleanup(func() { identity.SetCurrent(nil) })
+
+	claim := GossipClaimedSubnet{
+		NodeID:  "nodeX",
+		Version: 5,
+		Subnet:  "203.0.113.0/16",
+		Routes:  []string{"10.0.0.0/24"},
+	}
+	if err := SignTopologyLSA(id.Certificate.PrivateKey, &claim); err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	if len(claim.Sig) == 0 {
+		t.Fatal("signature missing")
+	}
+
+	// 用 origin 证书验签（证书经 CA 链验证后作为可信公钥来源）。
+	originCert := id.Leaf
+	if err := VerifyTopologyLSA(&claim, originCert); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+
+	// 篡改内容 → 验签失败。
+	tampered := claim
+	tampered.Routes = []string{"10.0.9.0/24"}
+	if err := VerifyTopologyLSA(&tampered, originCert); err == nil {
+		t.Fatal("tampered LSA must fail verification")
+	}
+
+	// 冒充者（另一节点私钥签 nodeX 的 LSA）→ 验签失败。
+	rogue := newTestIdentity(t, "rogue", caKey, caDER, caPool)
+	rogueClaim := claim
+	if err := SignTopologyLSA(rogue.Certificate.PrivateKey, &rogueClaim); err != nil {
+		t.Fatalf("rogue sign: %v", err)
+	}
+	if err := VerifyTopologyLSA(&rogueClaim, originCert); err == nil {
+		t.Fatal("LSA signed by wrong key must fail (冒充检测)")
+	}
+}
+
+// sigTestSender 让 fake 发送者的 nodeID 与证书 CN 一致（真实语义：info.Cert
+// 必须与发送者身份匹配，CN 核对在 SetPeerCert 强制）。
+type sigTestSender struct{ fakePeerSender }
+
+func (s *sigTestSender) GetNodeID() string { return "nodeX" }
+
+// TestUpdateGossipVerifiesLSASig：端到端——证书随 gossip 分发入缓存后，
+// 签名 LSA 被接受、被篡改的同号 LSA 被拒（设计 §7）。
+func TestUpdateGossipVerifiesLSASig(t *testing.T) {
+	caKey, caDER, _, caPool := testCA(t)
+	id := newTestIdentity(t, "nodeX", caKey, caDER, caPool)
+	identity.SetCurrent(id)
+	t.Cleanup(func() { identity.SetCurrent(nil) })
+
+	topo := NewTopology("self")
+	sender := &sigTestSender{fakePeerSender{}}
+	topo.RegisterPeer(sender)
+
+	claim := GossipClaimedSubnet{
+		Subnet:  "203.0.113.0/16",
+		NodeID:  "nodeX",
+		Version: 1,
+		Hop:     0,
+		Routes:  []string{"10.0.0.0/24"},
+	}
+	if err := SignTopologyLSA(id.Certificate.PrivateKey, &claim); err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	info := GossipInfo{
+		ClaimedSubnets: []GossipClaimedSubnet{claim},
+		Cert:           id.Certificate.Certificate[0],
+	}
+	if accepted, _ := topo.UpdateGossip(sender, info); !accepted {
+		t.Fatal("signed LSA should be accepted")
+	}
+	if l := topo.GetLSA("nodeX"); l == nil || l.Version != 1 {
+		t.Fatalf("stored LSA = %+v", l)
+	}
+
+	// 同私钥签新版本 → 接受（内容升级）。
+	claim2 := claim
+	claim2.Version = 2
+	if err := SignTopologyLSA(id.Certificate.PrivateKey, &claim2); err != nil {
+		t.Fatalf("sign v2: %v", err)
+	}
+	if accepted, _ := topo.UpdateGossip(sender, GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{claim2}}); !accepted {
+		t.Fatal("signed v2 LSA should be accepted")
+	}
+
+	// 篡改：新版本内容改动但签名是旧的（内容与签名不符）→ 拒绝。
+	tampered := claim2
+	tampered.Version = 3
+	tampered.Routes = []string{"10.0.66.0/24"} // 内容改了，Sig 仍是 v2 的
+	if accepted, _ := topo.UpdateGossip(sender, GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{tampered}}); accepted {
+		t.Fatal("tampered LSA must be rejected")
+	}
+	if l := topo.GetLSA("nodeX"); l.Version != 2 {
+		t.Fatalf("LSA version = %d, want 2（篡改版本不得入 LSDB）", l.Version)
+	}
+}
+
+// TestUpdateGossipAcceptsUnsignedInOptional：旧版本节点（无签名 LSA）在
+// optional 混跑期仍被接受（向后兼容；required 模式在 S9 收紧）。
+func TestUpdateGossipAcceptsUnsignedInOptional(t *testing.T) {
+	caKey, caDER, _, caPool := testCA(t)
+	id := newTestIdentity(t, "self", caKey, caDER, caPool)
+	identity.SetCurrent(id)
+	t.Cleanup(func() { identity.SetCurrent(nil) })
+
+	topo := NewTopology("self")
+	sender := &fakePeerSender{}
+	topo.RegisterPeer(sender)
+
+	legacy := GossipClaimedSubnet{
+		Subnet:  "203.0.113.0/16",
+		NodeID:  "legacy",
+		Version: 1,
+		Hop:     0,
+	}
+	if accepted, _ := topo.UpdateGossip(sender, GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{legacy}}); !accepted {
+		t.Fatal("unsigned legacy LSA must be accepted in optional mode")
+	}
+}

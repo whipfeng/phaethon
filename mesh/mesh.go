@@ -2731,6 +2731,7 @@ func (m *MeshManager) handleDigestSync(sender PeerSender, digests []LSADigest) {
 				Neighbors: l.Neighbors,
 				Routes:    l.Routes,
 				Domains:   l.Domains,
+				Sig:       l.Sig,
 			})
 		}
 	}
@@ -2867,6 +2868,7 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 					Neighbors: l.Neighbors,
 					Routes:    l.Routes,
 					Domains:   l.Domains,
+					Sig:       l.Sig,
 				})
 			}
 		}
@@ -2980,6 +2982,12 @@ func (m *MeshManager) broadcastGossip() {
 	// so a relayed copy can never keep a partitioned origin alive.
 	ownLSA := m.buildOwnLSA(allPeers, advertise, domainSuffixes)
 	ownLSA.Version = m.bumpOwnLSAVersion()
+	// LSA 原始作者签名（设计 §7）：identity/ 在场才签；无身份 = optional 混跑。
+	if id := identity.Current(); id != nil {
+		if err := SignTopologyLSA(id.Certificate.PrivateKey, &ownLSA); err != nil {
+			util.LogModuleWarn("mesh", "sign own LSA: %v", err)
+		}
+	}
 
 	// The flooded link-state database. Every entry is forwarded verbatim with
 	// its origin's version; we never rewrite hops or pick a "best" copy.
@@ -3008,6 +3016,7 @@ func (m *MeshManager) broadcastGossip() {
 				Neighbors: l.Neighbors,
 				Routes:    l.Routes,
 				Domains:   l.Domains,
+				Sig:       l.Sig,
 			})
 		}
 
@@ -3016,6 +3025,10 @@ func (m *MeshManager) broadcastGossip() {
 			ProtocolVersion: P2PProtocolVersion,
 			Seq:             peer.Sender.GetLocalSeq(), // 对端用它设置 RemoteSeq（§5.3）
 			ClaimedSubnets:  claims,
+		}
+		// 节点证书随 gossip 分发（设计 §7 证书自举）：供对端建立 LSA 验签能力。
+		if id := identity.Current(); id != nil && len(id.Certificate.Certificate) > 0 {
+			info.Cert = id.Certificate.Certificate[0]
 		}
 		// LSDB 摘要（版本向量）：对端据此双向对账（设计 §7）——本端更新者由
 		// 对端拉取，对端更新者由本端拉取；重启/分区恢复不再依赖下一次周期洪泛。
@@ -3498,6 +3511,12 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 
 	own := m.buildOwnLSA(allPeers, advertise, domainSuffixes)
 	own.Version = m.bumpOwnLSAVersion()
+	// LSA 原始作者签名 + 证书自举（设计 §7）：identity/ 在场才签。
+	if id := identity.Current(); id != nil {
+		if err := SignTopologyLSA(id.Certificate.PrivateKey, &own); err != nil {
+			util.LogModuleWarn("mesh", "sign own LSA (bootstrap): %v", err)
+		}
+	}
 
 	lsas := m.topology.GetLSAs()
 	claims := make([]GossipClaimedSubnet, 0, len(lsas)+1)
@@ -3524,6 +3543,7 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 			Neighbors: l.Neighbors,
 			Routes:    l.Routes,
 			Domains:   l.Domains,
+			Sig:       l.Sig,
 		})
 		for _, r := range l.Routes {
 			if _, canon, ok := canonicalCIDR(r); ok {
@@ -3535,12 +3555,16 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 		}
 	}
 
-	return &GossipInfo{
+	info := &GossipInfo{
 		DomainSuffixes: ds,
 		Routes:         routes,
 		ClaimedSubnets: claims,
 		Digests:        m.topologyDigests(own.Version),
 	}
+	if id := identity.Current(); id != nil && len(id.Certificate.Certificate) > 0 {
+		info.Cert = id.Certificate.Certificate[0]
+	}
+	return info
 }
 
 // LinkQualityInfo represents a link in the topology graph.

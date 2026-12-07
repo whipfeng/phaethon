@@ -50,6 +50,18 @@
   （只有内核 watchdogd；qg 由 OS 手工/脚本管理进程）。
 - 修复后验证口径：qg 的 MGMS_HT 转发稳定（invalid state 归零）。
 
+## 回滚结果与"stack not running"新线索
+
+- **qg 回滚 v0.8.6 后环境恢复**（用户确认），回滚重启后 invalid state 归零。
+- 回滚前（16:52:31）出现 `[TUN] retry failed (mesh still up): stack not running,
+  call StartStack() first`——**gvisor stack 未运行**。历史仅 2 次（11/25 23:08、
+  12/07 16:52），均为 TUN 重试时刻。**修复点明确：TUN 重试路径应调用
+  StartStack() 自愈，而非仅报错**（TUN 层）。
+- 两层问题分开：
+  1. **stack not running**（罕见、灾难性）：全网访问失败；TUN 重试不自愈；
+  2. **invalid state 间歇失败**（11/12 起长期）：LinkNIC egress 分支 route
+     构造缺陷（fork），触发流量=MGMS_HT 转发/控制台访问。
+
 ## 修复方向（fork 层）
 
 - `findRouteInner`/TCP endpoint SYN 发送路径：LinkNIC/无绑定地址场景需构造带有效 addressEndpoint 的 route（raw endpoint 或 bound-address 语义，参照当年 UDP DNS 修复方向）。

@@ -699,6 +699,11 @@ func linkIdentity(s PeerSender) string {
 	return fmt.Sprintf("seq:%d/%d", s.GetLocalSeq(), s.GetRemoteSeq())
 }
 
+// maxLinksPerNode 同一 nodeID 的 peers 条目上限（多链路语义的防御上限）。
+// 超限按 LastSeen 最旧清理——链路条目泄漏（Sender 未注销/重连失配）会在此
+// 被兜住，防止拓扑快照随条目数暴涨而振荡（2026-12-07 mb 实锤 deskzq x18）。
+const maxLinksPerNode = 8
+
 // RegisterPeer creates a new PeerInfo entry for a connected peer.
 func (t *Topology) RegisterPeer(sender PeerSender) {
 	t.mu.Lock()
@@ -716,6 +721,30 @@ func (t *Topology) RegisterPeer(sender PeerSender) {
 			kept = append(kept, p)
 		}
 		t.peers = kept
+		// 泄漏兜底（2026-12-07）：同一 nodeID 条目数超限时清理 LastSeen 最旧的
+		// 条目。正常多链路（几条）远低于此上限；触发即说明存在未注销泄漏。
+		var same []*PeerInfo
+		for _, p := range t.peers {
+			if p.NodeID() == id {
+				same = append(same, p)
+			}
+		}
+		if len(same) > maxLinksPerNode {
+			sort.Slice(same, func(i, j int) bool { return same[i].LastSeen.Before(same[j].LastSeen) })
+			drop := make(map[*PeerInfo]bool)
+			for _, p := range same[:len(same)-maxLinksPerNode] {
+				drop[p] = true
+			}
+			kept := t.peers[:0]
+			for _, p := range t.peers {
+				if !drop[p] {
+					kept = append(kept, p)
+				}
+			}
+			t.peers = kept
+			util.LogModuleWarn("mesh", "[MESH] peer entries for %s exceeded %d, pruned %d oldest（条目泄漏兜底）",
+				id, maxLinksPerNode, len(same)-maxLinksPerNode)
+		}
 	}
 	t.peers = append(t.peers, &PeerInfo{
 		Sender:   sender,

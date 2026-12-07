@@ -109,6 +109,16 @@
   RegisterPeer 的 stale-entry 清理条件（linkIdentity 匹配）失效 / LinkNIC
   创建未注销。下一会话：mb 侧日志（register/unregister 计数对比）+
   CreateLinkNIC/UnregisterPeer 配对审计。
+## mb OS 配对审计结果（18:4x，qg 代理 SSH）
+
+- **mesh 层 register/unregister = 125/126 基本平衡**（还多一次注销）——mesh
+  topology.peers 不泄漏。
+- x18 条目指向 **P2P 层 peers map**（peer.ID=localSeq keyed，重连后旧 Peer
+  对象残留，cleanupLoop 清理不及时）或 /api/mesh 的 peers 数据源混层——
+  下一会话从 apiMesh 的 peers 数组数据源审计定位。
+- mb 侧 invalid state 609 次 + UDP-LEG no inbound 历史（11/30、12/01 同期）
+  ——mb 是同款缺陷的另一宿主（办公线路 50% 丢包触发）。
+
 
 ## invalid state 代码位置定位（fork route.go:546）
 

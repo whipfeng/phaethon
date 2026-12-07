@@ -2192,7 +2192,19 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 
 		// Merge updates: only update fields that are present and non-empty (kebab-case)
 		if nodeID, ok := updates["node-id"].(string); ok && nodeID != "" {
+			// 身份已部署：nodeID 由证书 CN 决定（设计 D3），改名走换证流程。
+			if id := identity.Current(); id != nil && nodeID != id.NodeID {
+				httpError(w, "identity/ 已部署：nodeID 由证书 CN（"+id.NodeID+"）决定，改名请走换证流程", http.StatusBadRequest)
+				return
+			}
 			meshCfg.NodeID = nodeID
+		}
+		if mode, ok := updates["identity-mode"].(string); ok && mode != "" {
+			if mode != config.IdentityModeOptional && mode != config.IdentityModeRequired {
+				httpError(w, "identity-mode 仅支持 optional|required", http.StatusBadRequest)
+				return
+			}
+			meshCfg.IdentityMode = mode
 		}
 		if subnet, ok := updates["subnet"].(string); ok && subnet != "" {
 			meshCfg.Subnet = subnet
@@ -2272,6 +2284,11 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 
 		util.LogModuleInfo("admin", "mesh config updated (node-id=%s, subnet=%s, persisted to database)",
 			meshCfg.NodeID, meshCfg.GetSubnet())
+
+		// 身份模式热生效（设计 §10）：required↔optional 切换立即作用于 LSA 门控。
+		if mesh.GlobalMeshManager != nil {
+			mesh.GlobalMeshManager.SetIdentityRequired(meshCfg.GetIdentityMode() == config.IdentityModeRequired)
+		}
 
 		if identityChanged {
 			util.LogModuleInfo("admin", "identity changed (node-id %s->%s, subnet %s->%s), node will restart",
@@ -5200,6 +5217,12 @@ func (s *AdminServer) apiMeshConfigPatch(w http.ResponseWriter, r *http.Request)
 	meshCfg, _ := db.GetMeshConfig()
 	if meshCfg != nil {
 		if req.NodeID != "" {
+			// 身份已部署：nodeID 由证书 CN 决定（设计 D3），改名走换证流程。
+			if id := identity.Current(); id != nil && req.NodeID != id.NodeID {
+				s.mu.Unlock()
+				httpError(w, "identity/ 已部署：nodeID 由证书 CN（"+id.NodeID+"）决定，改名请走换证流程", http.StatusBadRequest)
+				return
+			}
 			meshCfg.NodeID = req.NodeID
 		}
 		meshCfg.DomainSuffixes = req.DomainSuffixes

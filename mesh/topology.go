@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -295,6 +296,10 @@ type NodeLSA struct {
 	// 对 CanonicalTopologyLSA 的 ECDSA 签名；转发者原样搬运。
 	Sig []byte
 
+	// Unverified 标记（设计 §10 步二）：optional 混跑期接受的无签名/无法验签
+	// LSA。required 模式（S9）将拒绝此类 LSA；观测口径见 UnverifiedOrigins。
+	Unverified bool
+
 	// via is the direct peer that delivered this version ("" for our own LSA).
 	// It is used as split horizon: the copy is not sent straight back.
 	via string
@@ -354,15 +359,18 @@ type Topology struct {
 	// certTable 缓存已通过校验的对端节点证书（nodeID → cert），供 LSA 验签。
 	// 准入规则见 SetPeerCert：CA 链 + CN==nodeID + 名单指纹核对（若名单在场）。
 	certTable map[string]*x509.Certificate
+	// unverifiedWarned 记录已告警过的"接受未验签 LSA"来源，避免 15s 周期刷屏。
+	unverifiedWarned map[string]bool
 }
 
 // NewTopology creates an empty topology owned by selfID.
 func NewTopology(selfID string) *Topology {
 	return &Topology{
-		lsaTable:  make(map[lsaKey]*NodeLSA),
-		lsaFloor:  make(map[lsaKey]uint64),
-		certTable: make(map[string]*x509.Certificate),
-		selfID:    selfID,
+		lsaTable:         make(map[lsaKey]*NodeLSA),
+		lsaFloor:         make(map[lsaKey]uint64),
+		certTable:        make(map[string]*x509.Certificate),
+		unverifiedWarned: make(map[string]bool),
+		selfID:           selfID,
 	}
 }
 
@@ -428,6 +436,21 @@ func (t *Topology) PeerCert(nodeID string) *x509.Certificate {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.certTable[nodeID]
+}
+
+// UnverifiedOrigins 返回当前 LSDB 中未验签 LSA 的 origin 列表（观测口径，
+// 供 admin/diagnostics 展示 optional 混跑期的信任缺口）。
+func (t *Topology) UnverifiedOrigins() []string {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var out []string
+	for key, l := range t.lsaTable {
+		if key.typ == LSATypeTopology && l.Unverified {
+			out = append(out, key.origin)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // GetLSAs returns a snapshot of the link-state table (pointers are immutable
@@ -753,15 +776,32 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 		if cs.NodeID == t.selfID {
 			continue
 		}
-		// LSA 原始作者验签（设计 §7）：签名在场且 origin 证书已知、本节点有
-		// 身份时必须验证通过；验不过 = 篡改/冒充，丢弃且不入 LSDB。
-		// 证书未知或对端旧版本无签名：optional 期接受（untrusted，S7 收敛）。
+		// LSA 原始作者验签（设计 §7）+ untrusted 语义（设计 §10 步二）：
+		//   1) 签名在场且 origin 证书已知、本节点有身份 → 必须验证通过，篡改/
+		//      冒充丢弃；
+		//   2) 双方都有身份能力（sender.SupportsIdentity 且本节点有身份）但
+		//      LSA 无签名或无法验签 → 强制验签语义，拒绝；
+		//   3) 对端旧版本（无身份能力）→ optional 接受，标记 Unverified 并
+		//      按 origin 一次性告警；required 模式（S9）将无条件拒绝。
+		verified := false
 		if len(cs.Sig) > 0 {
 			if originCert := t.certTable[cs.NodeID]; originCert != nil && identity.Current() != nil {
 				if err := VerifyTopologyLSA(&cs, originCert); err != nil {
 					util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
 					continue
 				}
+				verified = true
+			}
+		}
+		bothCapable := sender.SupportsIdentity() && identity.Current() != nil
+		if !verified {
+			if bothCapable {
+				util.LogModuleWarn("mesh", "LSA from %s (both identity-capable) rejected: unsigned/unverifiable（强制验签语义）", cs.NodeID)
+				continue
+			}
+			if !t.unverifiedWarned[cs.NodeID] {
+				util.LogModuleWarn("mesh", "LSA from %s accepted UNVERIFIED（对端未部署身份，optional 混跑期；部署后收敛）", cs.NodeID)
+				t.unverifiedWarned[cs.NodeID] = true
 			}
 		}
 		adv := &NodeLSA{
@@ -773,6 +813,7 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 			Routes:    routes,
 			Domains:   domains,
 			Sig:       cs.Sig,
+			Unverified: !verified,
 			via:       senderID,
 		}
 		ok, changed := t.upsertLSALocked(adv)

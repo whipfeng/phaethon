@@ -84,6 +84,9 @@ type PeerSender interface {
 	// SendGossipPull 按对端摘要请求缺失的 LSA（设计 §7 LSR）：payload 为
 	// []LSADigest 的 JSON；对端以 SendGossip 回送最新版本。
 	SendGossipPull(data []byte)
+	// SupportsIdentity 报告对端是否声明 identity 能力（identity/ 已部署）。
+	// 双方都具备时进入"强制验签"语义：无签名 LSA 拒绝（设计 §10 步二）。
+	SupportsIdentity() bool
 	GetNodeID() string
 	GetProxyName() string    // proxy name (active peers only, empty for passive)
 	GetLocalSeq() uint16     // local sequence number (link identity key, for gossip advertisement)

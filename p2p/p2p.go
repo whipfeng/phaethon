@@ -344,6 +344,11 @@ func (s *peerSender) SendGossipPull(data []byte) {
 	enqueueWrite(s.peer, frame.FrameGossipPull, data, true)
 }
 
+// SupportsIdentity 报告对端是否声明 identity 能力（设计 §10 混跑协商）。
+func (s *peerSender) SupportsIdentity() bool {
+	return s.peer.SupportsCapability(mesh.CapabilityIdentity)
+}
+
 // GossipFields returns this link's UDP leg negotiation fields (udp/udpPort)
 // for mesh-layer gossip injection (design §3 R1: every gossip build path
 // must carry them; absence reads as "not advertising" on the peer).

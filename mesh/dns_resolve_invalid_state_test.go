@@ -12,6 +12,7 @@ import (
 
 // fakePeerSender satisfies PeerSender for CreateLinkNIC without a live peer.
 type fakePeerSender struct {
+	identityCapable bool
 	sent    [][]byte
 	linkNIC *LinkNIC // 可选：转发门测试用（下一跳 LegMTU 语义）
 }
@@ -22,6 +23,8 @@ func (f *fakePeerSender) Send(data []byte) error {
 }
 func (f *fakePeerSender) SendGossip(data []byte)    {}
 func (f *fakePeerSender) SendGossipPull(data []byte) {}
+
+func (f *fakePeerSender) SupportsIdentity() bool { return f.identityCapable }
 func (f *fakePeerSender) GossipFields() (bool, int) { return false, 0 }
 func (f *fakePeerSender) LaneAckFields() (bool, bool, bool, []GossipLaneRx, int) {
 	return false, false, false, nil, 0

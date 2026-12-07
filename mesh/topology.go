@@ -529,6 +529,9 @@ func (t *Topology) upsertLSALocked(adv *NodeLSA) (accepted, contentChanged bool)
 	}
 	cur, ok := t.lsaTable[key]
 	if ok && adv.Version <= cur.Version {
+		// 仅更高版本可入（gossip v2 G1 语义保持）：版本不变的重发是中继/兜底
+		// 副本，绝不刷新 LastSeen——这是"消失 origin 不可被中继复活"的反重写
+		// 不变量。保活由 origin 周期性重 originate（版本 bump）实现。
 		return false, false
 	}
 	changed := !ok || !lsaContentEqual(cur, adv)
@@ -559,6 +562,18 @@ func lsaContentEqual(a, b *NodeLSA) bool {
 		}
 	}
 	return true
+}
+
+// claimContentEqual 比较两份线上 LSA 的可路由内容（复用 lsaContentEqual 语义，
+// 忽略版本与链路质量），供内容驱动版本判定使用。
+func claimContentEqual(a, b *GossipClaimedSubnet) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return lsaContentEqual(
+		&NodeLSA{Subnet: a.Subnet, Routes: a.Routes, Domains: a.Domains, Neighbors: a.Neighbors},
+		&NodeLSA{Subnet: b.Subnet, Routes: b.Routes, Domains: b.Domains, Neighbors: b.Neighbors},
+	)
 }
 
 // stringSetEqual compares two string slices as multisets, independent of order.

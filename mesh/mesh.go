@@ -426,6 +426,14 @@ type MeshManager struct {
 	ownLSAMu     sync.Mutex
 	ownLSAVer    uint64
 	ownLSALoaded bool
+	// lastOwnLSA 上一份自身 LSA 内容 + 上次 bump 时间（gossip v2 G1，OSPF
+	// refresh 语义）：内容变化立即 bump；内容未变每 refreshInterval 周期性
+	// 重 originate（版本 bump）以刷新全网 LastSeen。中继重发的同版本副本
+	// 绝不刷新 LastSeen（反重写不变量）。
+	lastOwnLSA   *GossipClaimedSubnet
+	lastBumpAt   time.Time
+	// gossipIntervalSeconds LSDB 兜底全量周期（G2）；TTL = max(45s, 3×refresh)。
+	gossipIntervalSeconds int
 
 	// DNS hijacker and Fake-IP pool (mesh DNS service)
 	dnsHijacker *DNSHijacker
@@ -2909,7 +2917,8 @@ func (m *MeshManager) gossipWorker() {
 			// Expire LSAs whose origin stopped refreshing. This is what
 			// converges a partitioned island to zero: no relay can keep an
 			// advertisement alive past LSATTL once its origin is gone.
-			if m.topology.pruneStaleLSAs(LSATTL) {
+			// TTL 与兜底周期联动（gossip v2 G1：TTL = max(45s, 3×interval)）。
+			if m.topology.pruneStaleLSAs(m.lsaTTL()) {
 				m.recomputeRoutes()
 				db.BumpRuntimeVersion("mesh")
 				util.LogModuleInfo("mesh", "[MESH] expired stale LSAs (ttl=%s)", LSATTL)
@@ -2995,7 +3004,9 @@ func (m *MeshManager) broadcastGossip() {
 	// issuance. Peers refill their LastSeen only from these newer versions,
 	// so a relayed copy can never keep a partitioned origin alive.
 	ownLSA := m.buildOwnLSA(allPeers, advertise, domainSuffixes)
-	ownLSA.Version = m.bumpOwnLSAVersion()
+	// 内容驱动版本（gossip v2 G1）：内容未变复用版本号（同版本重发刷新对端
+	// LastSeen），不写库；内容变化才 bump。
+	m.resolveOwnLSAVersion(&ownLSA)
 	// LSA 原始作者签名（设计 §7）：identity/ 在场才签；无身份 = optional 混跑。
 	if id := identity.Current(); id != nil {
 		if err := SignTopologyLSA(id.Certificate.PrivateKey, &ownLSA); err != nil {
@@ -3154,6 +3165,10 @@ func (m *MeshManager) buildOwnLSA(allPeers []*PeerInfo, advertise, domainSuffixe
 func (m *MeshManager) bumpOwnLSAVersion() uint64 {
 	m.ownLSAMu.Lock()
 	defer m.ownLSAMu.Unlock()
+	return m.bumpOwnLSAVersionLocked()
+}
+
+func (m *MeshManager) bumpOwnLSAVersionLocked() uint64 {
 	if !m.ownLSALoaded {
 		if db.IsInitialized() {
 			if raw, err := db.GetRawKeyValue(ownLSAVersionBucket, m.nodeID); err == nil {
@@ -3174,6 +3189,53 @@ func (m *MeshManager) bumpOwnLSAVersion() uint64 {
 		_ = db.PutRawKeyValue(ownLSAVersionBucket, m.nodeID, []byte(strconv.FormatUint(m.ownLSAVer, 10)))
 	}
 	return m.ownLSAVer
+}
+
+// resolveOwnLSAVersion 内容驱动 + 周期刷新版本（gossip v2 G1，OSPF refresh
+// 语义）：内容变化 → 立即 bump；内容未变 → 每 refreshInterval 周期性重
+// originate（刷新全网 LastSeen）。中继重发的同版本副本不刷新 LastSeen。
+func (m *MeshManager) resolveOwnLSAVersion(own *GossipClaimedSubnet) uint64 {
+	m.ownLSAMu.Lock()
+	defer m.ownLSAMu.Unlock()
+	refreshDue := m.lastOwnLSA == nil ||
+		time.Since(m.lastBumpAt) >= m.refreshInterval()
+	if m.lastOwnLSA != nil && claimContentEqual(m.lastOwnLSA, own) && !refreshDue {
+		own.Version = m.lastOwnLSA.Version
+		return own.Version
+	}
+	own.Version = m.bumpOwnLSAVersionLocked()
+	cp := *own
+	m.lastOwnLSA = &cp
+	m.lastBumpAt = time.Now()
+	return own.Version
+}
+
+// refreshInterval 自身 LSA 周期性重 originate 间隔（秒）：TTL 的 1/3，
+// 保证全网 LastSeen 在 versionTTL 内必然被刷新。
+func (m *MeshManager) refreshInterval() time.Duration {
+	return m.lsaTTL() / 3
+}
+
+// SetGossipInterval 设置 LSDB 兜底全量周期（秒，G2 使用）。
+func (m *MeshManager) SetGossipInterval(seconds int) {
+	if seconds < 15 {
+		seconds = 15
+	}
+	m.gossipIntervalSeconds = seconds
+}
+
+// lsaTTL 计算拓扑 LSA 老化窗口（versionTTL）：必须 ≥ 3×refreshInterval，
+// 保证 origin 的周期刷新在老化前到达全网（OSPF：refresh 30min < MaxAge 60min）。
+func (m *MeshManager) lsaTTL() time.Duration {
+	interval := m.gossipIntervalSeconds
+	if interval <= 0 {
+		interval = 60
+	}
+	ttl := 3 * time.Duration(interval) * time.Second
+	if ttl < LSATTL {
+		ttl = LSATTL
+	}
+	return ttl
 }
 
 // qualityLoop periodically pulls ACK-based link quality stats from P2P layer
@@ -3541,7 +3603,8 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 	m.mu.RUnlock()
 
 	own := m.buildOwnLSA(allPeers, advertise, domainSuffixes)
-	own.Version = m.bumpOwnLSAVersion()
+	// bootstrap 全量同步同样走内容驱动版本（内容未变复用版本号）。
+	m.resolveOwnLSAVersion(&own)
 	// LSA 原始作者签名 + 证书自举（设计 §7）：identity/ 在场才签。
 	if id := identity.Current(); id != nil {
 		if err := SignTopologyLSA(id.Certificate.PrivateKey, &own); err != nil {

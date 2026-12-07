@@ -15,6 +15,25 @@
 - 12/07：862 次（15:46 起持续），全部在升级激活之后
 
 结论：**状态触发型**——LinkNIC/route 状态重建的特定窗口下发生，非恒定 bug。11/07 与 12/07 两次爆发的共同因子是"route 状态重建日"。
+## 观测方法修正与状态重置（重要）
+
+- **"deskzq x18 泄漏条目"判断作废**：正则匹配整个 /api/mesh 响应的 nodeId
+  字符串——topology 的 per-peer Claims 视图、多链路 LSA neighbors 都会重复
+  同一 nodeId——**字符串计数 ≠ 条目数**。mb mesh 层 register/unregister
+  125/126 平衡，topology.peers 不泄漏。
+- extractNodeIDFromGossip 审计通过（hop0 过滤正确）。
+- **仍然成立的实锤**：
+  1. bestPaths 的 deskll 消失→2 秒恢复（快照 diff 可靠），加速模式；
+  2. invalid state（TCP-SYN-SEND 失败）在 vm/qg/ylaio 持续/间歇发生，
+     失败点 = fork route.go:546 WritePacket 的 isValidForOutgoing；
+  3. qg 回滚 v0.8.6 后仍在刷（与版本无关）；
+  4. mb 办公线路 50% 丢包（qg ping 实测）。
+- **下一步定位**：
+  1. fork isValidForOutgoing 三条件逐条打点（已写好，部署 vm 抓窗口期样本）；
+  2. invalid state 与 bestPaths 抖动的时间对齐（是否同源）；
+  3. peers 条目泄漏假设作废后，改查 buildTopologyGraph 的边抖动来源
+     （直连边/LSA 边的存亡）。
+
 
 ## 证据链
 

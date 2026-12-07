@@ -23,6 +23,7 @@ func (f *fakePeerSender) Send(data []byte) error {
 }
 func (f *fakePeerSender) SendGossip(data []byte)    {}
 func (f *fakePeerSender) SendGossipPull(data []byte) {}
+func (f *fakePeerSender) SendLinkSignal(data []byte) {}
 
 func (f *fakePeerSender) SupportsIdentity() bool { return f.identityCapable }
 func (f *fakePeerSender) GossipFields() (bool, int) { return false, 0 }

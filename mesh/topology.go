@@ -204,6 +204,11 @@ const (
 	// (FramePathProbe / FramePathProbeAck, design §12). Probing is enabled on a
 	// leg only when both ends advertise it.
 	CapabilityMTUProbe = "mtu-probe"
+	// CapabilityLinkSignal means the peer consumes per-link FSM signalling from
+	// the dedicated FrameLinkSignal frame（gossip v2 拆帧，设计 §3/§4.0）。
+	// 双方声明后：FSM 只认 Signal 帧，gossip 内嵌信令字段停止消费
+	// （保留发送兼容字段直至全网 v12）。
+	CapabilityLinkSignal = "link-signal"
 )
 
 // GossipInfo is the gossip payload exchanged between nodes.
@@ -262,6 +267,10 @@ type GossipInfo struct {
 	// Cert 是发送方的节点证书（DER）：随 gossip 分发，接收方经 CA 链验证 +
 	// CN/名单核对后入证书缓存，供 LSA 验签使用（设计 §7 证书自举）。
 	Cert []byte `json:"cert,omitempty"`
+
+	// LegMTU 是本端对本链路的 path-mtu 直声明（gossip v2 拆帧后的信令子集
+	// 字段，仅 FrameLinkSignal 携带）：0 = 未声明/撤销。
+	LegMTU uint16 `json:"legMtu,omitempty"`
 }
 
 // GossipLaneRx is one lane's cumulative rx bytes in the LaneAck gossip

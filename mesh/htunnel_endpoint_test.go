@@ -41,6 +41,7 @@ func (p *mockPeerSender) Send(data []byte) error {
 
 func (p *mockPeerSender) SendGossip(data []byte)    {}
 func (p *mockPeerSender) SendGossipPull(data []byte) {}
+func (p *mockPeerSender) SendLinkSignal(data []byte) {}
 
 func (p *mockPeerSender) SupportsIdentity() bool { return false }
 func (p *mockPeerSender) GossipFields() (bool, int) { return false, 0 }

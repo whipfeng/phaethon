@@ -61,9 +61,7 @@ func TestMigrateLegacyPendingDir(t *testing.T) {
 func TestActivatePackageMetaPublishesWithoutMove(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	if err := db.Init(filepath.Join(dir, "pkg-activate-test.db")); err != nil {
-		t.Fatal(err)
-	}
+	initPublishTestDB(t)
 
 	id := "cc4e0b1c6d2f4890abcdef0123456789"
 	if err := os.MkdirAll(packagesDir, 0755); err != nil {

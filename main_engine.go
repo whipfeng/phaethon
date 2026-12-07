@@ -258,7 +258,8 @@ func startEngine(meshMgr *mesh.MeshManager, adminHandler *admin.AdminServer) (*t
 //     stays alive so a later admin enable is monitored again);
 //   - TUN claimed running but the interface disappeared at runtime (external
 //     delete, driver reset): mark degraded, StopTUN/StartTUN to recreate it;
-//   - TUN not running and intent enabled: retry StartTUN with backoff.
+//   - TUN not running and intent enabled: recover a stopped netstack first,
+//     then retry StartTUN with backoff.
 //
 // Mesh/P2P/DNS keep running throughout; the loop never restarts the worker,
 // so a TUN problem cannot flap the mesh.
@@ -326,11 +327,16 @@ func tunHealthLoop(engine *tun.Manager) {
 				util.LogModuleError("tun", "[TUN] stop after disappearance failed: %v", err)
 			}
 		}
-		if err := engine.StartTUN(); err == nil {
+		err := ensureTUNStack(engine)
+		if err == nil {
+			err = engine.StartTUN()
+		}
+		if err == nil {
 			util.LogModuleWarn("tun", "[TUN] recovered; LAN egress restored")
 			backoff = 2 * time.Second
 			continue
-		} else if backoff == 2*time.Second {
+		}
+		if backoff == 2*time.Second {
 			util.LogModuleError("tun", "[TUN] retry failed (mesh still up): %v", err)
 		}
 		time.Sleep(backoff)
@@ -339,6 +345,17 @@ func tunHealthLoop(engine *tun.Manager) {
 			backoff = 30 * time.Second
 		}
 	}
+}
+
+func ensureTUNStack(engine *tun.Manager) error {
+	if engine.IsEnabled() {
+		return nil
+	}
+	if err := engine.StartStack(); err != nil {
+		return fmt.Errorf("start stack before TUN: %w", err)
+	}
+	util.LogModuleWarn("tun", "[TUN] netstack recovered")
+	return nil
 }
 
 // emitProtocolMsg writes a JSON line to stdout for the watchdog to read.

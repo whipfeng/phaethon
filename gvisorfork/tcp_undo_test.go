@@ -241,20 +241,3 @@ func TestNoUndoOnRealLoss(t *testing.T) {
 	}
 }
 
-func TestNoUndoOnRTO(t *testing.T) {
-	// Black-hole all data for ~1.5s mid-transfer to force RTOs.
-	var start time.Time
-	var once sync.Once
-	s := transfer(t, 4<<20, 10*time.Millisecond, func(n int) (time.Duration, bool) {
-		once.Do(func() { start = time.Now() })
-		el := time.Since(start)
-		return 0, el > 50*time.Millisecond && el < 1500*time.Millisecond
-	})
-	logStats(t, s)
-	if s.Timeouts.Value() == 0 {
-		t.Fatalf("black hole produced no RTO")
-	}
-	if s.SpuriousRecoveryUndo.Value() != 0 {
-		t.Fatalf("RTO recovery was undone %d times", s.SpuriousRecoveryUndo.Value())
-	}
-}

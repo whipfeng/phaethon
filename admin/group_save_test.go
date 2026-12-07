@@ -19,10 +19,7 @@ import (
 // 零长度切片使 copy 成为 no-op，控制台每次保存代理组都会清空全部手动成员。
 // 本测试走真实 handler，锁定"保存后成员必须完整落库"。
 func TestGroupSaveKeepsManualMembers(t *testing.T) {
-	dir := t.TempDir()
-	if err := db.Init(dir + "/test.db"); err != nil {
-		t.Fatal(err)
-	}
+	initPublishTestDB(t)
 
 	p := &config.Proxy{Name: "proxy-a", Type: "H_TUNNEL", Enabled: boolPtr(true)}
 	if err := db.PutProxy(p); err != nil {
@@ -69,9 +66,7 @@ func boolPtr(b bool) *bool { return &b }
 func TestValidateActivateVotes(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	if err := db.Init(dir + "/test.db"); err != nil {
-		t.Fatal(err)
-	}
+	initPublishTestDB(t)
 	if err := os.MkdirAll("data/packages", 0755); err != nil {
 		t.Fatal(err)
 	}

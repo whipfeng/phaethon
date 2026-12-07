@@ -1,6 +1,6 @@
 # vm 间歇性卡死：gvisor 出站 TCP SYN 被拒（ErrInvalidEndpointState）——2026-12-07
 
-状态：根因定位完成，修复未开始（fork 层）。本文为交接留痕。
+状态：拓扑振荡根因已修并完成三节点验证；invalid state 与 UDP 腿的关联已按代码和部署后日志重新定性（见末节）；TUN 自愈已修待部署。
 
 ## 现象
 
@@ -241,6 +241,58 @@
 
 
 - `DeclaredCapability`（p2p）：`SupportsCapability` 对空 capabilities 的老 build 返回 unrestricted，导致新节点丢弃老节点内嵌信令、拒绝其无签名 LSA（f46d6452）。
+
+## 拓扑振荡根因实锤与修复（20:55）
+
+- **根因是 S5-A 新增增量 gossip 帧漏带协议版本**：`handleDigestSync` 的摘要推送与
+  `HandleGossipPull` 的拉取响应都用 `GossipInfo{Cmd: "gossip"}` 构造帧，
+  `ProtocolVersion/MinProtocolVersion` 为零值。已建立会话的接收方在 `handleGossip`
+  对每条 gossip 强制检查版本，`peer=0` 被判不兼容并主动关闭 transport。
+- **线上实锤**：vm 临时将全局日志提至 WARN 后，20:55:17 记录
+  `protocol version incompatible ... (node=ylaio): peer=0 min=0 local=11`；
+  取证后已恢复 `error`。
+- **振荡闭环**：老节点每 15s bump LSA → 新—新邻接持续出现摘要差异 → 增量推送/
+  拉取响应携带版本 0 → 新—新 P2P 会话断开并重连 → Register/Unregister 反复执行、
+  自身 LSA 的直连邻居随会话变化 → 下游 bestPaths 中 deskll/deskzq 消失，重连后恢复。
+  这同时解释了 register/unregister 计数平衡：是真实会话 churn，不是 peers 条目泄漏。
+- **修复**：两条增量发送路径都显式携带
+  `ProtocolVersion=P2PProtocolVersion`、`MinProtocolVersion=P2PProtocolVersionMin`。
+  根因修复不改 TTL 或 Dijkstra；条目上限与周期清理的后续撤除见下。
+- **回归测试**：`TestIncrementalGossipCarriesProtocolVersion` 覆盖摘要推送与拉取响应；
+  修复前实测失败 `digest push protocol = 0/0, want 11/11`，修复后
+  `go test ./mesh ./p2p` 全部通过。
+- **部署验证口径**：升级后临时开 WARN，不再出现 `peer=0 min=0` 断链；连续采样
+  bestPaths 与 GetPeers 的 LinkKey 去重条目数，deskll/deskzq 不再消失且直连会话不 churn。
+- **部署执行（21:16-21:18）**：同一签名版本 `v0.8.7-19-g34200ce8-dirty` 已激活到
+  vm/ylaio/jf。ylaio/jf 的 activate 任务均为 `state=succeeded` 且返回该版本；
+  vm `pin current=requested` 为该版本、`status=succeeded`。vm 此前运行无平台元数据的
+  `dev` 试验二进制，第一次正常包查找按预期失败并回滚；随后使用同二进制、空平台元数据的
+  一次性签名过渡包由 watchdog 完成自替换，新进程已恢复 `windows/amd64` 标识，过渡包已删除。
+- **部署后验证（21:19:45-21:20:28）**：vm 连续 50 个结构化快照（43 秒）中
+  bestPaths 与直连 peers/seq 零变化，deskll/deskzq/mb 持续可达；WARN 窗口内无
+  `protocol version incompatible`、无条目兜底、无 LSA 老化、无 remoteSeq 校正日志。
+  验证结束后日志级别已恢复 `error`。
+- **兜底清理（用户决策，代码未部署）**：撤除 `maxLinksPerNode=8`、RegisterPeer
+  超限裁剪与 `PruneExcessPeerEntries` 周期清理；保留 TTL=240s、同链路重连去重和
+  协议版本根因修复。新增 `TestRegisterPeerDoesNotCapLinksToSameNode` 验证同节点
+  12 条不同链路不被裁剪；`go test ./mesh ./p2p` 通过。当前三节点运行包仍含旧兜底，
+  此次清理需下次部署后生效。
+
+## invalid state / UDP 腿关联修正与 TUN 自愈（代码完成）
+
+- **撤回“UDP 腿断流未联动切回 TCP”的缺陷判断**：`ForceFallback` 后
+  `RouteDataViaUDP=false`，后续 `Send/SendBatch` 本就直接走原 TCP base；该路径不关闭
+  peer/LinkNIC，也不依赖 route 切换。新增 `TestUDPLegSilenceFallsBackToBaseTransport`
+  验证单发/批发均到达 TCP base 且 base 不关闭，测试通过。
+- **fork 不需要行为修复**：历史 nil-addressEndpoint 缺陷已于 11/02 的 fork
+  `6739c92` 修复；`0a391cf` 只把 MTU 决策接入 route 构造，不改 endpoint 选择。
+  版本 0 gossip 造成的会话拆毁同时解释 UDP 静默与旧 LinkNIC invalid state。
+  vm 自 21:18 部署根因修复后至 21:46 核查，`TCP-SYN-SEND invalid state` 与
+  `UDP-LEG no inbound` 均归零。fork 工作区仍只有逐条件诊断打点，无行为改动。
+- **TUN 自愈已修**：健康重试先经 `ensureTUNStack` 检查 netstack，停止时先调用
+  `StartStack()`，再执行 `StartTUN()`；不再只重复报错。新增
+  `TestEnsureTUNStackRecoversStoppedStack` 覆盖启动、停止后恢复及重复恢复无操作。
+- `go test . ./mesh ./p2p ./tun` 全部通过。TUN 修复与上述测试尚未部署。
 
 ## 其他遗留
 

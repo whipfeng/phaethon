@@ -80,6 +80,11 @@
   deskll 的 LSA LastSeen 在 vm 侧逼近 TTL → 剔除 → Digests 对账 2 秒拉回 → 循环；
   间隔加速与 deskll 的 15s bump 节奏错相漂移一致。
 - 快速试验：TTL 改 4×interval（240s）观察 deskll 是否停止抖动。
+- **恶化实锤（17:20-17:21）**：deskzq 也进入同模式振荡（消失→2 秒出现，间隔
+  缩短）——与 deskll 特征相同（3 跳+未升级+旧 bump 节奏）。振荡在扩散中，
+  印证 TTL 余量不足：远端节点的 LastSeen 正陆续逼近 180s 老化线。
+- **紧急处置建议**：vm 侧 TTL 临时调大（SetGossipInterval 300s → TTL=900s）
+  或直接回滚 vm 至 v0.8.6，先止住振荡扩散，再做 TTL 余量修复。
 
 ## 现网状态（发布 v0.8.7，tag v0.8.7）
 

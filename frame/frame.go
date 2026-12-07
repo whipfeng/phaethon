@@ -34,6 +34,7 @@ const (
 	FramePathProbe    byte = 0x19 // Path MTU probe: {seq u32, size u16, padding} sized to candidate path MTU
 	FramePathProbeAck byte = 0x1A // Path MTU probe ack: echoes {seq u32, size u16}
 	FrameGossipPull   byte = 0x1B // Gossip pull: request latest LSAs by {type u8, origin} JSON list（设计 §7 LSR）
+	FrameLinkSignal   byte = 0x1C // Link signal: per-link FSM 信令子集（UDP/MESH/LaneAck 字段，gossip v2 拆帧）
 
 	// Data frames (fire-and-forget, no seq/ack)
 	FrameMeshPacket byte = 0x20 // Mesh overlay IP packet

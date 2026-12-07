@@ -344,6 +344,11 @@ func (s *peerSender) SendGossipPull(data []byte) {
 	enqueueWrite(s.peer, frame.FrameGossipPull, data, true)
 }
 
+// SendLinkSignal 发送 per-link 信令帧（gossip v2 拆帧，FrameLinkSignal）。
+func (s *peerSender) SendLinkSignal(data []byte) {
+	enqueueWrite(s.peer, frame.FrameLinkSignal, data, true)
+}
+
 // SupportsIdentity 报告对端是否声明 identity 能力（设计 §10 混跑协商）。
 func (s *peerSender) SupportsIdentity() bool {
 	return s.peer.SupportsCapability(mesh.CapabilityIdentity)
@@ -864,9 +869,10 @@ func (p *Peer) resetDataQueues() {
 // localCapabilities is the capability set this build advertises in hello and
 // gossip (D25). Optional features are enabled per peer from the intersection
 // of both sides' sets.
-// Identity 能力位按部署状态动态附加（设计 §7/§10）：identity/ 在场才声明。
+// Identity 能力位按部署状态动态附加（设计 §7/§10）；link-signal 恒声明
+// （本 build 恒支持 FrameLinkSignal 信令帧）。
 func localCapabilities() []string {
-	caps := []string{mesh.CapabilityStripe, mesh.CapabilityMTUBudget, mesh.CapabilityMTUProbe}
+	caps := []string{mesh.CapabilityStripe, mesh.CapabilityMTUBudget, mesh.CapabilityMTUProbe, mesh.CapabilityLinkSignal}
 	if identity.Current() != nil {
 		caps = append(caps, mesh.CapabilityIdentity)
 	}
@@ -2437,6 +2443,10 @@ func (m *P2PManager) runSession(peer *Peer) {
 			if len(payload) > 0 {
 				m.handleGossipPull(peer, payload)
 			}
+		case frame.FrameLinkSignal:
+			if len(payload) > 0 {
+				m.handleLinkSignal(peer, payload)
+			}
 		case frame.FrameLinkPing:
 			if len(payload) > 0 {
 				m.handlePing(peer, payload)
@@ -2614,6 +2624,28 @@ func (m *P2PManager) handleGossip(peer *Peer, payload []byte) {
 	}
 
 	// UDP leg negotiation fields feed the per-link FSM (design §3).
+	// gossip v2 拆帧：双方声明 link-signal 能力后，信令改由 FrameLinkSignal
+	// 帧承载（consumeLinkSignal，含 LegMTU 直声明）；gossip 内嵌路径保留
+	// v11 语义（ClaimedSubnets 扫描），仅对老节点执行。
+	if peer.SupportsCapability(mesh.CapabilityLinkSignal) {
+		// v12 对端：跳过 gossip 内嵌消费与 LSA 扫描——Signal 帧是唯一信令源
+		// （否则兜底扫描会清掉 Signal 帧声明的 MTU）。
+	} else {
+		m.consumeLegacySignal(peer, info)
+	}
+
+	// Forward the already-parsed struct. The raw payload lives in the transport's
+	// pooled recv buffer and is reused by the next Recv() — passing it across
+	// goroutines caused "JSON decoder out of sync" panics. Parsing once here and
+	// shipping the value also eliminates the duplicate unmarshals downstream.
+	if sender := peer.GetMeshSender(); m.meshHandler != nil && sender != nil {
+		m.meshHandler.HandleTopologyGossip(sender, info)
+	}
+}
+
+// consumeLegacySignal v11 内嵌信令语义（老节点路径，原 handleGossip 块原样迁移）。
+func (m *P2PManager) consumeLegacySignal(peer *Peer, info mesh.GossipInfo) {
+	// UDP leg negotiation fields feed the per-link FSM (design §3).
 	if peer.leg != nil {
 		peer.leg.onPeerGossip(info.UDP, info.UDPPort)
 	}
@@ -2646,6 +2678,49 @@ func (m *P2PManager) handleGossip(peer *Peer, payload []byte) {
 		}
 		peer.stripe.onPeerLaneGossip(info.WantTx, info.WantGauge, rx, info.Gauge)
 	}
+}
+
+// consumeLinkSignal FrameLinkSignal 帧的消费路径（gossip v2 拆帧后新-新之间
+// 的唯一信令源）。与 consumeLegacySignal 的 FSM 语义一字不差，仅 LegMTU 改为
+// 信令帧 O(1) 直声明（0 = 撤销）。
+func (m *P2PManager) consumeLinkSignal(peer *Peer, info mesh.GossipInfo) {
+	if peer.leg != nil {
+		peer.leg.onPeerGossip(info.UDP, info.UDPPort)
+	}
+
+	peer.remoteMesh.Store(info.Mesh)
+	if peer.meshLeg != nil {
+		peer.meshLeg.OnPeerGossip(info.Mesh, peer.RemoteSeq)
+	}
+
+	if peer.leg != nil {
+		peer.leg.SetPeerDeclaredMTU(info.LegMTU)
+	}
+
+	if peer.stripe != nil && (info.Lack || info.WantTx || info.WantGauge || len(info.LaneRx) > 0 || info.Gauge > 0) {
+		rx := make([]laneAckEntry, 0, len(info.LaneRx))
+		for _, e := range info.LaneRx {
+			rx = append(rx, laneAckEntry{laneID: e.ID, rx: e.Rx})
+		}
+		peer.stripe.onPeerLaneGossip(info.WantTx, info.WantGauge, rx, info.Gauge)
+	}
+}
+
+// handleLinkSignal 处理 FrameLinkSignal 帧（gossip v2 拆帧）：仅已建链且
+// 双方声明 link-signal 能力的对端消费。
+func (m *P2PManager) handleLinkSignal(peer *Peer, payload []byte) {
+	if peer.NodeID == "" {
+		return // 信令在建链（首条 gossip）之后才有意义
+	}
+	var info mesh.GossipInfo
+	if err := json.Unmarshal(payload, &info); err != nil {
+		util.LogModuleDebug("p2p", "[P2P] invalid link signal from %s: %v", peer.ID, err)
+		return
+	}
+	if !peer.SupportsCapability(mesh.CapabilityLinkSignal) {
+		return // 老节点不应发出此帧；防御性丢弃
+	}
+	m.consumeLinkSignal(peer, info)
 }
 
 // peerDeclaredLinkMTU returns the origin's declared underlay path MTU for the

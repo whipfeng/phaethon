@@ -84,6 +84,10 @@ type PeerSender interface {
 	// SendGossipPull 按对端摘要请求缺失的 LSA（设计 §7 LSR）：payload 为
 	// []LSADigest 的 JSON；对端以 SendGossip 回送最新版本。
 	SendGossipPull(data []byte)
+	// SendLinkSignal 发送 per-link FSM 信令帧（gossip v2 拆帧，FrameLinkSignal）：
+	// payload 为 GossipInfo 信令子集 JSON（UDP/MESH/LaneAck 字段）。R1/§3.2/§3.3
+	// 契约的载体——"必须注入"收敛到这一条信令路径。
+	SendLinkSignal(data []byte)
 	// SupportsIdentity 报告对端是否声明 identity 能力（identity/ 已部署）。
 	// 双方都具备时进入"强制验签"语义：无签名 LSA 拒绝（设计 §10 步二）。
 	SupportsIdentity() bool
@@ -3056,6 +3060,23 @@ func (m *MeshManager) broadcastGossip() {
 		// MESH 数据腿能力位同契约注入（htunnel §3.3）：缺省即"不宣告"，
 		// 会把对端腿 FSM 每个 gossip 周期打回 backoff，永远无法激活。
 		info.Mesh = peer.Sender.MeshCapable()
+		// LINK-SIGNAL 帧（gossip v2 拆帧）：per-link 信令子集 O(1) 直发，
+		// 与 LSDB 洪泛解耦；LegMTU 直声明替代 LSA 扫描。混跑期 gossip 内嵌
+		// 信令字段保留发送（老节点消费；新节点经 capability 门控跳过）。
+		signal := GossipInfo{
+			UDP:       info.UDP,
+			UDPPort:   info.UDPPort,
+			Mesh:      info.Mesh,
+			Lack:      info.Lack,
+			WantTx:    info.WantTx,
+			WantGauge: info.WantGauge,
+			LaneRx:    info.LaneRx,
+			Gauge:     info.Gauge,
+			LegMTU:    peer.Sender.GetLegMTU(),
+		}
+		if signalData, err := json.Marshal(signal); err == nil {
+			peer.Sender.SendLinkSignal(signalData)
+		}
 		data, err := json.Marshal(info)
 		if err != nil {
 			continue

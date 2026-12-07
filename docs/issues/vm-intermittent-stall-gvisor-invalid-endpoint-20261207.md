@@ -148,6 +148,23 @@
 
 
 
+## 根因确认（2026-12-07 深夜，qg v0.8.6 回滚后仍在刷）
+
+- **qg 回滚 v0.8.6 后失败仍在继续**（tail-100 中 87 次，最新 18:31:54）——
+  **与 v0.8.7 版本无关**，此前"升级引入"的判断修正。
+- **根因链**：`[UDP-LEG] outbound active but no inbound for 5.009s`（UDP 腿
+  入向断流，对端不回包——升级重启导致对端 UDP 会话状态丢失/NAT 映射失效）
+  → 断流期间，经该 UDP 腿的 TCP 转发 SYN 仍走失效路径 → `endpoint is in
+  invalid state` → 该路径上所有连接失败 = 各节点控制台"间歇卡死"；
+  腿恢复后自愈（间歇性的来源）。
+- **真正的缺陷**：UDP 腿 FSM 检测到入向断流并打了日志，但**经该腿的
+  netstack route/TCP 路径没有联动切回 TCP 载体**——回退与 route 联动缺口。
+- **修复方向**：UDP 腿回退时，同步失效/切换经该腿的 v2 route（LinkNIC egress
+  的 UDP socket 路径回落 TCP carrier）——使 TCP SYN 在 UDP 腿断流期间走
+  TCP 载体成功，而非 invalid state 失败。qg 上 v0.8.6 也可复现修复验证。
+- 伴随证据：qg 回滚后 UDP-LEG no inbound 错误与 TCP-SYN-SEND 失败同时出现
+  （16:52-18:31 多次）；11/07 的 104 次失败同期也是 UDP 腿调整期。
+
 ## 全网性确认与 fork 回归嫌疑（ylaio OS SSH 取证）
 
 - ylaio（OS SSH aiops 通道）同样刷 invalid state（18:39-18:41 持续），且**双向**：

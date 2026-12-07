@@ -147,6 +147,20 @@
   ylaio 协调器缺 mb peer token（401）不可用。
 
 
+## 根因链闭环（最终确认）
+
+1. peers 条目泄漏（升级重启期注册风暴 + seq 失配致 stale 清理失效）→
+   泄漏条目携带已死 LinkNIC；
+2. bestPaths/recomputeRoutes 遍历 peers（含泄漏条目）→ deskzq/deskll 路径
+   被算到死 LinkNIC → route 构造选死 NIC → TCP SYN 发送时
+   isValidForOutgoing 拒绝 → invalid state；
+3. 泄漏兜底（清死条目）部署后 vm 失败归零（诊断打点 0 命中）——反向实锤。
+- 强嫌疑代码路径：updateRemoteSeq 校正后 linkIdentity(seq pair) 失配 →
+  RegisterPeer 的 stale 清理失效 → 旧条目残留。需 mb 日志配对审计或
+  RegisterPeer/UnregisterPeer 加计数日志实证。
+- fork 层的防御增强候选：死 LinkNIC 的路径不应参与 bestPaths 候选
+  （BuildTopologyGraph/recompute 前过滤 !Enabled 的 LinkNIC）。
+
 
 ## 根因确认（2026-12-07 深夜，qg v0.8.6 回滚后仍在刷）
 

@@ -2,7 +2,7 @@
 // node.key / node.crt / ca.crt），并把证书 CN 作为节点 nodeID 的唯一来源。
 //
 // 设计：docs/plans/mesh-node-identity-pki-design.md §3/§5。
-// 包与发布包解耦：identity/ 由部署机签发推送，二进制保持通用。
+// 包与发布包解耦：identity/ 由部署机签发推送（zip 解压自带目录），二进制保持通用。
 package identity
 
 import (
@@ -23,7 +23,7 @@ import (
 
 var (
 	// ErrNotDeployed identity/ 缺失或三文件不齐：optional 模式继续旧流程，
-	// required 模式（后续切片）据此拒绝入网。
+	// required 模式（S9）据此拒绝入网。
 	ErrNotDeployed = errors.New("identity: not deployed")
 	// ErrInvalid 身份文件存在但无效（坏证书/链不匹配/私钥不符等）。
 	ErrInvalid = errors.New("identity: invalid")
@@ -84,7 +84,7 @@ func Load(dir string) (*Identity, error) {
 	return Parse(certPEM, keyPEM, caPEM)
 }
 
-// Parse 校验内存中的三段 PEM 并组装 Identity（便于测试与后续 CSR 流程复用）。
+// Parse 校验三段 PEM 并组装 Identity（ca-issue/测试/导入校验共用）。
 func Parse(certPEM, keyPEM, caPEM []byte) (*Identity, error) {
 	caPool := x509.NewCertPool()
 	if !caPool.AppendCertsFromPEM(caPEM) {

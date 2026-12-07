@@ -3253,14 +3253,15 @@ func (m *MeshManager) SetGossipInterval(seconds int) {
 	m.gossipIntervalSeconds = seconds
 }
 
-// lsaTTL 计算拓扑 LSA 老化窗口（versionTTL）：必须 ≥ 3×refreshInterval，
-// 保证 origin 的周期刷新在老化前到达全网（OSPF：refresh 30min < MaxAge 60min）。
+// lsaTTL 计算拓扑 LSA 老化窗口（versionTTL）：必须 ≥ 4×refreshInterval——
+// 3 跳传播链下每跳错相 1×周期，LastSeen 最坏已达 3×周期，TTL=3× 零余量
+// 导致远端边振荡（2026-12-07 deskll/deskzq 实锤），改为 4× 留 1× 余量。
 func (m *MeshManager) lsaTTL() time.Duration {
 	interval := m.gossipIntervalSeconds
 	if interval <= 0 {
 		interval = 60
 	}
-	ttl := 3 * time.Duration(interval) * time.Second
+	ttl := 4 * time.Duration(interval) * time.Second
 	if ttl < LSATTL {
 		ttl = LSATTL
 	}

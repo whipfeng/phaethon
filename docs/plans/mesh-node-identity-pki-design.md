@@ -129,22 +129,44 @@ gossip 不为每类负载各建机制，而是抽成一个**版本化状态同�
 纯事件触发不可行的根因：**"下线"是不可靠事件**（崩溃发不出撤销、分区吞掉撤销），
 无 TTL 的系统必然积累幽灵路由。周期通告保留但降级为兜底。
 
+**LSA 类型化（OSPF 风格 LSDB，扩展性根基）**：
+
+LSA 头带 `type` 字段，全部状态走同一条洪泛/对账/老化管线。新增状态 =
+新 type + 声明"签名者 + 老化策略"，管线零改动：
+
+| type | 负载 | 签名者 | 老化 |
+|---|---|---|---|
+| 0x01 topology | 节点拓扑通告（nodeID/subnet/routes/neighbors） | origin 节点私钥 | TTL 刷新老化（下线唯一可靠信号） |
+| 0x02 cert-roster | CA 名单（nodeID→证书指纹快照） | 离线 CA 私钥 | 无 TTL：显式吊销 + epoch 单调 |
+| 0x03+（预留） | 包增量通告等未来状态 | 各自声明 | 各自声明 |
+
+**标准邻接三段式映射**（OSPF Hello/DBD/LSR/LSU/LSAck → 现有控制帧）：
+
+- Hello（已有）：协商 seq，**新增携带 LSDB 摘要**（每 type 每 origin 的最高版本
+  组成的版本向量）；
+- DBD/LSR/LSU：对账后按需请求缺失 LSA、增量下发；
+- LSAck：可靠通道下省略，seq 判重即确认；
+- Aging：origin 周期刷新驱动，`pruneStaleLSAs` 按类型挂策略钩子。
+
+**拓扑与证书一步迁移**：两类 LSA 同时进统一 LSDB，不留双轨过渡态。
+
 **LSA 签名（原始作者，端到端）**：
 
 ```
-sig = Sign(nodePrivKey, nodeID ‖ subnet ‖ seq ‖ epoch ‖ Hash(LSA body))
+sig = Sign(typeSigner(type), type ‖ nodeID ‖ version/epoch ‖ seq ‖ Hash(LSA body))
 ```
 
+- type=0x01 用 origin 节点私钥；type=0x02 用离线 CA 私钥；
 - 转发者只原样搬运，改一字节即验签失效；
-- 验签统一入口：从本地证书表按 nodeID 取公钥验签 → 查白名单 → 核对归属；
-- 验不过的 LSA 丢弃，不进路由表；untrusted（optional 模式，见 §10）的 LSA 仅限
-  直连邻居且打告警，不参与多跳转发信任。
+- 验签统一入口：从本地证书表按签名者取公钥验签 → 查白名单 → 核对归属；
+- 验不过的 LSA 丢弃，不进 LSDB/路由表；untrusted（optional 模式，见 §10）的
+  LSA 仅限直连邻居且打告警，不参与多跳转发信任。
 
-**证书表作为底座第一个 store**（D8）：
+**证书表（type=0x02）传播**（D8）：
 
-- 证书/名单变更 → CA 签发新名单（版本号 epoch）→ 广播，几个心跳收敛；
-- 建链握手携带各 store 的版本向量，落后方向对端拉增量；
-- 不做周期性全量重播（周期 tick 只做兜底重播 + LSA 老化）。
+- 名单变更 → CA 签发新名单（epoch）→ 事件洪泛，几个心跳收敛；
+- Hello 版本向量 + 按需拉取负责重启/分区恢复；
+- 周期 tick 只做兜底重播与 LSA 老化，不做高频全量刷屏。
 
 ## 8. 白名单与吊销
 
@@ -189,7 +211,7 @@ gossip/握手新增身份能力位（延续意愿位先例）。三步：
 | S2 | 离线签发工具 `tools/ca-issue`（Go 实现，init/issue/revoke/list；登记→查重→签发→输出三文件；`scripts/.ca/` 整目录不入库） | 签发→identity.Parse 验链、查重/换证拒绝、命名空间与保留名校验、吊销后重签 |
 | S3 | admin TLS 指向 identity/（缺省路径 + EKU 双用证书生成） | 配置缺省、证书加载 |
 | S4 | console 传输加固：TLS-only + 客户端验链核 CN + mTLS 出示 | 无证书目标报错、错 CN 拒绝、好证书通过 |
-| S5 | gossip 同步底座（store 抽象 + 建链版本向量对账 + 统一周期兜底），证书表作为第一个 store 接入；拓扑 LSA 后续迁移不强制 | epoch 回退拒绝、增量同步收敛、握手对账补齐重启状态 |
+| S5 | gossip 升级为 OSPF 风格统一 LSDB：LSA 类型化头（type/签名者/老化策略钩子）+ Hello 携带 LSDB 摘要版本向量 + 按需增量拉取 + 统一洪泛/老化管线；拓扑与证书两类 LSA 一步迁移，证书表 type=0x02（CA 签名单） | 摘要对账增量收敛、epoch 回退拒绝、重启状态经 Hello 对账补齐、TTL 老化与 roster 无 TTL 并存 |
 | S6 | LSA 签名与验签（optional 模式 + subnet 归属校验） | 篡改检测、错身份拒绝、归属不符拒绝 |
 | S7 | 建链能力协商 + untrusted 标记（optional 全链路） | 新-新强制、新-旧降级、告警路径 |
 | S8 | 部署脚本接线（签发前置 + identity/ 推送 + 批量迁移命令） | 脚本 dry-run、幂等 |

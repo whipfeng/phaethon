@@ -139,7 +139,7 @@ func (s *AdminServer) meshProxyTarget(node string) (string, http.RoundTripper, e
 		if err != nil {
 			return "", nil, fmt.Errorf("节点 %s 不可达: %w", node, err)
 		}
-		client, err := s.consoleMesh.ConsoleHTTPClient(0)
+		client, err := s.consoleMesh.ConsoleHTTPClientForNode(node, 0)
 		if err != nil {
 			return "", nil, fmt.Errorf("控制台传输不可用: %w", err)
 		}

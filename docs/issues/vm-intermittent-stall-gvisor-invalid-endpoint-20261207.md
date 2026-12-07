@@ -96,7 +96,21 @@
   定位剔除原因。
 - vm 当前运行 TTL=240s 修复版（无副作用，保留）。
 
-## 现网状态（发布 v0.8.7，tag v0.8.7）
+## mb 视角实锤：peers 条目泄漏（17:39-17:40 快照序列）
+
+- **deskzq 同一 nodeId 的 peers 条目 6→18 条暴涨**（deskll/ylaio 也 x2→x4 波动），
+  每 2-5 秒 peers 集合变一次；**17:40:32 出现一次 P[] T[] 全空快照**。
+- 定性：**Sender/LinkNIC 条目泄漏**——同一 nodeId 的大量链路条目累积
+  （多链路语义合法上限远小于此），拓扑快照随条目数剧烈抖动 → /api/mesh
+  的 peers/bestPaths 振荡 = 用户看到的"链路建了断断了建"。
+- 与升级相关性：deskzq **未升级**（v0.8.6），mb（v0.8.7）视角泄漏——泄漏在
+  **mb（新版本）的 peers 表处理/注册路径**，deskzq 只是流量来源。
+- 泄漏路径候选：UnregisterPeer 未配对（Sender 生命周期结束未清条目）/
+  RegisterPeer 的 stale-entry 清理条件（linkIdentity 匹配）失效 / LinkNIC
+  创建未注销。下一会话：mb 侧日志（register/unregister 计数对比）+
+  CreateLinkNIC/UnregisterPeer 配对审计。
+
+
 
 - **已升级**：vm、qgw、mb、qg、ylaio、jf、ms9、ms10（pin=succeeded）；
 - **deskll/deskzq**：已 pulled，activate 波次 pending（批任务 op-20261207-074645-37e0a92a 推进中/待复查）；

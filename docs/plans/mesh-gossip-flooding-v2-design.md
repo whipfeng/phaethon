@@ -53,24 +53,50 @@ GossipInfo 单载体**保留**（含 per-link 信令内嵌——零握手设计�
 
 ## 3 目标架构（帧族分层，复用现有帧）
 
+**修订（2026-12-07 会话）**：per-link 信令从 gossip 内嵌字段**拆出为独立
+FrameLinkSignal 帧**（原列为备选，经再论证升级为目标架构第一要素）。理由：
+1. "每条 gossip 构建路径必须注入全部信令字段"的 R1/§3.2/§3.3 契约是耦合的
+   利息——历史上漏注入 bug 实锤（720acb2a）；拆帧后"必须注入"从四条 gossip
+   构建路径收敛为一条信令路径，该类 bug 根除；
+2. 信令是 per-link O(1) 数据、LSDB 是 O(N) 数据，混载导致 FSM 的 15s 宣告
+   节奏绑架洪泛周期；拆开后洪泛策略完全自由（本设计的主要约束消失）；
+3. 标准协议无一把 per-link 状态机信令塞进拓扑洪泛帧（BGP capability 在
+   OPEN、refresh 独立消息；OSPF 邻接参数在 HELLO）。
+   **FSM 迁移语义不变**：只换事件源（同一 GossipInfo 信令子集结构，换帧分派
+   解析），迁移极薄。
+
 | 层 | 承载 | 频率/触发 |
 |---|---|---|
 | OPEN（建链） | bootstrap 帧（现 BuildGossipInfo 路径）：Capabilities/MinVersion/Seq/FriendlyName/**Cert**/**全量 LSDB+Digests**（邻接建立全量同步，与 OSPF 一致） | 每建链一次 |
+| LINK-SIGNAL（信令） | **新帧 0x1C**：per-link 信令子集（Seq/FriendlyName/UDP/UDPPort/Mesh/Lack/WantTx/WantGauge/LaneRx/Gauge，复用 GossipInfo 结构） | 保持现 15s 节奏 + FSM 状态变化事件立即单播（与 LSDB 解耦） |
 | UPDATE（增量） | 仅**内容变化的 LSA**（拓扑结构，无质量字段） | 事件驱动（拓扑变化/名单变更） |
 | 对账 | Digests + FrameGossipPull（已就位，S5） | 每帧携带摘要兜底 + 缺口按需拉取 |
 | 保活 | FrameLinkPing/Pong（已有） | 现有节奏不变 |
-| per-link 信令 | gossip 内嵌字段（UDP/Mesh/LaneAck，契约不变） | 随兜底帧 + FSM 状态变化事件触发立即单播 |
 | 兜底全量 | 全量 LSDB（无质量） | 60s（可配置），兼做 LSA 刷新 |
 | telemetry（质量） | **不洪泛**：远端拓扑图展示改为按需拉取（console 通道）或独立 type=0x03 telemetry LSA（二期可选） | 移出 UPDATE |
 
+**混跑契约转移**：gossip 内嵌信令字段继续发送至全网升级完成（老节点消费）；
+双方 capability `link-signal` 达成后，FSM 以 Signal 帧为准、gossip 内嵌信令
+停止消费（保留发送兼容字段）。R1/§3.2/§3.3 契约原样转移到 Signal 帧。
+
 ## 4 具体改动点
 
+0. **LINK-SIGNAL 拆帧（先行，解除洪泛约束）**：
+   - frame 新增 `FrameLinkSignal = 0x1C`；payload 复用 GossipInfo 信令子集
+     （Seq/FriendlyName/UDP/UDPPort/Mesh/Lack/WantTx/WantGauge/LaneRx/Gauge）；
+   - 发送：peerSender 新增 `SendLinkSignal`；broadcastGossip 的 per-link 字段
+     迁到独立 15s 信令帧 + FSM 状态变化事件立即单播（UDP advertise 变化、
+     MESH leg 状态变化已有 TriggerGossip 触发点，改触 Signal）；
+   - 接收：handleFrame 分派 0x1C → 同一解析路径喂 FSM（leg.onPeerGossip /
+     meshLeg.OnPeerGossip / stripe.onPeerLaneGossip 换事件源不改语义）；
+   - 混跑门控：对端 capability `link-signal` 达成后 FSM 只认 Signal 帧；
+     gossip 内嵌信令字段保留发送（老节点），新-新之间停止消费；
+   - GossipInfo 内嵌信令字段标记 deprecated（全网 v12 后删除）。
 1. **bump 策略**：buildOwnLSA 后用 lsaContentEqual 对比上一版本，内容未变不
    bump、不写 bbolt；Topology 增加 `changedLSAs()` 供 UPDATE 路径取增量。
-2. **gossipWorker 重构**：15s tick 拆为三件事——(a) pruneStaleLSAs、
-   (b) per-link 信令兜底帧（小：仅 own LSA 框架+信令字段+Digests，不含全表）、
-   (c) 全量兜底帧按独立周期（默认 60s，配置项 `gossip-interval`）。
-   内容变化的 LSA 立即单播（事件驱动，不等兜底）。
+2. **gossipWorker 重构**：15s tick 拆为——(a) pruneStaleLSAs、(b) LSDB 兜底
+   全量帧按独立周期（默认 60s，配置项 `gossip-interval`）、(c) 信令帧独立
+   15s 节奏（Signal 帧）。内容变化的 LSA 立即单播（事件驱动，不等兜底）。
 3. **质量出 LSA**：GossipLink 发送侧不再填质量字段（wire 字段保留做接收兼容，
    老节点照收）；lsaContentEqual 不变；远端拓扑图展示降级为"结构可见、质量
    ——"（或二期 telemetry LSA）。
@@ -91,17 +117,17 @@ GossipInfo 单载体**保留**（含 per-link 信令内嵌——零握手设计�
   升级后恢复。
 - **TTL 联动是硬约束**：不联动则降频即误杀 LSA；实现上 TTL 取
   `max(45s, 3×interval)`。
-- **FSM 风险最低化**：per-link 字段契约一字不动，只调兜底周期——FSM 的
-  "缺失=撤销"语义在 60s 间隔下退避窗口需复核（udp_leg 的回流超时 > 60s 才安全），
-  必要时兜底帧保活信令部分维持 15s、仅 LSDB 部分降频（帧分离方案备选）。
+- **FSM 风险**：由 LINK-SIGNAL 拆帧（§4.0，先行切片）解除——信令节奏与
+  LSDB 周期解耦后，FSM 语义与退避窗口完全不受洪泛降频影响。
 - **验证口径**：帧字节数观测（每帧长度日志/debug 指标）前后对比。
 
 ## 6 实施切片与单测
 
 | 切片 | 内容 | 单测 |
 |---|---|---|
+| G0 | LINK-SIGNAL 拆帧：FrameLinkSignal 0x1C + 发送/接收/混跑门控 + R1/§3.2/§3.3 契约转移 | 信令帧喂 FSM 语义等价；capability 门控；漏注入根除（新构建路径零信令字段） |
 | G1 | bump 改内容驱动 + changedLSAs + TTL 解耦（180s）+ 兜底周期配置化 | 内容不变不 bump/不写库；TTL 联动；周期配置 |
-| G2 | gossipWorker 拆分：增量 UPDATE 事件驱动 + 信令兜底帧 + 全量兜底帧 | 增量只含变化 LSA；信令帧不含全表；事件立即单播 |
+| G2 | gossipWorker 拆分：增量 UPDATE 事件驱动 + 全量兜底帧 + 信令帧独立节奏 | 增量只含变化 LSA；兜底帧不含信令；事件立即单播 |
 | G3 | 质量出 LSA（发送剔除 + 接收兼容 + 远端展示降级） | 发送 LSA 无质量字段；老格式质量照收 |
 | G4 | 验签/证书解析缓存 | 同版本只验一次；缓存命中路径 |
 | G5 | Cert/Roster 节流 + 协议版本 12 + 混跑验收（帧字节观测前后对比） | 节流语义；v11 对端兼容矩阵 |

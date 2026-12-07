@@ -190,6 +190,20 @@
   （16:52-18:31 多次）；11/07 的 104 次失败同期也是 UDP 腿调整期。
 
 ## 全网性确认与 fork 回归嫌疑（ylaio OS SSH 取证）
+## 观测方法修正（重要）
+
+- 此前的"deskzq x18 暴涨"采样**有缺陷**：正则匹配整个 /api/mesh 响应里的
+  nodeId 字符串出现次数——topology 的 per-peer Claims 视图、peers 数组、多链路
+  LSA 的 neighbors 都会重复出现同一 nodeId——**字符串计数 ≠ 泄漏条目数**。
+- mb 的 mesh 层 register/unregister **125/126 平衡**（qgw 91/92、qg 32/32、
+  ylaio/ylaig 1/1）——**mesh topology.peers 不泄漏**。
+- mb 视角的"T[deskll] 消失 2 秒恢复"仍是真实的（bestPaths 快照 diff 可靠），
+  但**振荡的层别需要用结构化口径重测**：GetPeers 的 LinkKey 去重条目数 +
+  bestPaths，而非字符串计数。
+- 与 invalid state 的关系重新评估：invalid state（TCP-SYN-SEND 失败）有独立
+  日志且持续存在（qg v0.8.6 也刷），与拓扑快照抖动可能是**两个并发问题**或
+  同因不同症——需分层取证。
+
 
 - ylaio（OS SSH aiops 通道）同样刷 invalid state（18:39-18:41 持续），且**双向**：
   ylaio→ms10 控制台（出站）、ms9/ms10→ylaio 控制台的入站转发。至此 vm/qg/

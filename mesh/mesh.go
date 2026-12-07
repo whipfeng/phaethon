@@ -2926,13 +2926,16 @@ func (m *MeshManager) gossipWorker() {
 			// Expire LSAs whose origin stopped refreshing. This is what
 			// converges a partitioned island to zero: no relay can keep an
 			// advertisement alive past LSATTL once its origin is gone.
-			// TTL 与兜底周期联动（gossip v2 G1：TTL = max(45s, 3×interval)）。
+			// TTL 与兜底周期联动（gossip v2 G1：TTL = max(45s, 4×interval)）。
 			ttl := m.lsaTTL()
 			if m.topology.pruneStaleLSAs(ttl) {
 				m.recomputeRoutes()
 				db.BumpRuntimeVersion("mesh")
 				util.LogModuleInfo("mesh", "[MESH] expired stale LSAs (ttl=%s)", ttl)
 			}
+			// peers 条目泄漏周期兜底（G2 修订：RegisterPeer 只在建链时触发，
+			// 注册风暴残留条目会冻结——必须周期清理）。
+			m.topology.PruneExcessPeerEntries()
 			// per-link 信令帧（独立节奏，FSM 宣告；与 LSDB 解耦）。
 			m.sendLinkSignals()
 		case <-fullTicker.C:

@@ -3098,7 +3098,7 @@ func (m *MeshManager) floodLSDB() {
 			continue
 		}
 		if debug {
-			util.LogModuleDebug("mesh", "[GOSSIP-OUT] to=%s claims=%s", peerID, summarizeGossipClaims(claims))
+			util.LogModuleDebug("mesh", "[GOSSIP-OUT] to=%s claims=%s bytes=%d", peerID, summarizeGossipClaims(claims), len(data))
 		} else {
 			util.LogModuleDebug("mesh", "[MESH] sending gossip to %s: claimedSubnets=%d", peerID, len(claims))
 		}
@@ -3130,6 +3130,8 @@ func (m *MeshManager) sendLinkSignals() {
 			Gauge:     gauge,
 		}
 		if data, err := json.Marshal(signal); err == nil {
+			util.LogModuleDebug("mesh", "[SIGNAL-OUT] to=%s bytes=%d udp=%v mesh=%v legMtu=%d",
+				peer.NodeID(), len(data), signal.UDP, signal.Mesh, signal.LegMTU)
 			peer.Sender.SendLinkSignal(data)
 		}
 	}

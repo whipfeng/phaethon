@@ -1,0 +1,52 @@
+# vm 间歇性卡死：gvisor 出站 TCP SYN 被拒（ErrInvalidEndpointState）——2026-12-07
+
+状态：根因定位完成，修复未开始（fork 层）。本文为交接留痕。
+
+## 现象
+
+- v0.8.7 升级激活（14:26）后，用户访问 `https://vm.phn` 及跨节点控制台报告"间歇性卡死"。
+- 本机探测（443 内建直通）**未复现**：首页 123 样本 71-139ms；`/api/mesh` 高频 256 样本 254-363ms 零慢零错；仅升级后 2 分钟首个请求 6.2s（一次性冷启动）。
+- vm 日志出现高频 `[ERROR] [gvisor] [TCP-SYN-SEND] failed: remote=<节点fakeIP/控制台>:443 local=<vm GIP>:<port> err=endpoint is in invalid state`——升级后 862 次（15/16 点），且**持续发生**（16:06 仍在刷）。
+
+## 时间线与分布（按天统计，851MB 日志）
+
+- 11/07：104 次（fakeIP promiscuous 改造期）
+- 11/09、11/10、11/15：各 1 次
+- 12/07：862 次（15:46 起持续），全部在升级激活之后
+
+结论：**状态触发型**——LinkNIC/route 状态重建的特定窗口下发生，非恒定 bug。11/07 与 12/07 两次爆发的共同因子是"route 状态重建日"。
+
+## 证据链
+
+1. 失败连接的目标 = 远端节点 fakeIP/控制台地址:443（具体地址：各节点 fakeIP 与
+   `<subnet>.9` 控制台地址，见 AGENTS 占位符表——涉及 qg/ylaio/deskzq 控制台与
+   fakeIP、gg 控制台等）；源 = vm GIP（`<IP_VM_GIP>`，AGENTS 占位符表）临时端口。
+2. 机制（与 `mesh/dns_resolve_invalid_state_test.go` 注释复现的 QG 生产错误同类）：普通 socket 经 RouteSelector 命中 **LinkNIC egress 分支**时，fork `findRouteInner` 构造 route 用 `addressEndpoint=nil`（LinkNIC 无绑定地址）→ `route.go isValidForOutgoing`（localAddressEndpoint==nil）拒绝 → `ErrInvalidEndpointState`。
+3. "间歇性"：只有命中 LinkNIC 分支的流量失败；命中直连代理分支的走通。
+4. 14:31:35 goroutine dump（进程启动后 5 分钟整触发）：无死锁、无锁竞争堆积——406 个等待 goroutine 全为常驻 worker（meshInboundLoop/cleanupLoop/VersionNotifier/SSH keepalive/relayUDP）正常 select 等待。
+5. 与 gossip v2 无关：LSDB/信令/对账正常（拓扑收敛、中转路径正确）；升级只是"重启+route 状态重建"的触发器。
+
+## 修复方向（fork 层）
+
+- `findRouteInner`/TCP endpoint SYN 发送路径：LinkNIC/无绑定地址场景需构造带有效 addressEndpoint 的 route（raw endpoint 或 bound-address 语义，参照当年 UDP DNS 修复方向）。
+- 需回答回归窗口问题：11/07 与 12/07 的触发条件（route 状态重建时机），修复应让该分支不依赖窗口。
+- 验证：修复后 vm 日志 TCP-SYN-SEND 失败归零；`.phn` 域名访问（fakeIP）稳定。
+
+## 现网状态（发布 v0.8.7，tag v0.8.7）
+
+- **已升级**：vm、qgw、mb、qg、ylaio、jf、ms9、ms10（pin=succeeded）；
+- **deskll/deskzq**：已 pulled，activate 波次 pending（批任务 op-20261207-074645-37e0a92a 推进中/待复查）；
+- **拉取失败 4 节点**：
+  - deskw、ylaig：建任务 401 unauthorized——协调器缺这两节点的 peer token（需配 token 后重试 pull）；
+  - gg、ylnas：console 超时不可达（网络恢复后重试）；
+- 混跑验证：v0.8.7 节点与 9 个老节点共存拓扑收敛、中转路径正确、budget 正确（1189/1400）；Signal 帧被老节点忽略无害（default 分支）。
+
+## 发布前修复的关键 bug
+
+- `DeclaredCapability`（p2p）：`SupportsCapability` 对空 capabilities 的老 build 返回 unrestricted，导致新节点丢弃老节点内嵌信令、拒绝其无签名 LSA（f46d6452）。
+
+## 其他遗留
+
+- 身份签发未做（全网 optional 无身份运行；补签发可渐进，落盘后需重启生效；全部就位后切 required）。
+- 打 tag 纪律：未经用户允许不打 tag（v0.8.7 为发布所需）。
+- 观测脚本：dist/probe-vm443.ps1、probe-vmauth.ps1、probe-vmhf.ps1；GOSSIP-OUT/SIGNAL-OUT bytes 字段（mesh debug 级）。

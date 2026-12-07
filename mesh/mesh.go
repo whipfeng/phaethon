@@ -650,6 +650,13 @@ func (m *MeshManager) SetDataDir(dataDir string) {
 	m.dataDir = dataDir
 }
 
+// SetIdentityRequired 设置 required 模式（设计 §10 步三）：无签名/无法验签的
+// 拓扑 LSA 一律拒绝。admin 配置切换可热生效。
+func (m *MeshManager) SetIdentityRequired(required bool) {
+	m.topology.SetIdentityRequired(required)
+	util.LogModuleInfo("mesh", "identity mode: %s", map[bool]string{true: "required", false: "optional"}[required])
+}
+
 // checkSubnetConflict checks if our subnet conflicts with any claimed subnet.
 // If our nodeId is numerically smaller, we need to re-select.
 // Returns true if we re-selected.

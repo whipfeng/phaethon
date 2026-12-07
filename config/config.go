@@ -1604,19 +1604,37 @@ func (k *MeshTCPKeepalive) GetCount() int {
 
 // MeshConfig holds mesh overlay network settings.
 type MeshConfig struct {
+	// NodeID 已废弃（docs/plans/mesh-node-identity-pki-design.md D3）：
+	// nodeID 唯一来源是身份证书 CN（identity/）。字段仅为 optional 混跑期
+	// 回落与首次向导保留；身份部署后运行时忽略残留值并告警，改名走换证流程。
 	NodeID               string                   `yaml:"node-id,omitempty" json:"node-id,omitempty"`
-	Network              string                   `yaml:"network,omitempty" json:"network,omitempty"`                               // Overall mesh network (e.g., "100.0.0.0/8"), default "100.0.0.0/8"
-	Subnet               string                   `yaml:"subnet,omitempty" json:"subnet,omitempty"`                                 // This node's subnet (e.g., "100.0.0.0/16")
-	DomainSuffixes       []string                 `yaml:"domain-suffixes,omitempty" json:"domain-suffixes,omitempty"`               // Advertised domain suffixes (dynamic, via gossip)
-	Advertise            []string                 `yaml:"advertise,omitempty" json:"advertise,omitempty"`                           // Advertised IP CIDRs (dynamic, via gossip)
-	AdvertiseIDs         []uint64                 `yaml:"advertise-ids,omitempty" json:"advertise-ids,omitempty"`                   // Stable admin IDs for Advertise (local only)
-	DomainSuffixIDs      []uint64                 `yaml:"domain-suffix-ids,omitempty" json:"domain-suffix-ids,omitempty"`           // Stable admin IDs for DomainSuffixes (local only)
-	NextMeshEntryID      uint64                   `yaml:"next-mesh-entry-id,omitempty" json:"next-mesh-entry-id,omitempty"`         // Monotonic ID allocator
-	StaticRoutes         []MeshStaticRoute        `yaml:"static-routes,omitempty" json:"static-routes,omitempty"`                   // Static IPIP routes by IP CIDR
+	IdentityMode         string                   `yaml:"identity-mode,omitempty" json:"identity-mode,omitempty"` // optional（缺省）| required
+	Network              string                   `yaml:"network,omitempty" json:"network,omitempty"`                             // Overall mesh network (e.g., "100.0.0.0/8"), default "100.0.0.0/8"
+	Subnet               string                   `yaml:"subnet,omitempty" json:"subnet,omitempty"`                               // This node's subnet (e.g., "100.0.0.0/16")
+	DomainSuffixes       []string                 `yaml:"domain-suffixes,omitempty" json:"domain-suffixes,omitempty"`             // Advertised domain suffixes (dynamic, via gossip)
+	Advertise            []string                 `yaml:"advertise,omitempty" json:"advertise,omitempty"`                         // Advertised IP CIDRs (dynamic, via gossip)
+	AdvertiseIDs         []uint64                 `yaml:"advertise-ids,omitempty" json:"advertise-ids,omitempty"`                 // Stable admin IDs for Advertise (local only)
+	DomainSuffixIDs      []uint64                 `yaml:"domain-suffix-ids,omitempty" json:"domain-suffix-ids,omitempty"`         // Stable admin IDs for DomainSuffixes (local only)
+	NextMeshEntryID      uint64                   `yaml:"next-mesh-entry-id,omitempty" json:"next-mesh-entry-id,omitempty"`       // Monotonic ID allocator
+	StaticRoutes         []MeshStaticRoute        `yaml:"static-routes,omitempty" json:"static-routes,omitempty"`                 // Static IPIP routes by IP CIDR
 	StaticDomainSuffixes []MeshStaticDomainSuffix `yaml:"static-domain-suffixes,omitempty" json:"static-domain-suffixes,omitempty"` // Static IPIP routes by domain suffix
 	TCPKeepalive         *MeshTCPKeepalive        `yaml:"tcp-keepalive,omitempty" json:"tcp-keepalive,omitempty"`                   // TCP keepalive settings
 	ForwardingTrace      bool                     `yaml:"forwarding-trace,omitempty" json:"forwarding-trace,omitempty"`             // Cross-layer forwarding diagnostics
 	HTunnel              *HTunnelConfig           `yaml:"htunnel,omitempty" json:"htunnel,omitempty"`                               // h_tunnel mesh channel tuning (nil = defaults)
+}
+
+// 身份强制模式（设计 §10 混跑三步走）。
+const (
+	IdentityModeOptional = "optional" // 混跑：可验者验之，不可验者明示（unverified）
+	IdentityModeRequired = "required" // 强制：无身份拒绝入网，无签名 LSA 不进路由表
+)
+
+// GetIdentityMode 归一化身份模式；未知值按 optional 处理。
+func (m *MeshConfig) GetIdentityMode() string {
+	if m != nil && m.IdentityMode == IdentityModeRequired {
+		return IdentityModeRequired
+	}
+	return IdentityModeOptional
 }
 
 var activeHTunnel atomic.Pointer[HTunnelConfig]

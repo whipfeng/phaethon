@@ -313,6 +313,11 @@ func run(prev *activeResources) (*activeResources, error) {
 			}
 		}
 
+		// 身份强制模式门禁（设计 §10 步三）：required 且身份未部署 → 拒绝入网。
+		if meshConfig.GetIdentityMode() == config.IdentityModeRequired && identity.Current() == nil {
+			return nil, fmt.Errorf("identity-mode=required 但 identity/ 未部署：拒绝入网（先由部署机签发并推送节点身份）")
+		}
+
 		// nodeID 唯一来源是身份证书 CN（docs/plans/mesh-node-identity-pki-design.md §5）。
 		// 身份未部署（optional 混跑期）时回落旧流程：config / 向导生成。
 		meshConfigDirty := false
@@ -364,6 +369,8 @@ func run(prev *activeResources) (*activeResources, error) {
 		mesh.SetForwardingTrace(meshConfig.ForwardingTrace)
 		util.LogModuleDebug("system", "[MESH-DEBUG] ForwardingTrace config=%v enabled=%v", meshConfig.ForwardingTrace, mesh.ForwardingTraceEnabled())
 		meshMgr.SetDataDir(dataDir)
+		// 身份模式接线（设计 §10）：required 切换未验签 LSA 门控，可由 admin 热改。
+		meshMgr.SetIdentityRequired(meshConfig.GetIdentityMode() == config.IdentityModeRequired)
 		meshMgr.SetTCPKeepalive(meshConfig.TCPKeepalive)
 		config.SetHTunnel(meshConfig.HTunnel)
 

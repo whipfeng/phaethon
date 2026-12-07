@@ -214,3 +214,36 @@ func TestUpdateGossipRejectsUnsignedWhenBothCapable(t *testing.T) {
 		t.Fatal("verified LSA must not be marked Unverified")
 	}
 }
+
+// TestRequiredModeRejectsUnsignedAlways：required 模式（设计 §10 步三）下
+// 未验签 LSA 无条件拒绝——即使对端是旧版本节点。
+func TestRequiredModeRejectsUnsignedAlways(t *testing.T) {
+	caKey, caDER, _, caPool := testCA(t)
+	id := newTestIdentity(t, "self", caKey, caDER, caPool)
+	identity.SetCurrent(id)
+	t.Cleanup(func() { identity.SetCurrent(nil) })
+
+	topo := NewTopology("self")
+	topo.SetIdentityRequired(true)
+	sender := &fakePeerSender{} // legacy：不声明 identity 能力
+	topo.RegisterPeer(sender)
+
+	unsigned := GossipClaimedSubnet{
+		Subnet:  "203.0.113.0/16",
+		NodeID:  "legacy",
+		Version: 1,
+		Hop:     0,
+	}
+	if accepted, _ := topo.UpdateGossip(sender, GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{unsigned}}); accepted {
+		t.Fatal("required mode must reject unsigned LSA even from legacy peer")
+	}
+	if topo.GetLSA("legacy") != nil {
+		t.Fatal("rejected LSA must not enter LSDB")
+	}
+
+	// optional 切回：同样的 LSA 被接受（热切换语义）。
+	topo.SetIdentityRequired(false)
+	if accepted, _ := topo.UpdateGossip(sender, GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{unsigned}}); !accepted {
+		t.Fatal("optional mode should accept legacy LSA")
+	}
+}

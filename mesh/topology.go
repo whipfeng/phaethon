@@ -361,6 +361,9 @@ type Topology struct {
 	certTable map[string]*x509.Certificate
 	// unverifiedWarned 记录已告警过的"接受未验签 LSA"来源，避免 15s 周期刷屏。
 	unverifiedWarned map[string]bool
+	// identityRequired：required 模式（设计 §10 步三）——无签名/无法验签的
+	// 拓扑 LSA 一律拒绝，不再有 optional 的"接受+标记"通道。
+	identityRequired bool
 }
 
 // NewTopology creates an empty topology owned by selfID.
@@ -436,6 +439,14 @@ func (t *Topology) PeerCert(nodeID string) *x509.Certificate {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.certTable[nodeID]
+}
+
+// SetIdentityRequired 设置 required 模式（设计 §10 步三）：无签名/无法验签的
+// 拓扑 LSA 一律拒绝，不再有 optional 的"接受+标记"通道。
+func (t *Topology) SetIdentityRequired(required bool) {
+	t.mu.Lock()
+	t.identityRequired = required
+	t.mu.Unlock()
 }
 
 // UnverifiedOrigins 返回当前 LSDB 中未验签 LSA 的 origin 列表（观测口径，
@@ -795,8 +806,13 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 		}
 		bothCapable := sender.SupportsIdentity() && identity.Current() != nil
 		if !verified {
+			// required 模式（设计 §10 步三）：无条件拒绝未验签 LSA。
+			if t.identityRequired {
+				util.LogModuleWarn("mesh", "LSA from %s rejected: unsigned/unverifiable（required 模式）", cs.NodeID)
+				continue
+			}
 			if bothCapable {
-				util.LogModuleWarn("mesh", "LSA from %s (both identity-capable) rejected: unsigned/unverifiable（强制验签语义）", cs.NodeID)
+				util.LogModuleWarn("mesh", "LSA from %s rejected: unsigned/unverifiable（强制验签语义）", cs.NodeID)
 				continue
 			}
 			if !t.unverifiedWarned[cs.NodeID] {

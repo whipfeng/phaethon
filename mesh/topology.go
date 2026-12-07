@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"phaethon/identity"
 	"phaethon/util"
 )
 
@@ -247,6 +248,10 @@ type GossipInfo struct {
 	// Digests 是发送方 LSDB 摘要（版本向量）：对端据此双向对账——本端更新的
 	// LSA 单播推送，对端更新的经 FrameGossipPull 拉取（设计 §7）。旧节点忽略。
 	Digests []LSADigest `json:"digests,omitempty"`
+
+	// Rosters 是 type=LSATypeRoster 的名单 LSA 负载（CA 签名，设计 §8）。
+	// 与拓扑载荷分字段编码；旧节点忽略未知字段。
+	Rosters []RosterLSA `json:"rosters,omitempty"`
 }
 
 // GossipLaneRx is one lane's cumulative rx bytes in the LaneAck gossip
@@ -311,20 +316,12 @@ func lsaAges(typ uint8) bool {
 	return typ == LSATypeTopology || typ == 0
 }
 
-// RosterEntry 名单条目：nodeID → 证书指纹（SHA-256 hex）。
-type RosterEntry struct {
-	NodeID      string `json:"nodeId"`
-	Fingerprint string `json:"fingerprint"`
-}
-
-// RosterLSA 是 type=LSATypeRoster 的负载：CA 签发的白名单快照（设计 §8）。
-// Version 复用 NodeLSA.Version = epoch（单调递增，防重放旧名单）。
-type RosterLSA struct {
-	Epoch    uint64        `json:"epoch"`
-	Entries  []RosterEntry `json:"entries"`
-	IssuedAt string        `json:"issuedAt,omitempty"`
-	CAsig    []byte        `json:"caSig,omitempty"` // ECDSA over canonical bytes，见 VerifyRoster
-}
+// 名单负载定义在 identity 包（mesh/tools/admin 三处共用，见 identity/roster.go），
+// 这里保留类型别名以维持 mesh 包内既有引用。
+type (
+	RosterEntry = identity.RosterEntry
+	RosterLSA   = identity.RosterLSA
+)
 
 // Topology tracks mesh peers and the flooded link-state database.
 type Topology struct {

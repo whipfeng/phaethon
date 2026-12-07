@@ -26,7 +26,19 @@
 4. 14:31:35 goroutine dump（进程启动后 5 分钟整触发）：无死锁、无锁竞争堆积——406 个等待 goroutine 全为常驻 worker（meshInboundLoop/cleanupLoop/VersionNotifier/SSH keepalive/relayUDP）正常 select 等待。
 5. 与 gossip v2 无关：LSDB/信令/对账正常（拓扑收敛、中转路径正确）；升级只是"重启+route 状态重建"的触发器。
 
-## 修复方向（fork 层）
+## 追加发现（同日后续观测）
+
+- 失败有两种形态：出站（local=<vm GIP>:临时端口，我方轮询触发）与**入站**
+  （local=<vm fakeIP>:443，remote=qg GIP/VIP:临时端口）。
+- **入站形态首次出现 15:47**——qg 激活重启（15:46）之后，持续至 16:16 仍在刷
+  （tail-400 全为此形态）。qg 视角：qg 上的访问 vm 控制台的流量经转发到达
+  vm netstack 后 SYN 被拒 → qg 侧看到 vm 控制台卡死。**与 qg 升级重启强相关**。
+- 待定位：fork 中 `[TCP-SYN-SEND]` 日志点（确认 accept 转发路径为何走到主动
+  SYN 发送）与触发条件（为何 qg 升级后才出现）。qg 侧日志取证（内建 SSH 或
+  qg admin /api/logs）待做。
+- 现象与用户报告吻合：qg 上访问 vm 控制台间歇卡死。
+
+
 
 - `findRouteInner`/TCP endpoint SYN 发送路径：LinkNIC/无绑定地址场景需构造带有效 addressEndpoint 的 route（raw endpoint 或 bound-address 语义，参照当年 UDP DNS 修复方向）。
 - 需回答回归窗口问题：11/07 与 12/07 的触发条件（route 状态重建时机），修复应让该分支不依赖窗口。

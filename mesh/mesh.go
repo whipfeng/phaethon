@@ -2905,29 +2905,43 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 
 // gossipWorker processes non-critical events that can be dropped if the queue is full.
 // These events read topology but don't modify it (except for broadcasting).
+//
+// gossip v2 G2 节奏拆分：信令帧 15s 独立节奏（FSM 宣告），LSDB 兜底全量按
+// gossipIntervalSeconds（缺省 60s，可配置）；prune 用联动 TTL（3×周期）。
 func (m *MeshManager) gossipWorker() {
-	ticker := time.NewTicker(15 * time.Second)
-	defer ticker.Stop()
+	signalTicker := time.NewTicker(15 * time.Second)
+	defer signalTicker.Stop()
+	interval := time.Duration(m.gossipIntervalSeconds) * time.Second
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	fullTicker := time.NewTicker(interval)
+	defer fullTicker.Stop()
 
 	for {
 		select {
 		case <-m.closeCh:
 			return
-		case <-ticker.C:
+		case <-signalTicker.C:
 			// Expire LSAs whose origin stopped refreshing. This is what
 			// converges a partitioned island to zero: no relay can keep an
 			// advertisement alive past LSATTL once its origin is gone.
 			// TTL 与兜底周期联动（gossip v2 G1：TTL = max(45s, 3×interval)）。
-			if m.topology.pruneStaleLSAs(m.lsaTTL()) {
+			ttl := m.lsaTTL()
+			if m.topology.pruneStaleLSAs(ttl) {
 				m.recomputeRoutes()
 				db.BumpRuntimeVersion("mesh")
-				util.LogModuleInfo("mesh", "[MESH] expired stale LSAs (ttl=%s)", LSATTL)
+				util.LogModuleInfo("mesh", "[MESH] expired stale LSAs (ttl=%s)", ttl)
 			}
-			m.broadcastGossip()
+			// per-link 信令帧（独立节奏，FSM 宣告；与 LSDB 解耦）。
+			m.sendLinkSignals()
+		case <-fullTicker.C:
+			m.floodLSDB()
 		case ev := <-m.normalCh:
 			switch ev.kind {
 			case gossipBroadcast:
-				m.broadcastGossip()
+				m.floodLSDB()
+				m.sendLinkSignals()
 			case configUpdate:
 				m.recomputeRoutes()
 				m.broadcastGossip()
@@ -2982,14 +2996,22 @@ type meshEvent struct {
 }
 
 func (m *MeshManager) broadcastGossip() {
+	m.floodLSDB()
+	m.sendLinkSignals()
+}
+
+// floodLSDB LSDB 洪泛（gossip v2 G2）：拓扑 LSA（own + 全表，split horizon）
+// + Digests + Rosters + Cert。per-link 信令已拆至 sendLinkSignals（G0）。
+// 触发：事件（TriggerGossip）+ 兜底周期（gossipWorker，缺省 60s 可配置）。
+func (m *MeshManager) floodLSDB() {
 	if m.p2p == nil {
-		util.LogModuleDebug("mesh", "[MESH] broadcastGossip: p2p is nil")
+		util.LogModuleDebug("mesh", "[MESH] floodLSDB: p2p is nil")
 		return
 	}
 	// Use snapshot for lock-free reads (design: gossipWorker reads from snapshot)
 	allPeers := m.getTopologySnapshot()
 	if len(allPeers) == 0 {
-		util.LogModuleDebug("mesh", "[MESH] broadcastGossip: no peers")
+		util.LogModuleDebug("mesh", "[MESH] floodLSDB: no peers")
 		return
 	}
 
@@ -3071,23 +3093,6 @@ func (m *MeshManager) broadcastGossip() {
 		// MESH 数据腿能力位同契约注入（htunnel §3.3）：缺省即"不宣告"，
 		// 会把对端腿 FSM 每个 gossip 周期打回 backoff，永远无法激活。
 		info.Mesh = peer.Sender.MeshCapable()
-		// LINK-SIGNAL 帧（gossip v2 拆帧）：per-link 信令子集 O(1) 直发，
-		// 与 LSDB 洪泛解耦；LegMTU 直声明替代 LSA 扫描。混跑期 gossip 内嵌
-		// 信令字段保留发送（老节点消费；新节点经 capability 门控跳过）。
-		signal := GossipInfo{
-			UDP:       info.UDP,
-			UDPPort:   info.UDPPort,
-			Mesh:      info.Mesh,
-			Lack:      info.Lack,
-			WantTx:    info.WantTx,
-			WantGauge: info.WantGauge,
-			LaneRx:    info.LaneRx,
-			Gauge:     info.Gauge,
-			LegMTU:    peer.Sender.GetLegMTU(),
-		}
-		if signalData, err := json.Marshal(signal); err == nil {
-			peer.Sender.SendLinkSignal(signalData)
-		}
 		data, err := json.Marshal(info)
 		if err != nil {
 			continue
@@ -3098,6 +3103,35 @@ func (m *MeshManager) broadcastGossip() {
 			util.LogModuleDebug("mesh", "[MESH] sending gossip to %s: claimedSubnets=%d", peerID, len(claims))
 		}
 		peer.Sender.SendGossip(data)
+	}
+}
+
+// sendLinkSignals per-link 信令帧广播（gossip v2 G0/G2）：对每个邻居直发
+// FrameLinkSignal（信令子集 + LegMTU 直声明），与 LSDB 洪泛节奏解耦。
+func (m *MeshManager) sendLinkSignals() {
+	if m.p2p == nil {
+		return
+	}
+	for _, peer := range m.getTopologySnapshot() {
+		if peer.Sender == nil {
+			continue
+		}
+		udp, udpPort := peer.Sender.GossipFields()
+		lack, wantTx, wantGauge, laneRx, gauge := peer.Sender.LaneAckFields()
+		signal := GossipInfo{
+			UDP:       udp,
+			UDPPort:   udpPort,
+			Mesh:      peer.Sender.MeshCapable(),
+			LegMTU:    peer.Sender.GetLegMTU(),
+			Lack:      lack,
+			WantTx:    wantTx,
+			WantGauge: wantGauge,
+			LaneRx:    laneRx,
+			Gauge:     gauge,
+		}
+		if data, err := json.Marshal(signal); err == nil {
+			peer.Sender.SendLinkSignal(data)
+		}
 	}
 }
 
@@ -3122,19 +3156,12 @@ func (m *MeshManager) buildOwnLSA(allPeers []*PeerInfo, advertise, domainSuffixe
 			LocalSeq:     localSeq,
 			RemoteSeq:    peer.Sender.GetRemoteSeq(),
 			FriendlyName: peer.Sender.GetFriendlyName(), // empty for passive peers
-			LegMTU:       peer.Sender.GetLegMTU(),
+			LegMTU:       peer.Sender.GetLegMTU(),       // 声明值：老节点兼容消费保留
 		}
-		if m.qualityTracker != nil {
-			quality := m.qualityTracker.Get(nodeID, localSeq)
-			avgRTT, lossRate, jitter := quality.Stats()
-			link.SRTT = float64(avgRTT) / float64(time.Millisecond)
-			link.LossRate = lossRate
-			link.Jitter = jitter
-			link.DropRate, link.SojournMs = quality.EgressStats()
-			if r, ok := quality.RetransRate(); ok {
-				link.RetransRate = r
-			}
-		}
+		// gossip v2 G3：链路质量（SRTT/loss/jitter/dropRate/sojournMs/retransRate）
+		// 移出 LSA——它们每 ping 周期变化且不影响路由决策（lsaContentEqual 本就
+		// 忽略），此前占洪泛体量大头；本机质量走 qualityTracker，远端展示二期
+		// 走按需拉取。LegMTU 是声明值非观测值，保留。
 		neighborMap[nodeID].Links = append(neighborMap[nodeID].Links, link)
 	}
 	neighbors := make([]GossipNeighbor, 0, len(neighborMap))

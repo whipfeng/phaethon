@@ -371,6 +371,8 @@ func run(prev *activeResources) (*activeResources, error) {
 		meshMgr.SetDataDir(dataDir)
 		// 身份模式接线（设计 §10）：required 切换未验签 LSA 门控，可由 admin 热改。
 		meshMgr.SetIdentityRequired(meshConfig.GetIdentityMode() == config.IdentityModeRequired)
+		// gossip v2 G2：LSDB 兜底周期接线（TTL 由 lsaTTL() 联动）。
+		meshMgr.SetGossipInterval(meshConfig.GetGossipInterval())
 		meshMgr.SetTCPKeepalive(meshConfig.TCPKeepalive)
 		config.SetHTunnel(meshConfig.HTunnel)
 

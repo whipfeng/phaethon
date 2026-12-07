@@ -110,7 +110,24 @@
   创建未注销。下一会话：mb 侧日志（register/unregister 计数对比）+
   CreateLinkNIC/UnregisterPeer 配对审计。
 
-## 泄漏兜底修复验证（mb v0.8.7+1，18:06-18:09）✅
+## invalid state 代码位置定位（fork route.go:546）
+
+- 失败点：`Route.WritePacket → isValidForOutgoing`（route.go:512-542）三条件：
+  ① `!outgoingNIC.Enabled()`——egress NIC 被禁用/删除；
+  ② `localAddressEndpoint == nil || !localAddressNIC.isValidForOutgoing(...)`；
+  ③ 跨 NIC（TUN 源 → LinkNIC 出）forwarding 未启用（有 hasAddress 豁免）。
+- fork 已有缓存自愈（stack.go:759 patch #14：EgressNIC 失效时重跑一次
+  RouteSelector）——**自愈重跑的是主仓 SelectRoute 闭包：若主仓侧返回的仍是
+  已删除的 LinkNIC ID（主仓 LinkNIC 注册表/fakeIP 会话未清理），自愈无效**。
+- 下一会话定位顺序：
+  1. 主仓 `selectRouteFunc`（netstack.go:220）的 LinkNIC 查询源是否含已删除
+     的 LinkNIC（DeleteLinkNIC 后注册表清理审计）；
+  2. `decisionForSelector` 缓存（5min TTL）与自愈交互；
+  3. 失败条件逐条打点（条件 1/2/3 各计数）区分触发条件；
+  4. 修复方向：MeshEgress 分支的 makeRoute 传有效 endpoint（raw endpoint），
+     或主仓 LinkNIC 查询过滤已删除 NIC + DeleteLinkNIC 时清 route 决策缓存。
+
+
 
 - **已升级**：vm、qgw、mb、qg、ylaio、jf、ms9、ms10（pin=succeeded）；
 - **deskll/deskzq**：已 pulled，activate 波次 pending（批任务 op-20261207-074645-37e0a92a 推进中/待复查）；
@@ -118,8 +135,18 @@
   - deskw、ylaig：建任务 401 unauthorized——协调器缺这两节点的 peer token（需配 token 后重试 pull）；
   - gg、ylnas：console 超时不可达（网络恢复后重试）；
 - 混跑验证：v0.8.7 节点与 9 个老节点共存拓扑收敛、中转路径正确、budget 正确（1189/1400）；Signal 帧被老节点忽略无害（default 分支）。
-- **回滚状态**：qg 已 OS 层回滚 v0.8.6（环境恢复正常）；其余 v0.8.7 节点因
-  activate 防降级拦截暂未回滚（等待 deskll 抖动修复后重新决策）。
+## 泄漏兜底修复验证（mb v0.8.7+1，18:06-18:09）✅
+
+- mb 激活 v0.8.7+1（泄漏兜底版，pin=succeeded）后连续采样：**96 个快照零变化**
+  （修复前每 2-5 秒一次 CHANGED、deskzq 条目 x18 暴涨）。
+- **泄漏兜底修复验证成功**：拓扑振荡止血。RegisterPeer 的 nodeID 条目上限
+  （8 条）为兜底措施，泄漏的确切代码路径（register/unregister 失配）仍需
+  后续审计。
+- vm 同版本运行中（TTL=240s + 泄漏兜底）。
+- mb 部署路径备忘：vm 协调器出站间歇失败（invalid state），重试 4 次内成功；
+  ylaio 协调器缺 mb peer token（401）不可用。
+
+
 
 ## 全网性确认与 fork 回归嫌疑（ylaio OS SSH 取证）
 
@@ -136,18 +163,8 @@
 - 下一会话：fork 审查 0a391cf/18821f1 的 route 构造 diff 与 findRouteInner
   的 LinkNIC/转发分支，定位 addressEndpoint 缺失的确切引入点，修复。
 
-
-
-- mb 激活 v0.8.7+1（泄漏兜底版，pin=succeeded）后连续采样：**96 个快照零变化**
-  （修复前每 2-5 秒一次 CHANGED、deskzq 条目 x18 暴涨）。
-- **泄漏兜底修复验证成功**：拓扑振荡止血。RegisterPeer 的 nodeID 条目上限
-  （8 条）为兜底措施，泄漏的确切代码路径（register/unregister 失配）仍需
-  后续审计。
-- vm 同版本运行中（TTL=240s + 泄漏兜底）。
-- mb 部署路径备忘：vm 协调器出站间歇失败（invalid state），重试 4 次内成功；
-  ylaio 协调器缺 mb peer token（401）不可用。
-
 ## 发布前修复的关键 bug
+
 
 - `DeclaredCapability`（p2p）：`SupportsCapability` 对空 capabilities 的老 build 返回 unrestricted，导致新节点丢弃老节点内嵌信令、拒绝其无签名 LSA（f46d6452）。
 

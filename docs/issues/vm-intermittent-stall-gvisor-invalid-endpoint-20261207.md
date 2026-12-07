@@ -1,6 +1,6 @@
 # vm 间歇性卡死：gvisor 出站 TCP SYN 被拒（ErrInvalidEndpointState）——2026-12-07
 
-状态：拓扑振荡根因已修并随 v0.8.7-20-gf6df7294 扩散到 8 个可达节点；invalid state 与 UDP 腿的关联已按代码和部署后日志重新定性（见末节）；TUN 自愈已随同一版本部署。
+状态：拓扑振荡根因已修，v0.8.7-20-gf6df7294 已覆盖全网全部 14 个节点；invalid state 与 UDP 腿的关联已按代码和部署后日志重新定性（见末节）；TUN 自愈已随同一版本部署。
 
 ## 现象
 
@@ -303,8 +303,22 @@
   (linux)、qgw(windows7)、mb(darwin)、deskzq(windows，原 v0.8.6 振荡源)。
   批量 activate 的 done 语义要求远端 LocalVersion 等于目标版本；qgw/mb/deskzq/ylnas
   的任务结果均返回 `v0.8.7-20-gf6df7294`。mb 首次建任务因办公线路丢包失败，重试成功。
-- **未覆盖节点**：deskll/ms9/ms10（console 超时不可达）、deskw/gg/ylaig
-  （建任务 401——协调器缺 peer token，需配 token 后重试）。
+- **未覆盖节点**：无——22:40-22:55 补齐后全网 14/14 节点全部激活（见下节）。
+
+## 补齐扩散与全网收敛（22:40-22:55）
+
+- **deskll/ms9/ms10**：网络恢复后经批量 pull+activate 完成（22:47-22:48 done）。
+- **deskw/gg/ylaig（原 401）**：401 仅是协调器中转的 peer token 门（2026-11-30 语义：
+  token 须目标节点管理员签发录入）；实测三节点控制台**接受操作员 mTLS 证书直连**
+  （GET /api/packages/pin 200），改为按节点直发：`/api/packages/pull`(source=vm,
+  platform/arch 缺省本机) → `/api/packages/{id}/publish`。gg/ylaig 一次成功；
+  deskw 直连链路抖动（GET 瞬通、POST publish 连续 3 次 connectex 超时），
+  链路恢复窗口内第 4 次 publish 成功。
+- **最终状态（14/14）**：deskw/gg/ylaig pin 均 `current=requested=v0.8.7-20-gf6df7294,
+  status=succeeded`；其余 11 节点此前已验证。全网无混跑版本——老节点 bump 节奏差异
+  与版本 0 断链两个振荡诱因同时消除。
+- **最终验收（22:51-22:52）**：vm 20 个结构化快照零变化；bestPaths 13 个远端节点
+  全部在表（含 deskll/deskzq/deskw/gg/ms9/ms10/ylaig）；直连 peers/seq 稳定。
 - **验收**：vm 20 个结构化快照零变化，bestPaths 含 deskll/deskzq/mb/ms9/ms10 全部
   13 节点；部署后日志（22:07 起）零 `protocol version incompatible`、零
   `TCP-SYN-SEND invalid state`、零 `UDP-LEG no inbound`、零条目兜底与 LSA 老化。

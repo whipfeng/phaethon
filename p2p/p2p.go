@@ -351,7 +351,7 @@ func (s *peerSender) SendLinkSignal(data []byte) {
 
 // SupportsIdentity 报告对端是否声明 identity 能力（设计 §10 混跑协商）。
 func (s *peerSender) SupportsIdentity() bool {
-	return s.peer.SupportsCapability(mesh.CapabilityIdentity)
+	return s.peer.DeclaredCapability(mesh.CapabilityIdentity)
 }
 
 // GossipFields returns this link's UDP leg negotiation fields (udp/udpPort)
@@ -662,7 +662,11 @@ type Peer struct {
 	negotiatedVersion atomic.Int32
 	// peerCaps is the remote capability set from hello/gossip (D25). Nil means
 	// the peer predates capability advertisement — treated as "no restriction".
-	peerCaps         atomic.Value // map[string]bool
+	peerCaps atomic.Value // map[string]bool
+	// capabilitiesSeen 标记对端显式声明过能力集（老 build 恒空 → false）。
+	// DeclaredCapability（link-signal/identity 门控）依赖它区分"老 build"与
+	// "显式不支持"。
+	capabilitiesSeen atomic.Bool
 	linkNICPtr       atomic.Pointer[mesh.LinkNIC]
 	meshSenderPtr    atomic.Pointer[peerSender]
 	lastSeenNano     atomic.Int64 // UnixNano timestamp of last seen (thread-safe)
@@ -883,6 +887,7 @@ func (p *Peer) recordCapabilities(list []string) {
 	if len(list) == 0 {
 		return
 	}
+	p.capabilitiesSeen.Store(true)
 	set := make(map[string]bool, len(list))
 	for _, c := range list {
 		set[c] = true
@@ -893,10 +898,27 @@ func (p *Peer) recordCapabilities(list []string) {
 // SupportsCapability reports whether the remote peer advertised name. Peers
 // that never advertise (older builds) are treated as supporting it, matching
 // the behaviour before capability negotiation existed.
+// 适用范围：stripe/mtu 等无"缺失即撤销"语义的旧用途。
 func (p *Peer) SupportsCapability(name string) bool {
 	v := p.peerCaps.Load()
 	if v == nil {
 		return true
+	}
+	return v.(map[string]bool)[name]
+}
+
+// DeclaredCapability 显式声明语义（gossip v2 / 身份混跑门控专用）：仅当对端
+// 显式声明过能力集且包含 name 才返回 true。老 build（capabilities 恒空）返回
+// false——与 SupportsCapability 的 unrestricted 语义相反：link-signal/identity
+// 这类"缺失=撤销"的门控必须把老节点识别为"不支持"，否则新节点会丢弃老节点
+// 的内嵌信令、拒绝其无签名 LSA。
+func (p *Peer) DeclaredCapability(name string) bool {
+	if !p.capabilitiesSeen.Load() {
+		return false
+	}
+	v := p.peerCaps.Load()
+	if v == nil {
+		return false
 	}
 	return v.(map[string]bool)[name]
 }
@@ -2627,7 +2649,7 @@ func (m *P2PManager) handleGossip(peer *Peer, payload []byte) {
 	// gossip v2 拆帧：双方声明 link-signal 能力后，信令改由 FrameLinkSignal
 	// 帧承载（consumeLinkSignal，含 LegMTU 直声明）；gossip 内嵌路径保留
 	// v11 语义（ClaimedSubnets 扫描），仅对老节点执行。
-	if peer.SupportsCapability(mesh.CapabilityLinkSignal) {
+	if peer.DeclaredCapability(mesh.CapabilityLinkSignal) {
 		// v12 对端：跳过 gossip 内嵌消费与 LSA 扫描——Signal 帧是唯一信令源
 		// （否则兜底扫描会清掉 Signal 帧声明的 MTU）。
 	} else {
@@ -2717,7 +2739,7 @@ func (m *P2PManager) handleLinkSignal(peer *Peer, payload []byte) {
 		util.LogModuleDebug("p2p", "[P2P] invalid link signal from %s: %v", peer.ID, err)
 		return
 	}
-	if !peer.SupportsCapability(mesh.CapabilityLinkSignal) {
+	if !peer.DeclaredCapability(mesh.CapabilityLinkSignal) {
 		return // 老节点不应发出此帧；防御性丢弃
 	}
 	m.consumeLinkSignal(peer, info)

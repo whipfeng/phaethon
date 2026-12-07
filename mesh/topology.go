@@ -1,6 +1,8 @@
 package mesh
 
 import (
+	"crypto/sha256"
+	"crypto/x509"
 	"fmt"
 	"net"
 	"strings"
@@ -148,6 +150,9 @@ type GossipClaimedSubnet struct {
 	Neighbors []GossipNeighbor `json:"neighbors,omitempty"` // origin's direct neighbors
 	Routes    []string         `json:"routes,omitempty"`    // non-mesh prefixes owned by origin
 	Domains   []string         `json:"domains,omitempty"`   // domain suffixes owned by origin
+	// Sig 是 origin 对本 LSA 的签名（设计 §7）；旧节点不产出，接收方按
+	// 能力协商处理（optional 接受+标记，required 拒绝）。
+	Sig []byte `json:"sig,omitempty"`
 }
 
 // GossipTopologyEdge represents a topology edge in gossip messages.
@@ -252,6 +257,10 @@ type GossipInfo struct {
 	// Rosters 是 type=LSATypeRoster 的名单 LSA 负载（CA 签名，设计 §8）。
 	// 与拓扑载荷分字段编码；旧节点忽略未知字段。
 	Rosters []RosterLSA `json:"rosters,omitempty"`
+
+	// Cert 是发送方的节点证书（DER）：随 gossip 分发，接收方经 CA 链验证 +
+	// CN/名单核对后入证书缓存，供 LSA 验签使用（设计 §7 证书自举）。
+	Cert []byte `json:"cert,omitempty"`
 }
 
 // GossipLaneRx is one lane's cumulative rx bytes in the LaneAck gossip
@@ -281,6 +290,10 @@ type NodeLSA struct {
 
 	// Roster 是 type=LSATypeRoster 的负载：CA 签发的 nodeID→指纹名单。
 	Roster *RosterLSA
+
+	// Sig 是 type=LSATypeTopology 的原始作者签名（设计 §7）：origin 节点私钥
+	// 对 CanonicalTopologyLSA 的 ECDSA 签名；转发者原样搬运。
+	Sig []byte
 
 	// via is the direct peer that delivered this version ("" for our own LSA).
 	// It is used as split horizon: the copy is not sent straight back.
@@ -338,15 +351,83 @@ type Topology struct {
 	// selfID is this node's own ID. An advertisement whose origin is self is
 	// never stored: our own LSA is authoritative and produced on demand.
 	selfID string
+	// certTable 缓存已通过校验的对端节点证书（nodeID → cert），供 LSA 验签。
+	// 准入规则见 SetPeerCert：CA 链 + CN==nodeID + 名单指纹核对（若名单在场）。
+	certTable map[string]*x509.Certificate
 }
 
 // NewTopology creates an empty topology owned by selfID.
 func NewTopology(selfID string) *Topology {
 	return &Topology{
-		lsaTable: make(map[lsaKey]*NodeLSA),
-		lsaFloor: make(map[lsaKey]uint64),
-		selfID:   selfID,
+		lsaTable:  make(map[lsaKey]*NodeLSA),
+		lsaFloor:  make(map[lsaKey]uint64),
+		certTable: make(map[string]*x509.Certificate),
+		selfID:    selfID,
 	}
+}
+
+// SetPeerCert 吸收对端分发的节点证书（设计 §7 证书自举）。准入规则：
+//   - 本节点已部署身份：CA 链必须验证 + CN==nodeID；名单在场时指纹必须命中
+//     （不在白名单的 nodeID 证书拒收——名单是身份的注册边界）；
+//   - 未部署（optional 混跑）：无法验链，接受但告警（untrusted，S7 收敛）。
+//   - 同 nodeID 证书变更（换证）：指纹以名单为准——名单未更新前拒收新证书，
+//     防止"偷换证书绕过白名单"。
+func (t *Topology) SetPeerCert(nodeID string, certDER []byte) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.setPeerCertLocked(nodeID, certDER)
+}
+
+// setPeerCertLocked 是 SetPeerCert 的锁内变体（调用方已持 t.mu 写锁）。
+func (t *Topology) setPeerCertLocked(nodeID string, certDER []byte) error {
+	if nodeID == "" || len(certDER) == 0 {
+		return fmt.Errorf("cert: nodeID/der empty")
+	}
+	cert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return fmt.Errorf("cert parse: %w", err)
+	}
+	if cert.Subject.CommonName != nodeID {
+		return fmt.Errorf("cert CN %q != node %q", cert.Subject.CommonName, nodeID)
+	}
+	id := identity.Current()
+	rosterLSA := t.lsaTable[lsaKey{typ: LSATypeRoster, origin: RosterOrigin}]
+	if id == nil {
+		util.LogModuleWarn("mesh", "peer cert %s accepted UNVERIFIED (identity/ 未部署, optional 混跑期)", nodeID)
+		t.certTable[nodeID] = cert
+		return nil
+	}
+	if _, err := cert.Verify(x509.VerifyOptions{Roots: id.CACertPool}); err != nil {
+		return fmt.Errorf("cert chain: %w", err)
+	}
+	// 名单在场 → nodeID 必须在名单且指纹一致（换证 = 名单先行更新）。
+	if rosterLSA != nil && rosterLSA.Roster != nil && len(rosterLSA.Roster.Entries) > 0 {
+		fp := fmt.Sprintf("%x", sha256.Sum256(cert.Raw))
+		found := false
+		for _, e := range rosterLSA.Roster.Entries {
+			if strings.EqualFold(e.NodeID, nodeID) {
+				if !strings.EqualFold(e.Fingerprint, fp) {
+					return fmt.Errorf("cert fingerprint mismatch for %s（名单 epoch %d）: 证书 %s ≠ 名单 %s",
+						nodeID, rosterLSA.Roster.Epoch, fp, e.Fingerprint)
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("node %s 不在名单（epoch %d），证书拒收", nodeID, rosterLSA.Roster.Epoch)
+		}
+	}
+	t.certTable[nodeID] = cert
+	return nil
+}
+
+// PeerCert 返回缓存的 origin 证书（可能 nil：尚未收到其分发）。外部调用用；
+// 持有 t.mu 的内部路径直接读 t.certTable。
+func (t *Topology) PeerCert(nodeID string) *x509.Certificate {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.certTable[nodeID]
 }
 
 // GetLSAs returns a snapshot of the link-state table (pointers are immutable
@@ -610,6 +691,14 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 
 	senderID := sender.GetNodeID()
 
+	// 证书自举（设计 §7）：发送方随 gossip 分发自己的节点证书，验链+CN+名单
+	// 核对通过后入缓存，供本帧及后续 LSA 验签使用。持写锁，用锁内变体。
+	if len(info.Cert) > 0 {
+		if err := t.setPeerCertLocked(senderID, info.Cert); err != nil {
+			util.LogModuleWarn("mesh", "peer cert from %s rejected: %v", senderID, err)
+		}
+	}
+
 	// Legacy flat routes/domains are folded into the matching origin's LSA so
 	// a node that still sends the flat form keeps working. A per-LSA copy
 	// always wins when present.
@@ -664,15 +753,29 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 		if cs.NodeID == t.selfID {
 			continue
 		}
-		ok, changed := t.upsertLSALocked(&NodeLSA{
+		// LSA 原始作者验签（设计 §7）：签名在场且 origin 证书已知、本节点有
+		// 身份时必须验证通过；验不过 = 篡改/冒充，丢弃且不入 LSDB。
+		// 证书未知或对端旧版本无签名：optional 期接受（untrusted，S7 收敛）。
+		if len(cs.Sig) > 0 {
+			if originCert := t.certTable[cs.NodeID]; originCert != nil && identity.Current() != nil {
+				if err := VerifyTopologyLSA(&cs, originCert); err != nil {
+					util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
+					continue
+				}
+			}
+		}
+		adv := &NodeLSA{
+			Type:      LSATypeTopology,
 			Origin:    cs.NodeID,
 			Version:   cs.Version,
 			Subnet:    cs.Subnet,
 			Neighbors: cs.Neighbors,
 			Routes:    routes,
 			Domains:   domains,
+			Sig:       cs.Sig,
 			via:       senderID,
-		})
+		}
+		ok, changed := t.upsertLSALocked(adv)
 		accepted = accepted || ok
 		contentChanged = contentChanged || changed
 		// The sender's own advertisement (Hop==0) names the subnet backing its

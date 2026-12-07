@@ -165,4 +165,52 @@ func TestUpdateGossipAcceptsUnsignedInOptional(t *testing.T) {
 	if accepted, _ := topo.UpdateGossip(sender, GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{legacy}}); !accepted {
 		t.Fatal("unsigned legacy LSA must be accepted in optional mode")
 	}
+	l := topo.GetLSA("legacy")
+	if l == nil || !l.Unverified {
+		t.Fatalf("legacy LSA must be marked Unverified: %+v", l)
+	}
+	origins := topo.UnverifiedOrigins()
+	if len(origins) != 1 || origins[0] != "legacy" {
+		t.Fatalf("UnverifiedOrigins = %v, want [legacy]", origins)
+	}
+}
+
+// TestUpdateGossipRejectsUnsignedWhenBothCapable：双方都有身份能力时进入
+// 强制验签语义——无签名 LSA 拒绝（设计 §10 步二）。
+func TestUpdateGossipRejectsUnsignedWhenBothCapable(t *testing.T) {
+	caKey, caDER, _, caPool := testCA(t)
+	id := newTestIdentity(t, "self", caKey, caDER, caPool)
+	identity.SetCurrent(id)
+	t.Cleanup(func() { identity.SetCurrent(nil) })
+
+	topo := NewTopology("self")
+	sender := &sigTestSender{fakePeerSender{identityCapable: true}}
+	topo.RegisterPeer(sender)
+
+	unsigned := GossipClaimedSubnet{
+		Subnet:  "203.0.113.0/16",
+		NodeID:  "nodeX",
+		Version: 1,
+		Hop:     0,
+	}
+	if accepted, _ := topo.UpdateGossip(sender, GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{unsigned}}); accepted {
+		t.Fatal("unsigned LSA from identity-capable peer must be rejected（强制验签）")
+	}
+	if topo.GetLSA("nodeX") != nil {
+		t.Fatal("rejected LSA must not enter LSDB")
+	}
+
+	// 同一对端改发签名 LSA → 立即恢复接受（协商语义按帧生效）。
+	signed := unsigned
+	idX := newTestIdentity(t, "nodeX", caKey, caDER, caPool)
+	if err := SignTopologyLSA(idX.Certificate.PrivateKey, &signed); err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	info := GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{signed}, Cert: idX.Certificate.Certificate[0]}
+	if accepted, _ := topo.UpdateGossip(sender, info); !accepted {
+		t.Fatal("signed LSA from capable peer must be accepted")
+	}
+	if l := topo.GetLSA("nodeX"); l.Unverified {
+		t.Fatal("verified LSA must not be marked Unverified")
+	}
 }

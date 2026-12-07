@@ -120,6 +120,8 @@ type hysteresisPeerSender struct {
 func (s *hysteresisPeerSender) Send(data []byte) error    { return nil }
 func (s *hysteresisPeerSender) SendGossip(data []byte)    {}
 func (s *hysteresisPeerSender) SendGossipPull(data []byte) {}
+
+func (s *hysteresisPeerSender) SupportsIdentity() bool { return false }
 func (s *hysteresisPeerSender) GossipFields() (bool, int) { return false, 0 }
 func (s *hysteresisPeerSender) LaneAckFields() (bool, bool, bool, []GossipLaneRx, int) {
 	return false, false, false, nil, 0

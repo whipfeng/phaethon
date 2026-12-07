@@ -86,6 +86,16 @@
 - **紧急处置建议**：vm 侧 TTL 临时调大（SetGossipInterval 300s → TTL=900s）
   或直接回滚 vm 至 v0.8.6，先止住振荡扩散，再做 TTL 余量修复。
 
+## TTL 试验结果（17:24-17:27，证伪）
+
+- vm 重启换入 TTL=4×（240s）修复版二进制后，deskll/deskzq **仍以同模式振荡**
+  （消失→2 秒恢复，周期 8-15s）——**TTL 余量不足候选被证伪**（TTL 翻倍无效）。
+- 修正后的振荡特征：消失→2 秒恢复的节奏 ≈ **Signal 帧 15s 节奏 / Digests 对账
+  周期**，指向快照/对账层的某个状态翻转（非 LSA 老化）。vm 日志对该振荡零
+  痕迹——需在 buildTopologyGraph/recomputeRoutes 的 deskll 分支加 debug 日志
+  定位剔除原因。
+- vm 当前运行 TTL=240s 修复版（无副作用，保留）。
+
 ## 现网状态（发布 v0.8.7，tag v0.8.7）
 
 - **已升级**：vm、qgw、mb、qg、ylaio、jf、ms9、ms10（pin=succeeded）；

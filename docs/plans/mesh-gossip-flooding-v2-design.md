@@ -1,6 +1,9 @@
 # Gossip 洪泛策略 v2 评估与设计（可靠链路版）
 
-状态：评估完成，待拍板实施。前提：控制面 gossip 走可靠 TCP 帧
+状态：评估完成并拍板；**实施完成 G0-G5**（2026-12-07，提交 06105ddb/ea25323a/
+db4d880d/2e6bcf5a）。协议版本保持 11（Signal 帧经 capability link-signal 门控，
+无需版本 bump）。现网验证（帧字节前后对比）随下一轮批量升级执行。
+前提：控制面 gossip 走可靠 TCP 帧
 （frame.FrameGossip，enqueueWrite reliable）；帧结构不推倒，重构**洪泛策略与
 字段生命周期**。
 关联：`mesh-node-identity-pki-design.md` §7（LSDB/对账）、

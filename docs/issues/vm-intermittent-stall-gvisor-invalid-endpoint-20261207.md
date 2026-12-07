@@ -1,6 +1,6 @@
 # vm 间歇性卡死：gvisor 出站 TCP SYN 被拒（ErrInvalidEndpointState）——2026-12-07
 
-状态：拓扑振荡根因已修并完成三节点验证；invalid state 与 UDP 腿的关联已按代码和部署后日志重新定性（见末节）；TUN 自愈已修待部署。
+状态：拓扑振荡根因已修并随 v0.8.7-20-gf6df7294 扩散到 8 个可达节点；invalid state 与 UDP 腿的关联已按代码和部署后日志重新定性（见末节）；TUN 自愈已随同一版本部署。
 
 ## 现象
 
@@ -275,8 +275,7 @@
 - **兜底清理（用户决策，代码未部署）**：撤除 `maxLinksPerNode=8`、RegisterPeer
   超限裁剪与 `PruneExcessPeerEntries` 周期清理；保留 TTL=240s、同链路重连去重和
   协议版本根因修复。新增 `TestRegisterPeerDoesNotCapLinksToSameNode` 验证同节点
-  12 条不同链路不被裁剪；`go test ./mesh ./p2p` 通过。当前三节点运行包仍含旧兜底，
-  此次清理需下次部署后生效。
+  12 条不同链路不被裁剪；`go test ./mesh ./p2p` 通过。已随 v0.8.7-20 全网部署生效。
 
 ## invalid state / UDP 腿关联修正与 TUN 自愈（代码完成）
 
@@ -292,7 +291,24 @@
 - **TUN 自愈已修**：健康重试先经 `ensureTUNStack` 检查 netstack，停止时先调用
   `StartStack()`，再执行 `StartTUN()`；不再只重复报错。新增
   `TestEnsureTUNStackRecoversStoppedStack` 覆盖启动、停止后恢复及重复恢复无操作。
-- `go test . ./mesh ./p2p ./tun` 全部通过。TUN 修复与上述测试尚未部署。
+- `go test . ./mesh ./p2p ./tun` 全部通过。TUN 修复已随 v0.8.7-20 全网部署。
+
+## 全网扩散与验收（v0.8.7-20-gf6df7294，22:07-22:13）
+
+- **版本纪律落地**：build-pkg.sh 增加 PHAETHON_PKG_VERSION 与 `git describe` 原文的
+  一致性硬校验（自定义后缀/手工编号直接拒绝）；本轮以新提交 f6df7294 的
+  `v0.8.7-20-gf6df7294` 构建四平台签名包（linux/windows/windows7/darwin），
+  未打 tag。fork 仓同步提交 RTO 白盒测试与 route 诊断打点。
+- **部署覆盖（8/8 可达节点全部 activate done）**：vm(windows)、ylaio/jf/qg/ylnas
+  (linux)、qgw(windows7)、mb(darwin)、deskzq(windows，原 v0.8.6 振荡源)。
+  批量 activate 的 done 语义要求远端 LocalVersion 等于目标版本；qgw/mb/deskzq/ylnas
+  的任务结果均返回 `v0.8.7-20-gf6df7294`。mb 首次建任务因办公线路丢包失败，重试成功。
+- **未覆盖节点**：deskll/ms9/ms10（console 超时不可达）、deskw/gg/ylaig
+  （建任务 401——协调器缺 peer token，需配 token 后重试）。
+- **验收**：vm 20 个结构化快照零变化，bestPaths 含 deskll/deskzq/mb/ms9/ms10 全部
+  13 节点；部署后日志（22:07 起）零 `protocol version incompatible`、零
+  `TCP-SYN-SEND invalid state`、零 `UDP-LEG no inbound`、零条目兜底与 LSA 老化。
+- `go test ./...` 全绿（server/admin/gvisorfork 三处遗留全部修复）。
 
 ## 其他遗留
 

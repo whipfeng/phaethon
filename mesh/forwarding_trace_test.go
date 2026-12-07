@@ -57,7 +57,7 @@ func TestParseForwardingTraceTCPReturnAndData(t *testing.T) {
 	if !ok {
 		t.Fatal("expected TCP SYN-ACK trace")
 	}
-	if got, want := trace.Key, "tcp:100.0.0.1:43123:2882400001"; got != want {
+	if got, want := trace.Key, "tcp:192.0.2.1:43123:2882400001"; got != want {
 		t.Fatalf("key=%q, want %q", got, want)
 	}
 	if got, want := trace.ReplyTo, "tcp:198.51.100.10:443:305419896"; got != want {

@@ -752,6 +752,45 @@ func (t *Topology) RegisterPeer(sender PeerSender) {
 	})
 }
 
+// PruneExcessPeerEntries 周期性条目泄漏兜底（gossipWorker 15s tick 调用）：
+// 同一 nodeID 条目数超过上限时清理 LastSeen 最旧的条目。
+// RegisterPeer 只在建链时触发——注册风暴结束后 Sender 稳定，兜底不再被
+// 触发，泄漏条目会冻结残留（2026-12-07 mb deskzq x12 实锤），故必须周期跑。
+func (t *Topology) PruneExcessPeerEntries() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	byNode := make(map[string][]*PeerInfo)
+	for _, p := range t.peers {
+		if id := p.NodeID(); id != "" {
+			byNode[id] = append(byNode[id], p)
+		}
+	}
+	drop := make(map[*PeerInfo]bool)
+	changed := false
+	for id, list := range byNode {
+		if len(list) <= maxLinksPerNode {
+			continue
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].LastSeen.Before(list[j].LastSeen) })
+		for _, p := range list[:len(list)-maxLinksPerNode] {
+			drop[p] = true
+		}
+		changed = true
+		util.LogModuleWarn("mesh", "[MESH] peer entries for %s exceeded %d, pruned %d oldest（条目泄漏兜底）",
+			id, maxLinksPerNode, len(list)-maxLinksPerNode)
+	}
+	if !changed {
+		return
+	}
+	kept := t.peers[:0]
+	for _, p := range t.peers {
+		if !drop[p] {
+			kept = append(kept, p)
+		}
+	}
+	t.peers = kept
+}
+
 // UnregisterPeer removes a peer entry by Sender pointer.
 func (t *Topology) UnregisterPeer(sender PeerSender) {
 	t.mu.Lock()

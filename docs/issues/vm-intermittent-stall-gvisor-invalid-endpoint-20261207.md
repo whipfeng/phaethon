@@ -68,6 +68,19 @@
 - 需回答触发窗口问题：11/07 与 12/07 的爆发条件（route 状态重建时机），修复应让该分支不依赖窗口。
 - 验证：修复后 vm 日志 TCP-SYN-SEND 失败归零；`.phn` 域名访问（fakeIP）稳定；qg MGMS_HT 转发恢复。
 
+## 拓扑边振荡实锤（/api/mesh 快照 diff，17:18-17:21）
+
+- 连续采样（vm，每 1.8s）：**唯一振荡边 = deskll**，其余 12 节点路径纹丝不动。
+- 形态：deskll 从 bestPaths 消失 → **2 秒内恢复**，间隔加速（35s→25s→6s→4s→5s）。
+- vm 日志同期**零 deskll 相关行**（无 prune 日志/无错误）——振荡发生在快照/LSDB
+  层且无日志痕迹。
+- deskll 差异三要素：**3 跳节点（via ylaio，h3）+ 未升级（v0.8.6 旧行为每 15s
+  无条件 bump）+ LSA 经 ylaio（v0.8.7）转发**。
+- 候选机制（待验证）：TTL 180s 对 3 跳传播链（3×60s 错相洪泛周期）**零余量**，
+  deskll 的 LSA LastSeen 在 vm 侧逼近 TTL → 剔除 → Digests 对账 2 秒拉回 → 循环；
+  间隔加速与 deskll 的 15s bump 节奏错相漂移一致。
+- 快速试验：TTL 改 4×interval（240s）观察 deskll 是否停止抖动。
+
 ## 现网状态（发布 v0.8.7，tag v0.8.7）
 
 - **已升级**：vm、qgw、mb、qg、ylaio、jf、ms9、ms10（pin=succeeded）；
@@ -76,6 +89,8 @@
   - deskw、ylaig：建任务 401 unauthorized——协调器缺这两节点的 peer token（需配 token 后重试 pull）；
   - gg、ylnas：console 超时不可达（网络恢复后重试）；
 - 混跑验证：v0.8.7 节点与 9 个老节点共存拓扑收敛、中转路径正确、budget 正确（1189/1400）；Signal 帧被老节点忽略无害（default 分支）。
+- **回滚状态**：qg 已 OS 层回滚 v0.8.6（环境恢复正常）；其余 v0.8.7 节点因
+  activate 防降级拦截暂未回滚（等待 deskll 抖动修复后重新决策）。
 
 ## 发布前修复的关键 bug
 

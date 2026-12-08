@@ -110,6 +110,35 @@ peer token（`db.BucketPeerTokens` 的 X-Admin-Token 中转）逐步退役为外
 
 **运维边界**：万能证书不参与上述任何一步（CN 不在节点表）。
 
+### 6.1 链路级 P2P mTLS 落地约束（2026-12-08 定稿）
+
+现有 carrier（SOCKS5/Trojan/h_tunnel/WS）各自有传输加密或口令，但没有节点
+身份认证；P2P 首帧 gossip 会直接接受自报 nodeID。修正方案是在 carrier 的
+BIND/PORT=2 成功后、frame transport 前增加 **P2P inner TLS**：
+
+- 主动端按 `config.Proxy` 的 `p2p-identity-optional` 执行，缺省 required；
+- 被动端按 `config.Mapping` 同名字段执行，缺省 required；被动端以本地
+  Mapping.Name 作为策略键，不使用主动端自报 FriendlyName/nodeID 选择降级；
+- required：无本地 identity 直接失败；服务端 `RequireAndVerifyClientCert`；
+  客户端出示节点证书并校验 CA/CN；禁止 CN=all 运维证书；
+- optional：仅用于具名旧链路。允许无证书的旧节点明文 P2P；若主动端发起
+  TLS，则仍要求完整有效 mTLS。错误/过期/未知 CA 证书即使 optional 也拒绝；
+- TLS 与旧协议区分必须检查 TLS record 头（`16 03 xx`），不能只看 `0x16`
+  （StripeAttach 也是 0x16）；
+- 认证完成后，证书 CN 必须与首帧 gossip 的 hop-0 nodeID 一致，之后不允许
+  同一会话改 nodeID；
+- 不禁用 Trojan 外层 listener 的普通客户端访问；inner TLS 只包 P2P 会话；
+- 策略矩阵：required/required 成功；required/optional-new 走 mTLS；
+  optional/optional 允许旧明文；optional/required 失败；required 缺身份失败。
+
+### 6.2 信任模式边界
+
+- 链路 mTLS 解决“直连邻居是谁”，不证明多跳 LSA 作者。
+- 不可信中转场景必须同时使用 **origin v2 签名**；二者互不替代。
+- 严格 `domain`（信任合法中转）与 `origin-signed`（不信任中转）不在同一
+  洪泛域混跑；迁移期只允许显式、可退出的 v1/unsigned untrusted 兼容。
+- 应用数据端到端加密由应用负责，mesh 不重复实现数据面加密。
+
 ## 7. 统一 gossip 状态同步底座（2026-12-07 会话补拍板）
 
 gossip 不为每类负载各建机制，而是抽成一个**版本化状态同步底座**，拓扑 LSA 与

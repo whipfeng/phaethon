@@ -678,18 +678,23 @@ func (t *Topology) CertsFor(nodeIDs []string) [][]byte {
 	defer t.mu.RUnlock()
 	out := make([][]byte, 0, len(nodeIDs))
 	seen := make(map[string]bool)
+	total := 0
 	for _, nodeID := range nodeIDs {
-		if nodeID == "" || seen[nodeID] || len(out) >= 16 {
+		if nodeID == "" || seen[nodeID] || len(out) >= 8 {
 			continue
 		}
 		seen[nodeID] = true
+		var der []byte
 		if id := identity.Current(); id != nil && id.NodeID == nodeID && len(id.Certificate.Certificate) > 0 {
-			out = append(out, id.Certificate.Certificate[0])
+			der = id.Certificate.Certificate[0]
+		} else if cert := t.certTable[nodeID]; cert != nil {
+			der = cert.Raw
+		}
+		if len(der) == 0 || total+len(der) > 48<<10 {
 			continue
 		}
-		if cert := t.certTable[nodeID]; cert != nil {
-			out = append(out, cert.Raw)
-		}
+		total += len(der)
+		out = append(out, der)
 	}
 	return out
 }
@@ -1123,7 +1128,18 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 		// 双签名迁移：v1 保持旧节点兼容；v2 覆盖 Cost/MTU 等全部选路内容。
 		// optional 接受旧格式并标记；required 只接受通过 origin v2 验签的 LSA。
 		verifiedV1, verifiedV2 := false, false
-		if originCert := t.certTable[cs.NodeID]; originCert != nil && identity.Current() != nil {
+		originCert := t.certTable[cs.NodeID]
+		if originCert != nil {
+			now := time.Now()
+			if now.Before(originCert.NotBefore) || now.After(originCert.NotAfter) {
+				delete(t.certTable, cs.NodeID)
+				if db.IsInitialized() {
+					_ = db.DeleteNodeCertCache(cs.NodeID)
+				}
+				originCert = nil
+			}
+		}
+		if originCert != nil && identity.Current() != nil {
 			check := func(tag string, sig []byte, verify func() error) (bool, error) {
 				key := fmt.Sprintf("%s|%s|%d|%x|%x", tag, cs.NodeID, cs.Version, sha256.Sum256(originCert.Raw), sha256.Sum256(sig))
 				if okRes, cached := t.sigCache[key]; cached {

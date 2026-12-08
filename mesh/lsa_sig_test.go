@@ -357,6 +357,57 @@ func TestRequiredModeRequiresV2AndPurgesLegacy(t *testing.T) {
 	}
 }
 
+func TestLateCertificateRevalidatesStoredV2LSA(t *testing.T) {
+	caKey, caDER, _, caPool := testCA(t)
+	self := newTestIdentity(t, "self", caKey, caDER, caPool)
+	identity.SetCurrent(self)
+	t.Cleanup(func() { identity.SetCurrent(nil) })
+	origin := newTestIdentity(t, "nodeX", caKey, caDER, caPool)
+
+	topo := NewTopology("self")
+	sender := &sigTestSender{fakePeerSender{identityCapable: true}}
+	topo.RegisterPeer(sender)
+	claim := GossipClaimedSubnet{
+		NodeID: "nodeX", Version: 1, Subnet: "203.0.113.0/16",
+		Neighbors: []GossipNeighbor{{NodeID: "peer", Links: []GossipLink{{LocalSeq: 1, RemoteSeq: 2, Cost: 20}}}},
+	}
+	if err := SignTopologyLSA(origin.Certificate.PrivateKey, &claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := SignTopologyLSAV2(origin.Certificate.PrivateKey, &claim); err != nil {
+		t.Fatal(err)
+	}
+	if accepted, _ := topo.UpdateGossip(sender, GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{claim}}); !accepted {
+		t.Fatal("optional should accept LSA while certificate is still missing")
+	}
+	if l := topo.GetLSA("nodeX"); l == nil || l.V2Verified || !l.Unverified {
+		t.Fatalf("pre-certificate LSA = %+v, want untrusted", l)
+	}
+
+	if err := topo.SetPeerCert("nodeX", origin.Certificate.Certificate[0]); err != nil {
+		t.Fatal(err)
+	}
+	if l := topo.GetLSA("nodeX"); l == nil || !l.V2Verified || l.Unverified {
+		t.Fatalf("post-certificate LSA = %+v, want v2 verified", l)
+	}
+
+	// 证书后到且 v2 验不过（Cost 被改）→ 撤掉旧副本，不能停在 untrusted。
+	topo2 := NewTopology("self")
+	sender2 := &sigTestSender{fakePeerSender{identityCapable: true}}
+	topo2.RegisterPeer(sender2)
+	tampered := cloneClaim(claim)
+	tampered.Neighbors[0].Links[0].Cost = 1
+	if accepted, _ := topo2.UpdateGossip(sender2, GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{tampered}}); !accepted {
+		t.Fatal("optional should accept untrusted copy before cert")
+	}
+	if err := topo2.SetPeerCert("nodeX", origin.Certificate.Certificate[0]); err != nil {
+		t.Fatal(err)
+	}
+	if l := topo2.GetLSA("nodeX"); l != nil {
+		t.Fatalf("tampered LSA survived certificate arrival: %+v", l)
+	}
+}
+
 func TestSignedLSARejectsFlatRouteInjection(t *testing.T) {
 	caKey, caDER, _, caPool := testCA(t)
 	self := newTestIdentity(t, "self", caKey, caDER, caPool)

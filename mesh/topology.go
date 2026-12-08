@@ -513,7 +513,45 @@ func (t *Topology) setPeerCertLocked(nodeID string, certDER []byte) error {
 	if db.IsInitialized() {
 		_ = db.PutNodeCertCache(nodeID, certDER)
 	}
+	t.revalidateLSAsForOriginLocked(nodeID, cert)
 	return nil
+}
+
+func (t *Topology) revalidateLSAsForOriginLocked(origin string, cert *x509.Certificate) {
+	for key, l := range t.lsaTable {
+		typ := key.typ
+		if typ == 0 {
+			typ = LSATypeTopology
+		}
+		if typ != LSATypeTopology || l.Origin != origin || l.V2Verified {
+			continue
+		}
+		if len(l.SigV2) > 0 {
+			claim := GossipClaimedSubnet{
+				NodeID: l.Origin, Version: l.Version, Subnet: l.Subnet,
+				Neighbors: l.Neighbors, Routes: l.Routes, Domains: l.Domains, SigV2: l.SigV2,
+			}
+			if err := VerifyTopologyLSAV2(&claim, cert); err == nil {
+				l.V2Verified = true
+				l.Unverified = false
+				continue
+			}
+			if l.Version > t.lsaFloor[key] {
+				t.lsaFloor[key] = l.Version
+			}
+			delete(t.lsaTable, key)
+			continue
+		}
+		if len(l.Sig) > 0 {
+			claim := GossipClaimedSubnet{
+				NodeID: l.Origin, Version: l.Version, Subnet: l.Subnet,
+				Neighbors: l.Neighbors, Routes: l.Routes, Domains: l.Domains, Sig: l.Sig,
+			}
+			if err := VerifyTopologyLSA(&claim, cert); err == nil {
+				l.Unverified = false
+			}
+		}
+	}
 }
 
 // ReconcileCertsWithRoster evicts certificates that a newer roster no longer

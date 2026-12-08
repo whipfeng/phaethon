@@ -273,6 +273,12 @@ type GossipInfo struct {
 	// CN/名单核对后入证书缓存，供 LSA 验签使用（设计 §7 证书自举）。
 	Cert []byte `json:"cert,omitempty"`
 
+	// Certs 是证书束（G3 修订 2026-12-08：证书自举的多跳补全）：本帧所含
+	// LSA 各 origin 的节点证书 DER。原实现只携带发送者自己的证书（一跳），
+	// 两跳以外 origin 的签名 LSA 在强制验签下永远无法验证（2026-12-08 全网
+	// 事故根因）。接收方逐个经 CA 链 + CN/名单核对入库。
+	Certs [][]byte `json:"certs,omitempty"`
+
 	// LegMTU 是本端对本链路的 path-mtu 直声明（gossip v2 拆帧后的信令子集
 	// 字段，仅 FrameLinkSignal 携带）：0 = 未声明/撤销。
 	LegMTU uint16 `json:"legMtu,omitempty"`
@@ -458,6 +464,46 @@ func (t *Topology) setPeerCertLocked(nodeID string, certDER []byte) error {
 	}
 	t.certTable[nodeID] = cert
 	return nil
+}
+
+// setPeerCertFromDER validates and stores a certificate-bundle entry; the
+// nodeID is taken from the certificate's CN (bundle entries are keyed by the
+// origin, so the CN must match the LSA origin for the entry to be usable).
+func (t *Topology) setPeerCertFromDER(der []byte) error {
+	if len(der) == 0 {
+		return fmt.Errorf("cert: empty der")
+	}
+	fp := fmt.Sprintf("%x", sha256.Sum256(der))
+	cert, cached := t.certParseCache[fp]
+	if !cached {
+		parsed, err := x509.ParseCertificate(der)
+		if err != nil {
+			return fmt.Errorf("cert parse: %w", err)
+		}
+		cert = parsed
+		t.certParseCache[fp] = cert
+	}
+	return t.setPeerCertLocked(cert.Subject.CommonName, der)
+}
+
+// CertBundle returns the node certificates known for the given origins
+// (multi-hop cert distribution, G3 修订). Missing entries are omitted; the
+// caller prepends its own certificate.
+func (t *Topology) CertBundle(origins []string) [][]byte {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	out := make([][]byte, 0, len(origins))
+	seen := make(map[string]bool)
+	for _, o := range origins {
+		if o == "" || seen[o] {
+			continue
+		}
+		seen[o] = true
+		if c := t.certTable[o]; c != nil {
+			out = append(out, c.Raw)
+		}
+	}
+	return out
 }
 
 // PeerCert 返回缓存的 origin 证书（可能 nil：尚未收到其分发）。外部调用用；
@@ -774,6 +820,14 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 			util.LogModuleWarn("mesh", "peer cert from %s rejected: %v", senderID, err)
 		}
 	}
+	// 证书束消费（G3 修订）：多跳分发来的 origin 证书逐个验证入库
+	// （CA 链 + CN/名单核对），失败条目告警跳过，不阻断其余——入库后本帧
+	// 及后续来自这些 origin 的签名 LSA 才可验签。
+	for _, der := range info.Certs {
+		if err := t.setPeerCertFromDER(der); err != nil {
+			util.LogModuleWarn("mesh", "cert bundle entry rejected: %v", err)
+		}
+	}
 
 	// Legacy flat routes/domains are folded into the matching origin's LSA so
 	// a node that still sends the flat form keeps working. A per-LSA copy
@@ -865,12 +919,17 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 				util.LogModuleWarn("mesh", "LSA from %s rejected: unsigned/unverifiable（required 模式）", cs.NodeID)
 				continue
 			}
-			if bothCapable {
-				util.LogModuleWarn("mesh", "LSA from %s rejected: unsigned/unverifiable（强制验签语义）", cs.NodeID)
-				continue
-			}
+			// optional 混跑（设计 §10 步二修订 2026-12-08）：验不过一律
+			// untrusted 接受 + 按 origin 一次性告警，不再因 bothCapable 拒绝
+			// ——原"强制验签"语义在证书仅一跳自举的现实下会拒绝所有多跳中继
+			// LSA（原节点证书到不了两跳以外），拓扑塌缩为 1 跳邻域（2026-12-08
+			// 全网事故根因）。强制验签待 Certs 多跳分发落地后随 required 启用。
 			if !t.unverifiedWarned[cs.NodeID] {
-				util.LogModuleWarn("mesh", "LSA from %s accepted UNVERIFIED（对端未部署身份，optional 混跑期；部署后收敛）", cs.NodeID)
+				if bothCapable {
+					util.LogModuleWarn("mesh", "LSA from %s accepted UNVERIFIED（bothCapable 混跑期；强制验签待证书多跳分发后启用）", cs.NodeID)
+				} else {
+					util.LogModuleWarn("mesh", "LSA from %s accepted UNVERIFIED（optional 混跑期）", cs.NodeID)
+				}
 				t.unverifiedWarned[cs.NodeID] = true
 			}
 		}

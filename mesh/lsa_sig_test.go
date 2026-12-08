@@ -334,6 +334,13 @@ func TestRequiredModeRequiresV2AndPurgesLegacy(t *testing.T) {
 	if l := topo.GetLSA("nodeX"); l == nil || l.V2Verified {
 		t.Fatalf("v1-only LSA must be stored without v2 verification: %+v", l)
 	}
+	topo.mu.Lock()
+	topo.lsaTable[lsaKey{typ: LSATypeRoster, origin: RosterOrigin}] = &NodeLSA{
+		Type:   LSATypeRoster,
+		Origin: RosterOrigin,
+		Roster: &RosterLSA{Entries: []RosterEntry{{NodeID: "nodeX", Fingerprint: certFingerprint(origin.Certificate.Certificate[0])}}},
+	}
+	topo.mu.Unlock()
 
 	topo.SetIdentityRequired(true)
 	if l := topo.GetLSA("nodeX"); l != nil {
@@ -354,6 +361,23 @@ func TestRequiredModeRequiresV2AndPurgesLegacy(t *testing.T) {
 	l := topo.GetLSA("nodeX")
 	if l == nil || !l.V2Verified || l.Unverified {
 		t.Fatalf("stored LSA = %+v, want V2Verified and verified", l)
+	}
+}
+
+func TestRequiredModeFailsClosedWithoutRoster(t *testing.T) {
+	caKey, caDER, _, caPool := testCA(t)
+	self := newTestIdentity(t, "self", caKey, caDER, caPool)
+	origin := newTestIdentity(t, "nodeX", caKey, caDER, caPool)
+	identity.SetCurrent(self)
+	t.Cleanup(func() { identity.SetCurrent(nil) })
+
+	topo := NewTopology("self")
+	topo.SetIdentityRequired(true)
+	if err := topo.SetPeerCert("nodeX", origin.Certificate.Certificate[0]); err == nil {
+		t.Fatal("required mode without roster must reject peer certificates")
+	}
+	if topo.PeerCert("nodeX") != nil {
+		t.Fatal("rejected certificate must not enter cache")
 	}
 }
 

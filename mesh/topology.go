@@ -492,6 +492,9 @@ func (t *Topology) setPeerCertLocked(nodeID string, certDER []byte) error {
 	if _, err := cert.Verify(x509.VerifyOptions{Roots: id.CACertPool}); err != nil {
 		return fmt.Errorf("cert chain: %w", err)
 	}
+	if t.identityRequired && (rosterLSA == nil || rosterLSA.Roster == nil || len(rosterLSA.Roster.Entries) == 0) {
+		return fmt.Errorf("required 模式缺少有效 roster，拒绝节点证书")
+	}
 	// 名单在场 → nodeID 必须在名单且指纹一致（换证 = 名单先行更新）。
 	if rosterLSA != nil && rosterLSA.Roster != nil && len(rosterLSA.Roster.Entries) > 0 {
 		found := false
@@ -560,10 +563,66 @@ func (t *Topology) revalidateLSAsForOriginLocked(origin string, cert *x509.Certi
 func (t *Topology) ReconcileCertsWithRoster() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	id := identity.Current()
-	rosterLSA := t.lsaTable[lsaKey{typ: LSATypeRoster, origin: RosterOrigin}]
-	if id == nil || rosterLSA == nil || rosterLSA.Roster == nil {
+	return t.reconcileCertsLocked()
+}
+
+func (t *Topology) evictCertLocked(nodeID string) bool {
+	if _, ok := t.certTable[nodeID]; !ok {
 		return false
+	}
+	delete(t.certTable, nodeID)
+	if db.IsInitialized() {
+		_ = db.DeleteNodeCertCache(nodeID)
+	}
+	for key, l := range t.lsaTable {
+		typ := key.typ
+		if typ == 0 {
+			typ = LSATypeTopology
+		}
+		if typ != LSATypeTopology || l.Origin != nodeID {
+			continue
+		}
+		if l.Version > t.lsaFloor[key] {
+			t.lsaFloor[key] = l.Version
+		}
+		delete(t.lsaTable, key)
+	}
+	for key := range t.sigCache {
+		if strings.Contains(key, "|"+nodeID+"|") {
+			delete(t.sigCache, key)
+		}
+	}
+	return true
+}
+
+func (t *Topology) reconcileCertsLocked() bool {
+	rosterLSA := t.lsaTable[lsaKey{typ: LSATypeRoster, origin: RosterOrigin}]
+	if identity.Current() == nil || rosterLSA == nil || rosterLSA.Roster == nil {
+		// required 没有有效 roster 时不能继续信任任何缓存身份：fail closed。
+		if !t.identityRequired {
+			return false
+		}
+		changed := false
+		for nodeID := range t.certTable {
+			if t.evictCertLocked(nodeID) {
+				changed = true
+			}
+		}
+		for key, l := range t.lsaTable {
+			typ := key.typ
+			if typ == 0 {
+				typ = LSATypeTopology
+			}
+			if typ != LSATypeTopology {
+				continue
+			}
+			if l.Version > t.lsaFloor[key] {
+				t.lsaFloor[key] = l.Version
+			}
+			delete(t.lsaTable, key)
+			changed = true
+		}
+		return changed
 	}
 	allowed := make(map[string]string, len(rosterLSA.Roster.Entries))
 	for _, e := range rosterLSA.Roster.Entries {
@@ -575,29 +634,8 @@ func (t *Topology) ReconcileCertsWithRoster() bool {
 		if want, ok := allowed[strings.ToLower(nodeID)]; ok && want == strings.ToLower(fp) {
 			continue
 		}
-		delete(t.certTable, nodeID)
-		changed = true
-		if db.IsInitialized() {
-			_ = db.DeleteNodeCertCache(nodeID)
-		}
-		for key, l := range t.lsaTable {
-			typ := key.typ
-			if typ == 0 {
-				typ = LSATypeTopology
-			}
-			if typ != LSATypeTopology || l.Origin != nodeID {
-				continue
-			}
-			if l.Version > t.lsaFloor[key] {
-				t.lsaFloor[key] = l.Version
-			}
-			delete(t.lsaTable, key)
+		if t.evictCertLocked(nodeID) {
 			changed = true
-		}
-		for key := range t.sigCache {
-			if strings.Contains(key, "|"+nodeID+"|") {
-				delete(t.sigCache, key)
-			}
 		}
 	}
 	return changed
@@ -760,6 +798,7 @@ func (t *Topology) SetIdentityRequired(required bool) {
 			}
 			delete(t.lsaTable, key)
 		}
+		t.reconcileCertsLocked()
 	}
 	t.mu.Unlock()
 }

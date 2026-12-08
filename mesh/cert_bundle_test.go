@@ -234,6 +234,35 @@ func TestCertDirectoryPersistsAndRosterRevokes(t *testing.T) {
 	}
 }
 
+func TestRosterPersistsAndAuthorizesPeerFingerprint(t *testing.T) {
+	if err := db.Init(t.TempDir() + "/roster-auth.db"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	caKey, caDER, _, caPool := testCA(t)
+	identity.SetCurrent(newTestIdentity(t, "self", caKey, caDER, caPool))
+	t.Cleanup(func() { identity.SetCurrent(nil) })
+
+	roster := &RosterLSA{Epoch: 1, Entries: []RosterEntry{{NodeID: "nodeX", Fingerprint: "good-fp"}}}
+	if err := identity.SignRoster(caKey, roster); err != nil {
+		t.Fatal(err)
+	}
+	topo := NewTopology("self")
+	topo.mu.Lock()
+	ok, _ := topo.upsertLSALocked(&NodeLSA{
+		Type: LSATypeRoster, Origin: RosterOrigin, Version: 1, Roster: roster,
+	})
+	topo.mu.Unlock()
+	if !ok || !topo.PeerAuthorized("nodeX", "good-fp") || topo.PeerAuthorized("nodeX", "bad-fp") {
+		t.Fatal("roster authorization mismatch")
+	}
+
+	reloaded := NewTopology("self")
+	if !reloaded.PeerAuthorized("nodeX", "good-fp") || reloaded.PeerAuthorized("nodeX", "bad-fp") {
+		t.Fatal("persisted roster was not loaded for P2P authorization")
+	}
+}
+
 func TestBootstrapGossipUsesCertDigestsNotBundle(t *testing.T) {
 	m := g1Manager(t)
 	caKey, caDER, _, caPool := testCA(t)

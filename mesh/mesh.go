@@ -2935,6 +2935,11 @@ func (m *MeshManager) PublishRoster(r *RosterLSA) error {
 	return nil
 }
 
+// AuthorizePeerIdentity binds a verified P2P TLS certificate to the CA roster.
+func (m *MeshManager) AuthorizePeerIdentity(nodeID, fingerprint string) bool {
+	return m.topology.PeerAuthorized(nodeID, fingerprint)
+}
+
 // CurrentRoster 返回当前生效名单（只读副本）；无名单时返回 nil。
 func (m *MeshManager) CurrentRoster() *RosterLSA {
 	rl := m.topology.GetRoster()

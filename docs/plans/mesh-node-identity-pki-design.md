@@ -126,7 +126,9 @@ BIND/PORT=2 成功后、frame transport 前增加 **P2P inner TLS**：
 - TLS 与旧协议区分必须检查 TLS record 头（`16 03 xx`），不能只看 `0x16`
   （StripeAttach 也是 0x16）；
 - 认证完成后，证书 CN 必须与首帧 gossip 的 hop-0 nodeID 一致，之后不允许
-  同一会话改 nodeID；
+  同一会话改 nodeID；证书 SHA-256 指纹还必须命中 CA 签名 roster，required
+  模式下 roster 缺失即 fail-closed；
+- roster 持久化保存，required 重启后无需先接受未授权连接即可恢复信任锚；
 - 不禁用 Trojan 外层 listener 的普通客户端访问；inner TLS 只包 P2P 会话；
 - 策略矩阵：required/required 成功；required/optional-new 走 mTLS；
   optional/optional 允许旧明文；optional/required 失败；required 缺身份失败。

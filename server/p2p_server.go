@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/tls"
 	"net"
 
 	"phaethon/frame"
@@ -25,12 +26,18 @@ func handleP2PConnection(conn net.Conn, address, legSecret string, meshCapable, 
 		conn.Close()
 		return
 	}
-	p2p.HandleP2PConnection(secured, address, legSecret, meshCapable, peerCN)
+	var peerFingerprint string
+	if peerCN != "" {
+		if tlsConn, ok := secured.(*tls.Conn); ok {
+			peerFingerprint, _ = identity.PeerFingerprintFromConn(tlsConn)
+		}
+	}
+	p2p.HandleP2PConnection(secured, address, legSecret, meshCapable, peerCN, peerFingerprint)
 }
 
 // handleP2PTransport runs a P2P session over an established frame transport
-// (htunnel mesh channel path — no reverse server splice). peerCN is the
-// verified inner-mTLS certificate CN (empty for a legacy plaintext session).
-func handleP2PTransport(t frame.FrameTransport, address, legSecret string, meshCapable bool, peerCN string) {
-	p2p.HandleP2PTransport(t, address, legSecret, meshCapable, peerCN)
+// (htunnel mesh channel path — no reverse server splice). peerCN/peerFingerprint
+// are the verified inner-mTLS identity (empty for a legacy plaintext session).
+func handleP2PTransport(t frame.FrameTransport, address, legSecret string, meshCapable bool, peerCN, peerFingerprint string) {
+	p2p.HandleP2PTransport(t, address, legSecret, meshCapable, peerCN, peerFingerprint)
 }

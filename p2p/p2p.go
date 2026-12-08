@@ -704,6 +704,9 @@ type Peer struct {
 	// hop-0 nodeID must match it; later nodeID changes away from it are
 	// rejected (per-link identity binding).
 	tlsPeerCN string
+	// tlsPeerFingerprint is the SHA-256 of the peer certificate, checked against
+	// the CA roster before mesh registration.
+	tlsPeerFingerprint string
 
 	// Snapshot diagnostics filled by GetPeers (never set on the live peer).
 	LegPhase string `json:"legPhase,omitempty"`
@@ -1733,7 +1736,7 @@ func channelPriorityName(ch chan writeReq, peer *Peer) string {
 // (server side). legSecret is the accepting proxy's own credential; it keys
 // the optional UDP leg for this link. The transport is owned by the manager
 // and closed when the session ends.
-func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecret string, meshCapable bool, tlsPeerCN string) {
+func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecret string, meshCapable bool, tlsPeerCN, tlsPeerFingerprint string) {
 	// Peek the first frame. A StripeAttach (design §5.2) binds this connection
 	// to an existing session as an extra data leg — it is not a new session
 	// and must not consume a session slot. Anything else is a primary
@@ -1779,18 +1782,19 @@ func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecr
 	// Data queues are allocated lazily on the first data frame (D11).
 
 	peer := &Peer{
-		ID:          fmt.Sprintf("%d", seq),
-		LastSeen:    time.Now(),
-		transport:   t,
-		dnsQueue:    make(chan writeReq, 512),
-		drrOutput:   make(chan writeReq, drrOutputDepth),
-		controlCh:   make(chan writeReq, 512),
-		flowNotify:  make(chan struct{}, 1),
-		stopCh:      make(chan struct{}),
-		Seq:         seq,
-		meshCapable: meshCapable,
-		tlsPeerCN:   tlsPeerCN,
-		pingTracker: newPingTracker(),
+		ID:                 fmt.Sprintf("%d", seq),
+		LastSeen:           time.Now(),
+		transport:          t,
+		dnsQueue:           make(chan writeReq, 512),
+		drrOutput:          make(chan writeReq, drrOutputDepth),
+		controlCh:          make(chan writeReq, 512),
+		flowNotify:         make(chan struct{}, 1),
+		stopCh:             make(chan struct{}),
+		Seq:                seq,
+		meshCapable:        meshCapable,
+		tlsPeerCN:          tlsPeerCN,
+		tlsPeerFingerprint: tlsPeerFingerprint,
+		pingTracker:        newPingTracker(),
 	}
 	peer.drrScheduler = newDRRScheduler(nil, &peer.dataBudget)
 	peer.dataBudget.Store(dataQueueByteBudget)
@@ -2205,6 +2209,7 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 		// carrier) to this generation before any frame is read, so the first
 		// gossip's hop-0 nodeID can be checked against it.
 		peer.tlsPeerCN = peerTLSCN(transport)
+		peer.tlsPeerFingerprint = peerTLSFingerprint(transport)
 
 		peer.transportMu.Lock()
 		if peer.stopped {
@@ -2402,6 +2407,13 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 func peerTLSCN(t frame.FrameTransport) string {
 	if c, ok := t.(interface{ PeerCN() string }); ok {
 		return c.PeerCN()
+	}
+	return ""
+}
+
+func peerTLSFingerprint(t frame.FrameTransport) string {
+	if c, ok := t.(interface{ PeerFingerprint() string }); ok {
+		return c.PeerFingerprint()
 	}
 	return ""
 }
@@ -2853,6 +2865,15 @@ func (m *P2PManager) establishPeerFromGossip(peer *Peer, info mesh.GossipInfo) {
 			nodeID, peer.tlsPeerCN, peer.ID)
 		peer.transport.Close()
 		return
+	}
+	if peer.tlsPeerFingerprint != "" {
+		if auth, ok := m.meshHandler.(interface {
+			AuthorizePeerIdentity(nodeID, fingerprint string) bool
+		}); ok && !auth.AuthorizePeerIdentity(nodeID, peer.tlsPeerFingerprint) {
+			util.LogModuleWarn("p2p", "[P2P] peer %s certificate is not authorized by the current roster, disconnecting", nodeID)
+			peer.transport.Close()
+			return
+		}
 	}
 
 	peer.NodeID = nodeID
@@ -3993,7 +4014,7 @@ var GlobalP2PManager *P2PManager
 
 // HandleP2PConnection is called from server/p2p_server.go. legSecret is the
 // accepting proxy's own credential, used to key the link's UDP leg.
-func HandleP2PConnection(conn net.Conn, address, legSecret string, meshCapable bool, tlsPeerCN string) {
+func HandleP2PConnection(conn net.Conn, address, legSecret string, meshCapable bool, tlsPeerCN, tlsPeerFingerprint string) {
 	// Unwrap ReverseFramedConn if present: P2P runs its own frame protocol
 	// (ReadFrame/WriteFrame) and must operate on the raw TCP connection.
 	// Without unwrapping, WriteFrame would double-wrap inside FrameData,
@@ -4003,7 +4024,7 @@ func HandleP2PConnection(conn net.Conn, address, legSecret string, meshCapable b
 	}
 	if GlobalP2PManager != nil {
 		util.LogModuleInfo("p2p", "[P2P] incoming connection from %s (address=%s)", conn.RemoteAddr(), address)
-		GlobalP2PManager.HandleP2PTransport(frame.NewStreamTransport(conn), address, legSecret, meshCapable, tlsPeerCN)
+		GlobalP2PManager.HandleP2PTransport(frame.NewStreamTransport(conn), address, legSecret, meshCapable, tlsPeerCN, tlsPeerFingerprint)
 	} else {
 		util.LogModuleDebug("p2p", "[P2P] no P2PManager initialized, closing conn from %s", conn.RemoteAddr())
 		conn.Close()
@@ -4011,10 +4032,10 @@ func HandleP2PConnection(conn net.Conn, address, legSecret string, meshCapable b
 }
 
 // HandleP2PTransport is called from server-side mesh channel handlers.
-func HandleP2PTransport(t frame.FrameTransport, address, legSecret string, meshCapable bool, tlsPeerCN string) {
+func HandleP2PTransport(t frame.FrameTransport, address, legSecret string, meshCapable bool, tlsPeerCN, tlsPeerFingerprint string) {
 	if GlobalP2PManager != nil {
 		util.LogModuleInfo("p2p", "[P2P] incoming mesh transport from %s (meshLeg=%v tlsPeerCN=%q)", address, meshCapable, tlsPeerCN)
-		GlobalP2PManager.HandleP2PTransport(t, address, legSecret, meshCapable, tlsPeerCN)
+		GlobalP2PManager.HandleP2PTransport(t, address, legSecret, meshCapable, tlsPeerCN, tlsPeerFingerprint)
 	} else {
 		util.LogModuleDebug("p2p", "[P2P] no P2PManager initialized, dropping transport from %s", address)
 		t.Close()

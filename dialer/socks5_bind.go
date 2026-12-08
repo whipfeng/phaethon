@@ -61,12 +61,12 @@ func socks5OpenP2P(p *config.Proxy, secure bool) (frame.FrameTransport, error) {
 		return nil, err
 	}
 	if secure {
-		secured, cn, err := secureActiveConn(conn, p)
+		secured, cn, fp, err := secureActiveConn(conn, p)
 		if err != nil {
 			conn.Close()
 			return nil, err
 		}
-		return wrapSecuredP2PFrame(frame.NewStreamTransport(secured), cn, false), nil
+		return wrapSecuredP2PFrame(frame.NewStreamTransport(secured), cn, fp, false), nil
 	}
 	return frame.NewStreamTransport(conn), nil
 }

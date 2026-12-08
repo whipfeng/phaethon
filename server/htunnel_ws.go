@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/tls"
 	"net"
 	"net/http"
 	"os"
@@ -99,8 +100,12 @@ func (s *HTunnelServer) serveP2PMeshWebSocket(ws *websocket.Conn, raw net.Conn, 
 			return
 		}
 		util.LogModuleInfo("htunnel", "[HT-WS] mesh websocket established (mTLS peerCN=%s): %s", peerCN, remoteAddr)
+		peerFingerprint := ""
+		if tlsConn, ok := secured.(*tls.Conn); ok {
+			peerFingerprint, _ = identity.PeerFingerprintFromConn(tlsConn)
+		}
 		// WS base: data stays on WS, so this link never advertises a MESH leg.
-		s.serveP2PTransport(frame.NewStreamTransport(secured), "mesh-ws:"+remoteAddr, false, peerCN)
+		s.serveP2PTransport(frame.NewStreamTransport(secured), "mesh-ws:"+remoteAddr, false, peerCN, peerFingerprint)
 		return
 	}
 
@@ -113,7 +118,7 @@ func (s *HTunnelServer) serveP2PMeshWebSocket(ws *websocket.Conn, raw net.Conn, 
 	tr := frame.NewWSTransport(ws, raw, crypto.SealBody, crypto.OpenBody)
 	tr.PrependRecv(plain)
 	util.LogModuleInfo("htunnel", "[HT-WS] mesh websocket established (legacy plaintext): %s", remoteAddr)
-	s.serveP2PTransport(tr, "mesh-ws:"+remoteAddr, false, "")
+	s.serveP2PTransport(tr, "mesh-ws:"+remoteAddr, false, "", "")
 }
 
 // serveP2PTransport starts one P2P session and keeps the WebSocket alive until
@@ -121,9 +126,9 @@ func (s *HTunnelServer) serveP2PMeshWebSocket(ws *websocket.Conn, raw net.Conn, 
 // session but returns immediately when the first frame is a StripeAttach
 // (ownership moves to the existing session's stripe layer), so returning from
 // the handler must not close the socket early.
-func (s *HTunnelServer) serveP2PTransport(tr frame.FrameTransport, address string, meshCapable bool, peerCN string) {
+func (s *HTunnelServer) serveP2PTransport(tr frame.FrameTransport, address string, meshCapable bool, peerCN, peerFingerprint string) {
 	cw := &closeWatch{FrameTransport: tr, done: make(chan struct{})}
-	go handleP2PTransport(cw, address, s.Password, meshCapable, peerCN)
+	go handleP2PTransport(cw, address, s.Password, meshCapable, peerCN, peerFingerprint)
 	<-cw.done
 }
 

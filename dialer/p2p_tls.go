@@ -14,6 +14,8 @@ package dialer
 // mixed-version rollout.
 
 import (
+	"crypto/tls"
+	"fmt"
 	"net"
 
 	"phaethon/config"
@@ -42,12 +44,14 @@ type peerCNCarrier interface{ PeerCN() string }
 // delegated so wrapping does not change data-path behavior.
 type p2pFrame struct {
 	frame.FrameTransport
-	cn      string
-	meshLeg bool
+	cn          string
+	fingerprint string
+	meshLeg     bool
 }
 
-func (p *p2pFrame) PeerCN() string        { return p.cn }
-func (p *p2pFrame) SupportsMeshLeg() bool { return p.meshLeg }
+func (p *p2pFrame) PeerCN() string          { return p.cn }
+func (p *p2pFrame) PeerFingerprint() string { return p.fingerprint }
+func (p *p2pFrame) SupportsMeshLeg() bool   { return p.meshLeg }
 func (p *p2pFrame) IsStreamCarrier() bool {
 	if sc, ok := p.FrameTransport.(frame.StreamCarrier); ok {
 		return sc.IsStreamCarrier()
@@ -76,15 +80,29 @@ func p2pIdentityOptional(p *config.Proxy) bool {
 
 // secureActiveConn performs the inner mTLS client handshake when this node has
 // an identity. With no identity and optional policy it returns conn unchanged.
-func secureActiveConn(conn net.Conn, p *config.Proxy) (net.Conn, string, error) {
+func secureActiveConn(conn net.Conn, p *config.Proxy) (net.Conn, string, string, error) {
 	id := identity.Current()
 	if id == nil {
 		if p2pIdentityOptional(p) {
-			return conn, "", nil
+			return conn, "", "", nil
 		}
-		return nil, "", errP2PIdentityRequired
+		return nil, "", "", errP2PIdentityRequired
 	}
-	return identity.ClientHandshake(conn, id, 0)
+	secured, cn, err := identity.ClientHandshake(conn, id, 0)
+	if err != nil {
+		return nil, "", "", err
+	}
+	tlsConn, ok := secured.(*tls.Conn)
+	if !ok {
+		_ = secured.Close()
+		return nil, "", "", fmt.Errorf("p2p identity: secured conn is %T, want *tls.Conn", secured)
+	}
+	fp, err := identity.PeerFingerprintFromConn(tlsConn)
+	if err != nil {
+		_ = secured.Close()
+		return nil, "", "", err
+	}
+	return secured, cn, fp, nil
 }
 
 // dialActiveP2P runs one active carrier attempt with inner mTLS when possible.
@@ -117,9 +135,9 @@ func dialActiveP2P(p *config.Proxy, open func(secure bool) (frame.FrameTransport
 // wrapSecuredP2PFrame annotates a transport that completed inner mTLS with the
 // verified peer CN. Plaintext transports (empty CN) are returned unchanged so
 // their concrete shape (e.g. the HTTP MESH-leg marker) is preserved.
-func wrapSecuredP2PFrame(t frame.FrameTransport, cn string, meshLeg bool) frame.FrameTransport {
+func wrapSecuredP2PFrame(t frame.FrameTransport, cn, fingerprint string, meshLeg bool) frame.FrameTransport {
 	if cn == "" {
 		return t
 	}
-	return &p2pFrame{FrameTransport: t, cn: cn, meshLeg: meshLeg}
+	return &p2pFrame{FrameTransport: t, cn: cn, fingerprint: fingerprint, meshLeg: meshLeg}
 }

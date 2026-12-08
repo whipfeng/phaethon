@@ -699,6 +699,12 @@ type Peer struct {
 	meshCapable bool
 	remoteMesh  atomic.Bool
 
+	// tlsPeerCN is the peer certificate CN verified by the inner P2P mTLS
+	// handshake (empty for a legacy plaintext session). The first gossip's
+	// hop-0 nodeID must match it; later nodeID changes away from it are
+	// rejected (per-link identity binding).
+	tlsPeerCN string
+
 	// Snapshot diagnostics filled by GetPeers (never set on the live peer).
 	LegPhase string `json:"legPhase,omitempty"`
 	LegIn    uint64 `json:"legIn,omitempty"`
@@ -1727,7 +1733,7 @@ func channelPriorityName(ch chan writeReq, peer *Peer) string {
 // (server side). legSecret is the accepting proxy's own credential; it keys
 // the optional UDP leg for this link. The transport is owned by the manager
 // and closed when the session ends.
-func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecret string, meshCapable bool) {
+func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecret string, meshCapable bool, tlsPeerCN string) {
 	// Peek the first frame. A StripeAttach (design §5.2) binds this connection
 	// to an existing session as an extra data leg — it is not a new session
 	// and must not consume a session slot. Anything else is a primary
@@ -1735,6 +1741,7 @@ func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecr
 	// session path below.
 	ft, payload, err := t.Recv()
 	if err != nil {
+		util.LogModuleWarn("p2p", "[P2P] first frame read failed from %s: %v", address, err)
 		t.Close()
 		return
 	}
@@ -1743,6 +1750,13 @@ func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecr
 		frame.ReturnBuffer(payload)
 		if derr != nil {
 			util.LogModuleWarn("p2p", "[STRIPE] malformed attach from %s: %v", address, derr)
+			t.Close()
+			return
+		}
+		// The lane is authenticated as tlsPeerCN; it must not claim another
+		// node's identity to attach to that node's session.
+		if tlsPeerCN != "" && nodeID != tlsPeerCN {
+			util.LogModuleWarn("p2p", "[STRIPE] attach identity mismatch from %s: claimed %q, TLS CN %q", address, nodeID, tlsPeerCN)
 			t.Close()
 			return
 		}
@@ -1775,6 +1789,7 @@ func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecr
 		stopCh:      make(chan struct{}),
 		Seq:         seq,
 		meshCapable: meshCapable,
+		tlsPeerCN:   tlsPeerCN,
 		pingTracker: newPingTracker(),
 	}
 	peer.drrScheduler = newDRRScheduler(nil, &peer.dataBudget)
@@ -2186,6 +2201,11 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 			continue
 		}
 
+		// Bind the verified inner-mTLS peer CN (empty for a legacy plaintext
+		// carrier) to this generation before any frame is read, so the first
+		// gossip's hop-0 nodeID can be checked against it.
+		peer.tlsPeerCN = peerTLSCN(transport)
+
 		peer.transportMu.Lock()
 		if peer.stopped {
 			// stopPeer ran while the dial was in flight and had no transport
@@ -2375,6 +2395,15 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 		}
 		return
 	}
+}
+
+// peerTLSCN extracts the verified inner-mTLS peer CN from a dialed carrier.
+// Empty means the carrier ran the legacy plaintext path.
+func peerTLSCN(t frame.FrameTransport) string {
+	if c, ok := t.(interface{ PeerCN() string }); ok {
+		return c.PeerCN()
+	}
+	return ""
 }
 
 // runSession reads frames and dispatches them.
@@ -2631,6 +2660,14 @@ func (m *P2PManager) handleGossip(peer *Peer, payload []byte) {
 		}
 		// NodeID change: re-register with the new identity (design §5.3).
 		if nodeID := extractNodeIDFromGossip(info); nodeID != "" && nodeID != peer.NodeID {
+			// Per-link identity binding: a session authenticated as one node
+			// must never migrate to another nodeID on the same TLS connection.
+			if peer.tlsPeerCN != "" && nodeID != peer.tlsPeerCN {
+				util.LogModuleWarn("p2p", "[P2P] identity mismatch: peer %s gossip nodeID changed to %q but TLS cert CN is %q, disconnecting",
+					peer.ID, nodeID, peer.tlsPeerCN)
+				peer.transport.Close()
+				return
+			}
 			if nodeID == m.nodeId {
 				util.LogModuleWarn("p2p", "[P2P] peer %s changed nodeID to self (%s), disconnecting", peer.ID, nodeID)
 				peer.transport.Close()
@@ -2806,6 +2843,14 @@ func (m *P2PManager) establishPeerFromGossip(peer *Peer, info mesh.GossipInfo) {
 	// literal loopback (NAT hairpin, own VIP, etc.).
 	if nodeID == m.nodeId {
 		util.LogModuleWarn("p2p", "[P2P] rejecting self-connection from %s (nodeID=%s proxy=%s)", peer.ID, nodeID, peer.ProxyNameSafe())
+		peer.transport.Close()
+		return
+	}
+	// Per-link identity binding: the first gossip's hop-0 nodeID must match the
+	// CN proven by the inner mTLS handshake, before any mesh registration.
+	if peer.tlsPeerCN != "" && nodeID != peer.tlsPeerCN {
+		util.LogModuleWarn("p2p", "[P2P] identity mismatch: first gossip nodeID %q != TLS cert CN %q from %s, disconnecting",
+			nodeID, peer.tlsPeerCN, peer.ID)
 		peer.transport.Close()
 		return
 	}
@@ -3948,7 +3993,7 @@ var GlobalP2PManager *P2PManager
 
 // HandleP2PConnection is called from server/p2p_server.go. legSecret is the
 // accepting proxy's own credential, used to key the link's UDP leg.
-func HandleP2PConnection(conn net.Conn, address, legSecret string, meshCapable bool) {
+func HandleP2PConnection(conn net.Conn, address, legSecret string, meshCapable bool, tlsPeerCN string) {
 	// Unwrap ReverseFramedConn if present: P2P runs its own frame protocol
 	// (ReadFrame/WriteFrame) and must operate on the raw TCP connection.
 	// Without unwrapping, WriteFrame would double-wrap inside FrameData,
@@ -3958,7 +4003,7 @@ func HandleP2PConnection(conn net.Conn, address, legSecret string, meshCapable b
 	}
 	if GlobalP2PManager != nil {
 		util.LogModuleInfo("p2p", "[P2P] incoming connection from %s (address=%s)", conn.RemoteAddr(), address)
-		GlobalP2PManager.HandleP2PTransport(frame.NewStreamTransport(conn), address, legSecret, meshCapable)
+		GlobalP2PManager.HandleP2PTransport(frame.NewStreamTransport(conn), address, legSecret, meshCapable, tlsPeerCN)
 	} else {
 		util.LogModuleDebug("p2p", "[P2P] no P2PManager initialized, closing conn from %s", conn.RemoteAddr())
 		conn.Close()
@@ -3966,10 +4011,10 @@ func HandleP2PConnection(conn net.Conn, address, legSecret string, meshCapable b
 }
 
 // HandleP2PTransport is called from server-side mesh channel handlers.
-func HandleP2PTransport(t frame.FrameTransport, address, legSecret string, meshCapable bool) {
+func HandleP2PTransport(t frame.FrameTransport, address, legSecret string, meshCapable bool, tlsPeerCN string) {
 	if GlobalP2PManager != nil {
-		util.LogModuleInfo("p2p", "[P2P] incoming mesh transport from %s (meshLeg=%v)", address, meshCapable)
-		GlobalP2PManager.HandleP2PTransport(t, address, legSecret, meshCapable)
+		util.LogModuleInfo("p2p", "[P2P] incoming mesh transport from %s (meshLeg=%v tlsPeerCN=%q)", address, meshCapable, tlsPeerCN)
+		GlobalP2PManager.HandleP2PTransport(t, address, legSecret, meshCapable, tlsPeerCN)
 	} else {
 		util.LogModuleDebug("p2p", "[P2P] no P2PManager initialized, dropping transport from %s", address)
 		t.Close()

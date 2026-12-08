@@ -694,7 +694,7 @@ func (s *HTunnelServer) handleConnectionPush(w http.ResponseWriter, r *http.Requ
 					go handleControlConnection(revConn, address)
 				case reverse.BindPortP2P:
 					// HTTP BIND base: this link can also serve X-L data legs.
-					go handleP2PConnection(revConn, address, s.Password, true)
+					go handleP2PConnection(revConn, address, s.Password, true, s.Mapping.IsP2PIdentityOptional())
 				default:
 					go reverse.HandleReverseConnection(revConn, ch.address)
 				}

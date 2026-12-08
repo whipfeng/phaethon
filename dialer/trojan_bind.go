@@ -18,11 +18,23 @@ import (
 type trojanBindStrategy struct{}
 
 func (trojanBindStrategy) Bind(ctx context.Context, p *config.Proxy, mode BindMode, dstAddr string) (*BindResult, error) {
+	if mode == BindModeP2P {
+		// The outer Trojan TLS authenticates the server transport; the inner
+		// node-identity mTLS proves which mesh node is on the other end.
+		tr, err := dialActiveP2P(p, func(secure bool) (frame.FrameTransport, error) {
+			return trojanOpenP2P(p, secure)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &BindResult{Frame: tr, Mode: mode}, nil
+	}
+
 	port := portForMode(mode)
 	addr := dstAddr
-	// BIND for control and P2P targets the proxy's own server (which IS
-	// the registry on the other side). BIND for data uses the caller-
-	// supplied dstAddr as the reverse address to validate.
+	// BIND for control targets the proxy's own server (which IS the registry
+	// on the other side). BIND for data uses the caller-supplied dstAddr as the
+	// reverse address to validate.
 	if mode != BindModeData {
 		addr = p.Server
 	}
@@ -44,11 +56,34 @@ func (trojanBindStrategy) Bind(ctx context.Context, p *config.Proxy, mode BindMo
 		return nil, err
 	}
 
-	r := &BindResult{Conn: tlsConn, Mode: mode}
-	if mode == BindModeP2P {
-		r.Frame = frame.NewStreamTransport(tlsConn)
+	return &BindResult{Conn: tlsConn, Mode: mode}, nil
+}
+
+// trojanOpenP2P opens one P2P carrier connection (outer Trojan TLS + BIND
+// PORT=2). When secure is true it also runs the inner node-identity mTLS.
+func trojanOpenP2P(p *config.Proxy, secure bool) (frame.FrameTransport, error) {
+	rawConn, err := dialToProxyServer(p)
+	if err != nil {
+		return nil, fmt.Errorf("trojan: connect to %s:%d fail: %w", p.Server, p.Port, err)
 	}
-	return r, nil
+	tlsConn, err := trojanTLSHandshake(rawConn, p)
+	if err != nil {
+		rawConn.Close()
+		return nil, err
+	}
+	if err := sendTrojanBindRequest(tlsConn, p, 0x02, p.Server, portForMode(BindModeP2P)); err != nil {
+		tlsConn.Close()
+		return nil, err
+	}
+	if secure {
+		secured, cn, err := secureActiveConn(tlsConn, p)
+		if err != nil {
+			tlsConn.Close()
+			return nil, err
+		}
+		return wrapSecuredP2PFrame(frame.NewStreamTransport(secured), cn, false), nil
+	}
+	return frame.NewStreamTransport(tlsConn), nil
 }
 
 func (trojanBindStrategy) SupportsP2P() bool { return true }

@@ -106,7 +106,7 @@ func TestHTunnelP2P_E2E(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	srv := &HTunnelServer{
 		BaseServer: BaseServer{
-			Mapping: &config.Mapping{Name: "ht-mesh-test", Port: port},
+			Mapping: &config.Mapping{Name: "ht-mesh-test", Port: port, P2PIdentityOptional: true},
 		},
 		Password: "testpw",
 	}
@@ -115,10 +115,11 @@ func TestHTunnelP2P_E2E(t *testing.T) {
 	defer httpSrv.Close()
 
 	d := &dialer.HTunnelDialer{BaseDialer: dialer.BaseDialer{Proxy: &config.Proxy{
-		Name:     "test-ht",
-		Type:     "h_tunnel",
-		URL:      fmt.Sprintf("http://127.0.0.1:%d/", port),
-		Password: "testpw",
+		Name:                "test-ht",
+		Type:                "h_tunnel",
+		URL:                 fmt.Sprintf("http://127.0.0.1:%d/", port),
+		Password:            "testpw",
+		P2PIdentityOptional: true,
 	}}}
 
 	tr, err := d.DialP2P()

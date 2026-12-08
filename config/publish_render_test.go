@@ -53,6 +53,9 @@ func TestRenderPublishYAMLAlwaysWritesSwitches(t *testing.T) {
 	if _, ok := p["path-mtu"]; ok {
 		t.Fatalf("path-mtu must not be published\n%s", data)
 	}
+	if _, ok := p["p2p-identity-optional"]; ok {
+		t.Fatalf("local identity policy must not be published\n%s", data)
+	}
 }
 
 func TestRenderPublishYAMLSubscriptionOverridesAndSwitches(t *testing.T) {

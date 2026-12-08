@@ -43,7 +43,9 @@ func RenderPublishYAML(tok *PublishToken, src PublishSources) ([]byte, error) {
 		p.DownRateLimiter = nil
 		p.P2P = boolValue(e.P2P)
 		p.P2PUDP = boolValue(e.P2PUDP)
-		p.P2PIdentityOptional = e.P2PIdentityOptional
+		// Identity mTLS policy is consumer-local and must never be controlled by
+		// a published subscription.
+		p.P2PIdentityOptional = false
 		p.UDP = boolValue(e.UDP)
 		p.V2 = e.V2
 
@@ -84,7 +86,6 @@ func (o publishProxy) MarshalYAML() (interface{}, error) {
 	}
 	setBool("p2p", o.p.P2P != nil && *o.p.P2P)
 	setBool("p2p-udp", o.p.P2PUDP != nil && *o.p.P2PUDP)
-	setBool("p2p-identity-optional", o.p.P2PIdentityOptional)
 	setBool("udp", o.p.UDP != nil && *o.p.UDP)
 	setBool("v2", o.p.V2)
 	return &node, nil

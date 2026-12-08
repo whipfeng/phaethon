@@ -76,6 +76,9 @@ func TestP2PIdentityOptionalSerialization(t *testing.T) {
 // consumer's local required policy always wins.
 func TestP2PIdentityOptionalOverride(t *testing.T) {
 	published := &Proxy{Name: "n", Type: ProxyTROJAN, P2PIdentityOptional: true}
+	if published.WithOverride(LinkOverride{}).IsP2PIdentityOptional() {
+		t.Fatal("subscription-provided optional must be ignored without a local override")
+	}
 	required := false
 	eff := published.WithOverride(LinkOverride{P2PIdentityOptional: &required})
 	if eff.IsP2PIdentityOptional() {

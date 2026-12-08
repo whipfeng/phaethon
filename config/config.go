@@ -51,7 +51,8 @@ type Proxy struct {
 	// that cannot present/verify node identities fails closed. true permits a
 	// legacy plaintext session when the local identity is absent (mixed-version
 	// rollout) and lets the active side fall back to plaintext on handshake
-	// failure. Subscription-provided values never relax a passive Requirement.
+	// failure. Identity policy is local-only: published/subscribed values are
+	// ignored; only a local LinkOverride may set the exception.
 	P2PIdentityOptional bool `yaml:"p2p-identity-optional,omitempty" json:"p2p-identity-optional,omitempty"`
 	// PathMTU is the underlay path MTU this link's UDP leg traverses, declared
 	// by the operator. Absent/0 means undeclared (keep the 1400 overlay
@@ -348,6 +349,9 @@ func (p *Proxy) WithOverride(ov LinkOverride) *Proxy {
 		return nil
 	}
 	cp := *p
+	// Identity policy is local-only. A subscription/published node may never
+	// weaken it; only an explicit local LinkOverride can set the exception.
+	cp.P2PIdentityOptional = false
 	applyLinkOverride(&cp, ov)
 	return &cp
 }

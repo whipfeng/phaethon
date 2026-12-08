@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -30,7 +31,7 @@ func CanonicalTopologyLSA(c *GossipClaimedSubnet) []byte {
 	sort.Strings(domains)
 
 	type linkKey struct {
-		node         string
+		node          string
 		local, remote uint16
 	}
 	links := make([]linkKey, 0, len(c.Neighbors))
@@ -67,6 +68,73 @@ func CanonicalTopologyLSA(c *GossipClaimedSubnet) []byte {
 		out = append(out, fmt.Sprintf("%s:%d:%d\n", k.node, k.local, k.remote)...)
 	}
 	return out
+}
+
+// CanonicalTopologyLSAV2 returns the domain-separated, deterministic encoding
+// of every origin-owned field that can affect routing. Relay state (Hop) and
+// signature fields are excluded. GossipNeighbor/GossipLink contain no maps, so
+// their JSON representation is canonical after sorting the outer lists.
+func CanonicalTopologyLSAV2(c *GossipClaimedSubnet) []byte {
+	routes := append([]string(nil), c.Routes...)
+	domains := append([]string(nil), c.Domains...)
+	sort.Strings(routes)
+	sort.Strings(domains)
+	neighbors := append([]GossipNeighbor(nil), c.Neighbors...)
+	for i := range neighbors {
+		links := append([]GossipLink(nil), neighbors[i].Links...)
+		sort.Slice(links, func(a, b int) bool {
+			ka, _ := json.Marshal(links[a])
+			kb, _ := json.Marshal(links[b])
+			return string(ka) < string(kb)
+		})
+		neighbors[i].Links = links
+	}
+	sort.Slice(neighbors, func(i, j int) bool { return neighbors[i].NodeID < neighbors[j].NodeID })
+	body := struct {
+		Format    string           `json:"format"`
+		Origin    string           `json:"origin"`
+		Version   uint64           `json:"version"`
+		Subnet    string           `json:"subnet"`
+		Routes    []string         `json:"routes"`
+		Domains   []string         `json:"domains"`
+		Neighbors []GossipNeighbor `json:"neighbors"`
+	}{"lsatop2", c.NodeID, c.Version, c.Subnet, routes, domains, neighbors}
+	out, _ := json.Marshal(body)
+	return out
+}
+
+// SignTopologyLSAV2 signs all routable LSA content, including Cost and MTU.
+func SignTopologyLSAV2(key crypto.PrivateKey, c *GossipClaimedSubnet) error {
+	ecKey, ok := key.(*ecdsa.PrivateKey)
+	if !ok {
+		return fmt.Errorf("identity: LSA v2 签名需要 ECDSA 私钥，得到 %T", key)
+	}
+	digest := sha256.Sum256(CanonicalTopologyLSAV2(c))
+	sig, err := ecdsa.SignASN1(rand.Reader, ecKey, digest[:])
+	if err != nil {
+		return fmt.Errorf("sign LSA v2: %w", err)
+	}
+	c.SigV2 = sig
+	return nil
+}
+
+// VerifyTopologyLSAV2 verifies the complete routable LSA against its origin.
+func VerifyTopologyLSAV2(c *GossipClaimedSubnet, originCert *x509.Certificate) error {
+	if c == nil || len(c.SigV2) == 0 {
+		return fmt.Errorf("identity: LSA 缺少 v2 签名")
+	}
+	if originCert == nil {
+		return fmt.Errorf("identity: origin 证书缺失")
+	}
+	pub, ok := originCert.PublicKey.(*ecdsa.PublicKey)
+	if !ok {
+		return fmt.Errorf("identity: origin 证书密钥 %T 非 ECDSA", originCert.PublicKey)
+	}
+	digest := sha256.Sum256(CanonicalTopologyLSAV2(c))
+	if !ecdsa.VerifyASN1(pub, digest[:], c.SigV2) {
+		return fmt.Errorf("identity: LSA v2 签名验证失败（选路内容被篡改？）")
+	}
+	return nil
 }
 
 // SignTopologyLSA 用 origin 节点私钥（identity/ 节点证书私钥，ECDSA P-256）

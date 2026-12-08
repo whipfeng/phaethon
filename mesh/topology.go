@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"phaethon/db"
 	"phaethon/identity"
 	"phaethon/util"
 )
@@ -159,6 +160,8 @@ type GossipClaimedSubnet struct {
 	// Sig 是 origin 对本 LSA 的签名（设计 §7）；旧节点不产出，接收方按
 	// 能力协商处理（optional 接受+标记，required 拒绝）。
 	Sig []byte `json:"sig,omitempty"`
+	// SigV2 覆盖全部选路内容（含 Cost/MTU）；旧节点忽略此字段。
+	SigV2 []byte `json:"sigV2,omitempty"`
 }
 
 // GossipTopologyEdge represents a topology edge in gossip messages.
@@ -214,7 +217,22 @@ const (
 	// 双方声明后：FSM 只认 Signal 帧，gossip 内嵌信令字段停止消费
 	// （保留发送兼容字段直至全网 v12）。
 	CapabilityLinkSignal = "link-signal"
+	// CapabilityCertSync means the peer supports digest/request certificate
+	// distribution instead of full per-frame bundles.
+	CapabilityCertSync = "cert-sync-v1"
 )
+
+// CertDigest is an unauthenticated cache hint; the DER itself is still checked
+// against CA, CN and roster before use.
+type CertDigest struct {
+	NodeID      string `json:"nodeId"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+type certRequestState struct {
+	fingerprint string
+	next        time.Time
+}
 
 // GossipInfo is the gossip payload exchanged between nodes.
 // hello and gossip use the same structure; hello is a superset with Cmd and ProtocolVersion.
@@ -279,6 +297,11 @@ type GossipInfo struct {
 	// 事故根因）。接收方逐个经 CA 链 + CN/名单核对入库。
 	Certs [][]byte `json:"certs,omitempty"`
 
+	// CertDigests 是新-新节点的证书目录摘要；CertRequests 请求指定 origin
+	// 的当前证书。响应复用 Certs，但只包含被请求的条目，不再每帧全量分发。
+	CertDigests  []CertDigest `json:"certDigests,omitempty"`
+	CertRequests []string     `json:"certRequests,omitempty"`
+
 	// LegMTU 是本端对本链路的 path-mtu 直声明（gossip v2 拆帧后的信令子集
 	// 字段，仅 FrameLinkSignal 携带）：0 = 未声明/撤销。
 	LegMTU uint16 `json:"legMtu,omitempty"`
@@ -315,6 +338,10 @@ type NodeLSA struct {
 	// Sig 是 type=LSATypeTopology 的原始作者签名（设计 §7）：origin 节点私钥
 	// 对 CanonicalTopologyLSA 的 ECDSA 签名；转发者原样搬运。
 	Sig []byte
+	// SigV2 是覆盖全部选路内容的新格式签名；旧节点忽略，新 relay 原样保留。
+	SigV2 []byte
+	// V2Verified 表示本副本已通过 origin 的 v2 端到端验签。
+	V2Verified bool
 
 	// Unverified 标记（设计 §10 步二）：optional 混跑期接受的无签名/无法验签
 	// LSA。required 模式（S9）将拒绝此类 LSA；观测口径见 UnverifiedOrigins。
@@ -389,18 +416,38 @@ type Topology struct {
 	sigCache map[string]bool
 	// certParseCache 证书解析缓存：DER sha256 → 证书（G4，消除每帧 x509 解析）。
 	certParseCache map[string]*x509.Certificate
+	// certRequested 防止目录摘要不一致时每个 gossip 周期重复拉取同一证书。
+	certRequested map[string]certRequestState
 }
 
 // NewTopology creates an empty topology owned by selfID.
 func NewTopology(selfID string) *Topology {
-	return &Topology{
+	t := &Topology{
 		lsaTable:         make(map[lsaKey]*NodeLSA),
 		lsaFloor:         make(map[lsaKey]uint64),
 		certTable:        make(map[string]*x509.Certificate),
 		unverifiedWarned: make(map[string]bool),
 		sigCache:         make(map[string]bool),
 		certParseCache:   make(map[string]*x509.Certificate),
+		certRequested:    make(map[string]certRequestState),
 		selfID:           selfID,
+	}
+	t.loadPersistedCertsLocked()
+	return t
+}
+
+func (t *Topology) loadPersistedCertsLocked() {
+	if !db.IsInitialized() || identity.Current() == nil {
+		return
+	}
+	cached, err := db.ListNodeCertCache()
+	if err != nil {
+		return
+	}
+	for nodeID, der := range cached {
+		if err := t.setPeerCertLocked(nodeID, der); err != nil {
+			_ = db.DeleteNodeCertCache(nodeID)
+		}
 	}
 }
 
@@ -463,7 +510,59 @@ func (t *Topology) setPeerCertLocked(nodeID string, certDER []byte) error {
 		}
 	}
 	t.certTable[nodeID] = cert
+	if db.IsInitialized() {
+		_ = db.PutNodeCertCache(nodeID, certDER)
+	}
 	return nil
+}
+
+// ReconcileCertsWithRoster evicts certificates that a newer roster no longer
+// authorizes and invalidates their topology LSAs. It returns true when routes
+// may have changed.
+func (t *Topology) ReconcileCertsWithRoster() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	id := identity.Current()
+	rosterLSA := t.lsaTable[lsaKey{typ: LSATypeRoster, origin: RosterOrigin}]
+	if id == nil || rosterLSA == nil || rosterLSA.Roster == nil {
+		return false
+	}
+	allowed := make(map[string]string, len(rosterLSA.Roster.Entries))
+	for _, e := range rosterLSA.Roster.Entries {
+		allowed[strings.ToLower(e.NodeID)] = strings.ToLower(e.Fingerprint)
+	}
+	changed := false
+	for nodeID, cert := range t.certTable {
+		fp := certFingerprint(cert.Raw)
+		if want, ok := allowed[strings.ToLower(nodeID)]; ok && want == strings.ToLower(fp) {
+			continue
+		}
+		delete(t.certTable, nodeID)
+		changed = true
+		if db.IsInitialized() {
+			_ = db.DeleteNodeCertCache(nodeID)
+		}
+		for key, l := range t.lsaTable {
+			typ := key.typ
+			if typ == 0 {
+				typ = LSATypeTopology
+			}
+			if typ != LSATypeTopology || l.Origin != nodeID {
+				continue
+			}
+			if l.Version > t.lsaFloor[key] {
+				t.lsaFloor[key] = l.Version
+			}
+			delete(t.lsaTable, key)
+			changed = true
+		}
+		for key := range t.sigCache {
+			if strings.Contains(key, "|"+nodeID+"|") {
+				delete(t.sigCache, key)
+			}
+		}
+	}
+	return changed
 }
 
 // setPeerCertFromDER validates and stores a certificate-bundle entry; the
@@ -506,6 +605,89 @@ func (t *Topology) CertBundle(origins []string) [][]byte {
 	return out
 }
 
+func certFingerprint(der []byte) string {
+	return fmt.Sprintf("%x", sha256.Sum256(der))
+}
+
+func (t *Topology) certDigestsLocked() []CertDigest {
+	out := make([]CertDigest, 0, len(t.certTable)+1)
+	seen := make(map[string]bool)
+	if id := identity.Current(); id != nil && len(id.Certificate.Certificate) > 0 {
+		der := id.Certificate.Certificate[0]
+		out = append(out, CertDigest{NodeID: id.NodeID, Fingerprint: certFingerprint(der)})
+		seen[id.NodeID] = true
+	}
+	for nodeID, cert := range t.certTable {
+		if seen[nodeID] || cert == nil {
+			continue
+		}
+		out = append(out, CertDigest{NodeID: nodeID, Fingerprint: certFingerprint(cert.Raw)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
+	return out
+}
+
+// CertDigests exports cache hints for the current certificate directory.
+func (t *Topology) CertDigests() []CertDigest {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.certDigestsLocked()
+}
+
+// CertsFor returns only the certificates explicitly requested by a peer.
+func (t *Topology) CertsFor(nodeIDs []string) [][]byte {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	out := make([][]byte, 0, len(nodeIDs))
+	seen := make(map[string]bool)
+	for _, nodeID := range nodeIDs {
+		if nodeID == "" || seen[nodeID] || len(out) >= 16 {
+			continue
+		}
+		seen[nodeID] = true
+		if id := identity.Current(); id != nil && id.NodeID == nodeID && len(id.Certificate.Certificate) > 0 {
+			out = append(out, id.Certificate.Certificate[0])
+			continue
+		}
+		if cert := t.certTable[nodeID]; cert != nil {
+			out = append(out, cert.Raw)
+		}
+	}
+	return out
+}
+
+// NoteCertDigests records directory hints and returns origins whose certificate
+// should be pulled. Hints are unauthenticated; SetPeerCert still validates DER.
+func (t *Topology) NoteCertDigests(digests []CertDigest, backoff time.Duration) []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	current := make(map[string]string, len(t.certTable)+1)
+	for nodeID, cert := range t.certTable {
+		if cert != nil {
+			current[nodeID] = certFingerprint(cert.Raw)
+		}
+	}
+	if id := identity.Current(); id != nil && len(id.Certificate.Certificate) > 0 {
+		current[id.NodeID] = certFingerprint(id.Certificate.Certificate[0])
+	}
+	var out []string
+	for _, d := range digests {
+		if d.NodeID == "" || d.NodeID == t.selfID || current[d.NodeID] == d.Fingerprint {
+			continue
+		}
+		if st, ok := t.certRequested[d.NodeID]; ok && st.fingerprint == d.Fingerprint && now.Before(st.next) {
+			continue
+		}
+		t.certRequested[d.NodeID] = certRequestState{fingerprint: d.Fingerprint, next: now.Add(backoff)}
+		out = append(out, d.NodeID)
+		if len(out) >= 16 {
+			break
+		}
+	}
+	return out
+}
+
 // PeerCert 返回缓存的 origin 证书（可能 nil：尚未收到其分发）。外部调用用；
 // 持有 t.mu 的内部路径直接读 t.certTable。
 func (t *Topology) PeerCert(nodeID string) *x509.Certificate {
@@ -519,6 +701,23 @@ func (t *Topology) PeerCert(nodeID string) *x509.Certificate {
 func (t *Topology) SetIdentityRequired(required bool) {
 	t.mu.Lock()
 	t.identityRequired = required
+	if required {
+		// 已进入 LSDB 的旧格式副本不会因开关翻转自动失效。清除并把版本写入
+		// floor，阻止同版本旧副本在证书缺失窗口内被重新拉回。
+		for key, l := range t.lsaTable {
+			typ := key.typ
+			if typ == 0 {
+				typ = LSATypeTopology
+			}
+			if typ != LSATypeTopology || l.V2Verified {
+				continue
+			}
+			if l.Version > t.lsaFloor[key] {
+				t.lsaFloor[key] = l.Version
+			}
+			delete(t.lsaTable, key)
+		}
+	}
 	t.mu.Unlock()
 }
 
@@ -883,55 +1082,67 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 		if cs.NodeID == t.selfID {
 			continue
 		}
-		// LSA 原始作者验签（设计 §7）+ untrusted 语义（设计 §10 步二）：
-		//   1) 签名在场且 origin 证书已知、本节点有身份 → 必须验证通过，篡改/
-		//      冒充丢弃；
-		//   2) 双方都有身份能力（sender.SupportsIdentity 且本节点有身份）但
-		//      LSA 无签名或无法验签 → 强制验签语义，拒绝；
-		//   3) 对端旧版本（无身份能力）→ optional 接受，标记 Unverified 并
-		//      按 origin 一次性告警；required 模式（S9）将无条件拒绝。
-		// G4：验签结果缓存（origin|version|sigHash → bool），同一 LSA 周期性
-		// 重复收到时不再逐次 ECDSA。
-		verified := false
-		if len(cs.Sig) > 0 {
-			if originCert := t.certTable[cs.NodeID]; originCert != nil && identity.Current() != nil {
-				sigKey := fmt.Sprintf("%s|%d|%x", cs.NodeID, cs.Version, sha256.Sum256(cs.Sig))
-				if okRes, cached := t.sigCache[sigKey]; cached {
+		// 双签名迁移：v1 保持旧节点兼容；v2 覆盖 Cost/MTU 等全部选路内容。
+		// optional 接受旧格式并标记；required 只接受通过 origin v2 验签的 LSA。
+		verifiedV1, verifiedV2 := false, false
+		if originCert := t.certTable[cs.NodeID]; originCert != nil && identity.Current() != nil {
+			check := func(tag string, sig []byte, verify func() error) (bool, error) {
+				key := fmt.Sprintf("%s|%s|%d|%x|%x", tag, cs.NodeID, cs.Version, sha256.Sum256(originCert.Raw), sha256.Sum256(sig))
+				if okRes, cached := t.sigCache[key]; cached {
 					if !okRes {
-						util.LogModuleWarn("mesh", "LSA from %s rejected: cached invalid signature", cs.NodeID)
-						continue
+						return false, fmt.Errorf("cached invalid %s signature", tag)
 					}
-					verified = true
-				} else if err := VerifyTopologyLSA(&cs, originCert); err != nil {
-					t.sigCache[sigKey] = false
+					return true, nil
+				}
+				if err := verify(); err != nil {
+					if len(t.sigCache) > 4096 {
+						t.sigCache = make(map[string]bool)
+					}
+					t.sigCache[key] = false
+					return false, err
+				}
+				if len(t.sigCache) > 4096 {
+					t.sigCache = make(map[string]bool)
+				}
+				t.sigCache[key] = true
+				return true, nil
+			}
+			if len(cs.Sig) > 0 {
+				ok, err := check("v1", cs.Sig, func() error { return VerifyTopologyLSA(&cs, originCert) })
+				if err != nil {
 					util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
 					continue
-				} else {
-					t.sigCache[sigKey] = true
-					verified = true
 				}
+				verifiedV1 = ok
+			}
+			if len(cs.SigV2) > 0 {
+				ok, err := check("v2", cs.SigV2, func() error { return VerifyTopologyLSAV2(&cs, originCert) })
+				if err != nil {
+					util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
+					continue
+				}
+				verifiedV2 = ok
 			}
 		}
+		verified := verifiedV1 || verifiedV2
+		if t.identityRequired && !verifiedV2 {
+			util.LogModuleWarn("mesh", "LSA from %s rejected: 缺少有效 v2 origin 签名（required 模式）", cs.NodeID)
+			continue
+		}
 		bothCapable := sender.SupportsIdentity() && identity.Current() != nil
-		if !verified {
-			// required 模式（设计 §10 步三）：无条件拒绝未验签 LSA。
-			if t.identityRequired {
-				util.LogModuleWarn("mesh", "LSA from %s rejected: unsigned/unverifiable（required 模式）", cs.NodeID)
-				continue
+		if !verified && !t.unverifiedWarned[cs.NodeID] {
+			if bothCapable {
+				util.LogModuleWarn("mesh", "LSA from %s accepted UNVERIFIED（bothCapable 混跑期；required 待 v2 全覆盖）", cs.NodeID)
+			} else {
+				util.LogModuleWarn("mesh", "LSA from %s accepted UNVERIFIED（optional 混跑期）", cs.NodeID)
 			}
-			// optional 混跑（设计 §10 步二修订 2026-12-08）：验不过一律
-			// untrusted 接受 + 按 origin 一次性告警，不再因 bothCapable 拒绝
-			// ——原"强制验签"语义在证书仅一跳自举的现实下会拒绝所有多跳中继
-			// LSA（原节点证书到不了两跳以外），拓扑塌缩为 1 跳邻域（2026-12-08
-			// 全网事故根因）。强制验签待 Certs 多跳分发落地后随 required 启用。
-			if !t.unverifiedWarned[cs.NodeID] {
-				if bothCapable {
-					util.LogModuleWarn("mesh", "LSA from %s accepted UNVERIFIED（bothCapable 混跑期；强制验签待证书多跳分发后启用）", cs.NodeID)
-				} else {
-					util.LogModuleWarn("mesh", "LSA from %s accepted UNVERIFIED（optional 混跑期）", cs.NodeID)
-				}
-				t.unverifiedWarned[cs.NodeID] = true
-			}
+			t.unverifiedWarned[cs.NodeID] = true
+		}
+		// 已验签 LSA 只能使用签名体中的 per-LSA 路由/域名；top-level flat 字段
+		// 未签名，任何已验签副本都不得用它们覆盖 origin 内容。
+		if verified {
+			routes = append([]string(nil), cs.Routes...)
+			domains = append([]string(nil), cs.Domains...)
 		}
 		adv := &NodeLSA{
 			Type:       LSATypeTopology,
@@ -942,6 +1153,8 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 			Routes:     routes,
 			Domains:    domains,
 			Sig:        cs.Sig,
+			SigV2:      cs.SigV2,
+			V2Verified: verifiedV2,
 			Unverified: !verified,
 			via:        senderID,
 		}
@@ -1090,7 +1303,8 @@ func compareGossipNeighbors(a, b GossipNeighbor) bool {
 		if a.Links[i].LocalSeq != b.Links[i].LocalSeq ||
 			a.Links[i].RemoteSeq != b.Links[i].RemoteSeq ||
 			a.Links[i].FriendlyName != b.Links[i].FriendlyName ||
-			a.Links[i].Cost != b.Links[i].Cost {
+			a.Links[i].Cost != b.Links[i].Cost ||
+			a.Links[i].LegMTU != b.Links[i].LegMTU {
 			return false
 		}
 	}

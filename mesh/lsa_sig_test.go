@@ -6,6 +6,20 @@ import (
 	"phaethon/identity"
 )
 
+func cloneClaim(c GossipClaimedSubnet) GossipClaimedSubnet {
+	out := c
+	out.Routes = append([]string(nil), c.Routes...)
+	out.Domains = append([]string(nil), c.Domains...)
+	out.Sig = append([]byte(nil), c.Sig...)
+	out.SigV2 = append([]byte(nil), c.SigV2...)
+	out.Neighbors = make([]GossipNeighbor, len(c.Neighbors))
+	for i, n := range c.Neighbors {
+		out.Neighbors[i] = n
+		out.Neighbors[i].Links = append([]GossipLink(nil), n.Links...)
+	}
+	return out
+}
+
 // TestCanonicalTopologyLSADeterministic：规范签名体确定性——邻居顺序无关、
 // 质量字段（RTT/丢包）不参与签名（它们每 ping 周期变化且不触发重洪泛）。
 func TestCanonicalTopologyLSADeterministic(t *testing.T) {
@@ -26,16 +40,29 @@ func TestCanonicalTopologyLSADeterministic(t *testing.T) {
 		t.Fatal("canonical bytes must be order-independent")
 	}
 
-	c := a
-	c.Neighbors[0].Links[0].SRTT = 42.0 // 质量字段不进签名
+	c := cloneClaim(a)
+	c.Neighbors[0].Links[0].SRTT = 42.0 // v1 质量字段不进签名
 	if string(CanonicalTopologyLSA(&a)) != string(CanonicalTopologyLSA(&c)) {
-		t.Fatal("quality fields must not affect signature body")
+		t.Fatal("v1 quality fields must not affect signature body")
 	}
 
-	d := a
+	d := cloneClaim(a)
 	d.Version = 6
 	if string(CanonicalTopologyLSA(&a)) == string(CanonicalTopologyLSA(&d)) {
 		t.Fatal("version must affect signature body")
+	}
+
+	v2a := cloneClaim(a)
+	v2a.Neighbors[0].Links[0].Cost = 20
+	v2b := cloneClaim(v2a)
+	v2b.Neighbors[0].Links[0].LegMTU = 1280
+	if string(CanonicalTopologyLSAV2(&v2a)) == string(CanonicalTopologyLSAV2(&v2b)) {
+		t.Fatal("v2 must cover Cost and LegMTU")
+	}
+	v2c := cloneClaim(v2a)
+	v2c.Neighbors[0].Links[0].SRTT = 42
+	if string(CanonicalTopologyLSAV2(&v2a)) == string(CanonicalTopologyLSAV2(&v2c)) {
+		t.Fatal("v2 must cover legacy cost-fallback quality fields")
 	}
 }
 
@@ -80,6 +107,40 @@ func TestSignVerifyTopologyLSA(t *testing.T) {
 	}
 	if err := VerifyTopologyLSA(&rogueClaim, originCert); err == nil {
 		t.Fatal("LSA signed by wrong key must fail (冒充检测)")
+	}
+}
+
+func TestDualSignCostTamperOnlyBreaksV2(t *testing.T) {
+	caKey, caDER, _, caPool := testCA(t)
+	id := newTestIdentity(t, "nodeX", caKey, caDER, caPool)
+	claim := GossipClaimedSubnet{
+		NodeID:  "nodeX",
+		Version: 1,
+		Subnet:  "203.0.113.0/16",
+		Neighbors: []GossipNeighbor{{
+			NodeID: "peer",
+			Links:  []GossipLink{{LocalSeq: 1, RemoteSeq: 2, Cost: 20, LegMTU: 1280}},
+		}},
+	}
+	if err := SignTopologyLSA(id.Certificate.PrivateKey, &claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := SignTopologyLSAV2(id.Certificate.PrivateKey, &claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyTopologyLSA(&claim, id.Leaf); err != nil {
+		t.Fatalf("v1 verify: %v", err)
+	}
+	if err := VerifyTopologyLSAV2(&claim, id.Leaf); err != nil {
+		t.Fatalf("v2 verify: %v", err)
+	}
+	tampered := cloneClaim(claim)
+	tampered.Neighbors[0].Links[0].Cost = 1
+	if err := VerifyTopologyLSA(&tampered, id.Leaf); err != nil {
+		t.Fatalf("v1 intentionally excludes Cost: %v", err)
+	}
+	if err := VerifyTopologyLSAV2(&tampered, id.Leaf); err == nil {
+		t.Fatal("v2 must reject Cost tampering")
 	}
 }
 
@@ -250,5 +311,78 @@ func TestRequiredModeRejectsUnsignedAlways(t *testing.T) {
 	topo.SetIdentityRequired(false)
 	if accepted, _ := topo.UpdateGossip(sender, GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{unsigned}}); !accepted {
 		t.Fatal("optional mode should accept legacy LSA")
+	}
+}
+
+func TestRequiredModeRequiresV2AndPurgesLegacy(t *testing.T) {
+	caKey, caDER, _, caPool := testCA(t)
+	self := newTestIdentity(t, "self", caKey, caDER, caPool)
+	identity.SetCurrent(self)
+	t.Cleanup(func() { identity.SetCurrent(nil) })
+	origin := newTestIdentity(t, "nodeX", caKey, caDER, caPool)
+
+	topo := NewTopology("self")
+	sender := &sigTestSender{fakePeerSender{identityCapable: true}}
+	topo.RegisterPeer(sender)
+	legacy := GossipClaimedSubnet{NodeID: "nodeX", Version: 1, Subnet: "203.0.113.0/16"}
+	if err := SignTopologyLSA(origin.Certificate.PrivateKey, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if accepted, _ := topo.UpdateGossip(sender, GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{legacy}, Cert: origin.Certificate.Certificate[0]}); !accepted {
+		t.Fatal("optional should accept v1-only LSA")
+	}
+	if l := topo.GetLSA("nodeX"); l == nil || l.V2Verified {
+		t.Fatalf("v1-only LSA must be stored without v2 verification: %+v", l)
+	}
+
+	topo.SetIdentityRequired(true)
+	if l := topo.GetLSA("nodeX"); l != nil {
+		t.Fatal("required switch must purge non-v2 LSAs")
+	}
+
+	signedV2 := legacy
+	signedV2.Version = 2
+	if err := SignTopologyLSA(origin.Certificate.PrivateKey, &signedV2); err != nil {
+		t.Fatal(err)
+	}
+	if err := SignTopologyLSAV2(origin.Certificate.PrivateKey, &signedV2); err != nil {
+		t.Fatal(err)
+	}
+	if accepted, _ := topo.UpdateGossip(sender, GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{signedV2}}); !accepted {
+		t.Fatal("required should accept valid v2 LSA")
+	}
+	l := topo.GetLSA("nodeX")
+	if l == nil || !l.V2Verified || l.Unverified {
+		t.Fatalf("stored LSA = %+v, want V2Verified and verified", l)
+	}
+}
+
+func TestSignedLSARejectsFlatRouteInjection(t *testing.T) {
+	caKey, caDER, _, caPool := testCA(t)
+	self := newTestIdentity(t, "self", caKey, caDER, caPool)
+	identity.SetCurrent(self)
+	t.Cleanup(func() { identity.SetCurrent(nil) })
+	origin := newTestIdentity(t, "nodeX", caKey, caDER, caPool)
+
+	topo := NewTopology("self")
+	sender := &sigTestSender{fakePeerSender{identityCapable: true}}
+	topo.RegisterPeer(sender)
+	claim := GossipClaimedSubnet{NodeID: "nodeX", Version: 1, Subnet: "203.0.113.0/16"}
+	if err := SignTopologyLSA(origin.Certificate.PrivateKey, &claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := SignTopologyLSAV2(origin.Certificate.PrivateKey, &claim); err != nil {
+		t.Fatal(err)
+	}
+	info := GossipInfo{
+		ClaimedSubnets: []GossipClaimedSubnet{claim},
+		Routes:         []GossipRoute{{NodeID: "nodeX", Prefix: "10.99.0.0/16"}},
+		Cert:           origin.Certificate.Certificate[0],
+	}
+	if accepted, _ := topo.UpdateGossip(sender, info); !accepted {
+		t.Fatal("valid dual-signed LSA should be accepted")
+	}
+	if l := topo.GetLSA("nodeX"); len(l.Routes) != 0 {
+		t.Fatalf("unsigned flat routes injected into signed LSA: %v", l.Routes)
 	}
 }

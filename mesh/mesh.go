@@ -667,6 +667,13 @@ func (m *MeshManager) SetDataDir(dataDir string) {
 func (m *MeshManager) SetIdentityRequired(required bool) {
 	m.topology.SetIdentityRequired(required)
 	util.LogModuleInfo("mesh", "identity mode: %s", map[bool]string{true: "required", false: "optional"}[required])
+	if required {
+		select {
+		case m.criticalCh <- meshEvent{kind: recomputeRoute}:
+		default:
+		}
+		m.TriggerGossip()
+	}
 }
 
 // checkSubnetConflict checks if our subnet conflicts with any claimed subnet.
@@ -2710,11 +2717,13 @@ func (m *MeshManager) criticalWorker() {
 				info := ev.gossip
 				util.LogModuleDebug("mesh", "[MESH] gossip from %s: routes=%d domainSuffixes=%d claimedSubnets=%d",
 					ev.sender.GetNodeID(), len(info.Routes), len(info.DomainSuffixes), len(info.ClaimedSubnets))
+				m.respondCertRequests(ev.sender, info.CertRequests)
 				if accepted, _ := m.topology.UpdateGossip(ev.sender, info); accepted {
 					m.updateTopologySnapshot()
 					m.recomputeRoutes()
 					db.BumpRuntimeVersion("mesh")
 				}
+				m.requestMissingCerts(ev.sender, info.CertDigests)
 				// LSDB 摘要对账（设计 §7）：本端更新者推送、对端更新者拉取。
 				m.handleDigestSync(ev.sender, info.Digests)
 				// 名单 LSA：CA 签名验证后入 LSDB（设计 §8）。
@@ -2728,6 +2737,50 @@ func (m *MeshManager) criticalWorker() {
 				m.recomputeRoutes()
 			}
 		}
+	}
+}
+
+func peerSupportsCertSync(sender PeerSender) bool {
+	p, ok := sender.(interface{ SupportsCertSync() bool })
+	return ok && p.SupportsCertSync()
+}
+
+func (m *MeshManager) respondCertRequests(sender PeerSender, requests []string) {
+	if len(requests) == 0 || !peerSupportsCertSync(sender) {
+		return
+	}
+	certs := m.topology.CertsFor(requests)
+	if len(certs) == 0 {
+		return
+	}
+	info := GossipInfo{
+		Cmd:                "gossip",
+		ProtocolVersion:    P2PProtocolVersion,
+		MinProtocolVersion: P2PProtocolVersionMin,
+		CertDigests:        m.topology.CertDigests(),
+		Certs:              certs,
+	}
+	if data, err := json.Marshal(info); err == nil {
+		sender.SendGossip(data)
+	}
+}
+
+func (m *MeshManager) requestMissingCerts(sender PeerSender, digests []CertDigest) {
+	if len(digests) == 0 || !peerSupportsCertSync(sender) {
+		return
+	}
+	missing := m.topology.NoteCertDigests(digests, 30*time.Second)
+	if len(missing) == 0 {
+		return
+	}
+	info := GossipInfo{
+		Cmd:                "gossip",
+		ProtocolVersion:    P2PProtocolVersion,
+		MinProtocolVersion: P2PProtocolVersionMin,
+		CertRequests:       missing,
+	}
+	if data, err := json.Marshal(info); err == nil {
+		sender.SendGossip(data)
 	}
 }
 
@@ -2772,12 +2825,13 @@ func (m *MeshManager) handleDigestSync(sender PeerSender, digests []LSADigest) {
 				Routes:    l.Routes,
 				Domains:   l.Domains,
 				Sig:       l.Sig,
+				SigV2:     l.SigV2,
 			})
 		}
 	}
-	// 证书束随推送走（G3 修订）：推送的签名 LSA 的 origin 证书必须同步可达，
-	// 否则接收方无法验签（多跳证书分发）。
-	if len(pushOrigins) > 0 {
+	if peerSupportsCertSync(sender) {
+		info.CertDigests = m.topology.CertDigests()
+	} else if len(pushOrigins) > 0 {
 		info.Certs = m.topology.CertBundle(pushOrigins)
 	}
 	if info.ClaimedSubnets != nil || info.Rosters != nil {
@@ -2805,6 +2859,7 @@ func (m *MeshManager) handleRosters(sender PeerSender, rosters []RosterLSA) {
 	if id != nil {
 		caCert, _ = identity.CACertFromPEM(id.CACertPEM)
 	}
+	rosterChanged := false
 	for i := range rosters {
 		r := rosters[i]
 		if id == nil {
@@ -2825,10 +2880,16 @@ func (m *MeshManager) handleRosters(sender PeerSender, rosters []RosterLSA) {
 		})
 		m.topology.mu.Unlock()
 		if accepted {
+			rosterChanged = true
 			util.LogModuleInfo("mesh", "[MESH] cert roster updated: epoch=%d entries=%d (via %s)",
 				r.Epoch, len(r.Entries), sender.GetNodeID())
-			db.BumpRuntimeVersion("mesh")
 		}
+	}
+	if rosterChanged {
+		if m.topology.ReconcileCertsWithRoster() {
+			m.recomputeRoutes()
+		}
+		db.BumpRuntimeVersion("mesh")
 	}
 }
 
@@ -2865,6 +2926,9 @@ func (m *MeshManager) PublishRoster(r *RosterLSA) error {
 		return fmt.Errorf("名单未被 LSDB 接受（epoch %d 不高于现有版本）", r.Epoch)
 	}
 	util.LogModuleInfo("mesh", "[MESH] cert roster published: epoch=%d entries=%d", r.Epoch, len(r.Entries))
+	if m.topology.ReconcileCertsWithRoster() {
+		m.recomputeRoutes()
+	}
 	db.BumpRuntimeVersion("mesh")
 	m.TriggerGossip()
 	return nil
@@ -2920,12 +2984,14 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 					Routes:    l.Routes,
 					Domains:   l.Domains,
 					Sig:       l.Sig,
+					SigV2:     l.SigV2,
 				})
 			}
 		}
 	}
-	// 证书束随拉取响应走（G3 修订）：所回 LSA 的 origin 证书同步可达。
-	if len(pullOrigins) > 0 {
+	if peerSupportsCertSync(sender) {
+		info.CertDigests = m.topology.CertDigests()
+	} else if len(pullOrigins) > 0 {
 		info.Certs = m.topology.CertBundle(pullOrigins)
 	}
 	if info.ClaimedSubnets == nil && info.Rosters == nil {
@@ -3067,6 +3133,9 @@ func (m *MeshManager) floodLSDB() {
 		if err := SignTopologyLSA(id.Certificate.PrivateKey, &ownLSA); err != nil {
 			util.LogModuleWarn("mesh", "sign own LSA: %v", err)
 		}
+		if err := SignTopologyLSAV2(id.Certificate.PrivateKey, &ownLSA); err != nil {
+			util.LogModuleWarn("mesh", "sign own LSA v2: %v", err)
+		}
 	}
 
 	// The flooded link-state database. Every entry is forwarded verbatim with
@@ -3085,6 +3154,7 @@ func (m *MeshManager) floodLSDB() {
 	if id := identity.Current(); id != nil && len(id.Certificate.Certificate) > 0 {
 		certBundle = append([][]byte{id.Certificate.Certificate[0]}, certBundle...)
 	}
+	certDigests := m.topology.CertDigests()
 
 	debug := util.GetModuleLogLevel("mesh") <= util.LogLevelDebug
 	for _, peer := range allPeers {
@@ -3110,6 +3180,7 @@ func (m *MeshManager) floodLSDB() {
 				Routes:    l.Routes,
 				Domains:   l.Domains,
 				Sig:       l.Sig,
+				SigV2:     l.SigV2,
 			})
 		}
 
@@ -3119,13 +3190,16 @@ func (m *MeshManager) floodLSDB() {
 			Seq:             peer.Sender.GetLocalSeq(), // 对端用它设置 RemoteSeq（§5.3）
 			ClaimedSubnets:  claims,
 		}
-		// 节点证书随 gossip 分发（设计 §7 证书自举）：供对端建立 LSA 验签能力。
-		if id := identity.Current(); id != nil && len(id.Certificate.Certificate) > 0 {
-			info.Cert = id.Certificate.Certificate[0]
+		if peerSupportsCertSync(peer.Sender) {
+			// New-new：只发摘要，按需拉取 DER；不再每帧携带证书束。
+			info.CertDigests = certDigests
+		} else {
+			// 旧节点不认识摘要：保留一次性兼容的全量束，直至全网升级。
+			if id := identity.Current(); id != nil && len(id.Certificate.Certificate) > 0 {
+				info.Cert = id.Certificate.Certificate[0]
+			}
+			info.Certs = certBundle
 		}
-		// 证书束（G3 修订）：本帧全部 LSA origin 的节点证书随帧分发——
-		// 两跳以外 origin 的签名 LSA 才可验签（多跳证书分发）。
-		info.Certs = certBundle
 		// LSDB 摘要（版本向量）：对端据此双向对账（设计 §7）——本端更新者由
 		// 对端拉取，对端更新者由本端拉取；重启/分区恢复不再依赖下一次周期洪泛。
 		info.Digests = m.topologyDigests(ownLSA.Version)
@@ -3746,6 +3820,9 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 		if err := SignTopologyLSA(id.Certificate.PrivateKey, &own); err != nil {
 			util.LogModuleWarn("mesh", "sign own LSA (bootstrap): %v", err)
 		}
+		if err := SignTopologyLSAV2(id.Certificate.PrivateKey, &own); err != nil {
+			util.LogModuleWarn("mesh", "sign own LSA v2 (bootstrap): %v", err)
+		}
 	}
 
 	lsas := m.topology.GetLSAs()
@@ -3774,6 +3851,7 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 			Routes:    l.Routes,
 			Domains:   l.Domains,
 			Sig:       l.Sig,
+			SigV2:     l.SigV2,
 		})
 		for _, r := range l.Routes {
 			if _, canon, ok := canonicalCIDR(r); ok {
@@ -3794,17 +3872,8 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 	if id := identity.Current(); id != nil && len(id.Certificate.Certificate) > 0 {
 		info.Cert = id.Certificate.Certificate[0]
 	}
-	// 证书束（G3 修订）：本帧全部 LSA origin 的节点证书随帧分发
-	// （多跳证书分发，与 floodLSDB 同语义）。
-	bundleOrigins := make([]string, 0, len(claims)+1)
-	bundleOrigins = append(bundleOrigins, m.nodeID)
-	for _, cs := range claims {
-		bundleOrigins = append(bundleOrigins, cs.NodeID)
-	}
-	info.Certs = m.topology.CertBundle(bundleOrigins)
-	if id2 := identity.Current(); id2 != nil && len(id2.Certificate.Certificate) > 0 {
-		info.Certs = append([][]byte{id2.Certificate.Certificate[0]}, info.Certs...)
-	}
+	// Bootstrap 只带目录摘要；新对端按需拉取，旧对端由后续兼容洪泛补齐。
+	info.CertDigests = m.topology.CertDigests()
 	return info
 }
 

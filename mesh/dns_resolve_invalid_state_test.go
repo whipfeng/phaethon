@@ -13,26 +13,29 @@ import (
 // fakePeerSender satisfies PeerSender for CreateLinkNIC without a live peer.
 type fakePeerSender struct {
 	identityCapable bool
-	sent    [][]byte
-	linkNIC *LinkNIC // 可选：转发门测试用（下一跳 LegMTU 语义）
+	sent            [][]byte
+	gossipSent      [][]byte
+	linkNIC         *LinkNIC // 可选：转发门测试用（下一跳 LegMTU 语义）
 }
 
 func (f *fakePeerSender) Send(data []byte) error {
 	f.sent = append(f.sent, append([]byte(nil), data...))
 	return nil
 }
-func (f *fakePeerSender) SendGossip(data []byte)    {}
+func (f *fakePeerSender) SendGossip(data []byte) {
+	f.gossipSent = append(f.gossipSent, append([]byte(nil), data...))
+}
 func (f *fakePeerSender) SendGossipPull(data []byte) {}
 func (f *fakePeerSender) SendLinkSignal(data []byte) {}
 
-func (f *fakePeerSender) SupportsIdentity() bool { return f.identityCapable }
+func (f *fakePeerSender) SupportsIdentity() bool    { return f.identityCapable }
 func (f *fakePeerSender) GossipFields() (bool, int) { return false, 0 }
 func (f *fakePeerSender) LaneAckFields() (bool, bool, bool, []GossipLaneRx, int) {
 	return false, false, false, nil, 0
 }
 
 // MeshCapable mirrors the per-link gossip contract; tests do not use the MESH leg.
-func (f *fakePeerSender) MeshCapable() bool { return false }
+func (f *fakePeerSender) MeshCapable() bool       { return false }
 func (f *fakePeerSender) GetNodeID() string       { return "qgw" }
 func (f *fakePeerSender) GetProxyName() string    { return "" }
 func (f *fakePeerSender) GetLocalSeq() uint16     { return 0 }

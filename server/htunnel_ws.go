@@ -14,6 +14,7 @@ import (
 	"phaethon/db"
 	"phaethon/dialer"
 	"phaethon/frame"
+	"phaethon/identity"
 	"phaethon/reverse"
 	"phaethon/util"
 )
@@ -66,17 +67,76 @@ func (s *HTunnelServer) handleMeshWebSocket(w http.ResponseWriter, r *http.Reque
 	}
 	websocket.Handler(func(ws *websocket.Conn) {
 		raw, _ := r.Context().Value(wsRawConnKey{}).(net.Conn)
-		tr := frame.NewWSTransport(ws, raw, crypto.SealBody, crypto.OpenBody)
-		util.LogModuleInfo("htunnel", "[HT-WS] mesh websocket established: %s", r.RemoteAddr)
-		// handleP2PTransport blocks for a primary session, but returns
-		// immediately when the first frame is a StripeAttach (ownership of the
-		// transport moves to the existing session's stripe layer). Returning
-		// from this handler would close the socket, so keep it alive until the
-		// transport owner closes it.
-		// WS base: data stays on WS, so this link never advertises a MESH leg.
-		go handleP2PTransport(tr, "mesh-ws:"+r.RemoteAddr, s.Password, false)
-		<-tr.Done()
+		s.serveP2PMeshWebSocket(ws, raw, crypto, r.RemoteAddr)
 	}).ServeHTTP(w, r)
+}
+
+// serveP2PMeshWebSocket turns one mesh WebSocket into a P2P session. The first
+// decrypted WebSocket message is sniffed for an inner TLS record: a TLS peer
+// must complete full mutual identity authentication, while a legacy plaintext
+// peer is accepted only when the mapping is p2p-identity-optional (the already
+// received message is replayed into the frame transport unchanged).
+func (s *HTunnelServer) serveP2PMeshWebSocket(ws *websocket.Conn, raw net.Conn, crypto *util.HTunnelCrypto, remoteAddr string) {
+	ws.MaxPayloadBytes = 32 << 20
+
+	var msg []byte
+	if err := websocket.Message.Receive(ws, &msg); err != nil {
+		return
+	}
+	plain, err := crypto.OpenBody(msg)
+	if err != nil {
+		util.LogModuleWarn("p2p", "[HT-WS] mesh websocket body open failed from %s: %v", remoteAddr, err)
+		ws.Close()
+		return
+	}
+
+	if identity.IsTLSRecordPrefix(plain) {
+		conn := &wsServerConn{Conn: ws, crypto: crypto, buf: append([]byte(nil), plain...)}
+		secured, peerCN, herr := identity.ServerHandshake(conn, identity.Current(), 0)
+		if herr != nil {
+			util.LogModuleWarn("p2p", "[HT-WS] inner mTLS rejected from %s: %v", remoteAddr, herr)
+			conn.Close()
+			return
+		}
+		util.LogModuleInfo("htunnel", "[HT-WS] mesh websocket established (mTLS peerCN=%s): %s", peerCN, remoteAddr)
+		// WS base: data stays on WS, so this link never advertises a MESH leg.
+		s.serveP2PTransport(frame.NewStreamTransport(secured), "mesh-ws:"+remoteAddr, false, peerCN)
+		return
+	}
+
+	if !s.Mapping.IsP2PIdentityOptional() {
+		util.LogModuleWarn("p2p", "[HT-WS] plaintext mesh websocket rejected from %s (p2p-identity-optional=false)", remoteAddr)
+		ws.Close()
+		return
+	}
+
+	tr := frame.NewWSTransport(ws, raw, crypto.SealBody, crypto.OpenBody)
+	tr.PrependRecv(plain)
+	util.LogModuleInfo("htunnel", "[HT-WS] mesh websocket established (legacy plaintext): %s", remoteAddr)
+	s.serveP2PTransport(tr, "mesh-ws:"+remoteAddr, false, "")
+}
+
+// serveP2PTransport starts one P2P session and keeps the WebSocket alive until
+// the transport owner closes it. handleP2PTransport blocks for a primary
+// session but returns immediately when the first frame is a StripeAttach
+// (ownership moves to the existing session's stripe layer), so returning from
+// the handler must not close the socket early.
+func (s *HTunnelServer) serveP2PTransport(tr frame.FrameTransport, address string, meshCapable bool, peerCN string) {
+	cw := &closeWatch{FrameTransport: tr, done: make(chan struct{})}
+	go handleP2PTransport(cw, address, s.Password, meshCapable, peerCN)
+	<-cw.done
+}
+
+// closeWatch closes done exactly once when the owned transport is closed.
+type closeWatch struct {
+	frame.FrameTransport
+	done chan struct{}
+	once sync.Once
+}
+
+func (c *closeWatch) Close() error {
+	c.once.Do(func() { close(c.done) })
+	return c.FrameTransport.Close()
 }
 
 // handleTargetWebSocket serves one normal (non-mesh) proxy connection over a
@@ -120,7 +180,7 @@ func (s *HTunnelServer) handleBindWebSocket(w http.ResponseWriter, r *http.Reque
 			case reverse.BindPortControl:
 				handleControlConnection(conn, address)
 			case reverse.BindPortP2P:
-				handleP2PConnection(conn, address, s.Password, false)
+				handleP2PConnection(conn, address, s.Password, false, s.Mapping.IsP2PIdentityOptional())
 			default:
 				reverse.HandleReverseConnection(conn, address)
 			}

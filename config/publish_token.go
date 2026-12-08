@@ -14,16 +14,17 @@ const (
 // always explicit on the wire; source credentials/ports are looked up live so
 // editing the underlying mapping or subscription needs no republish.
 type PublishEntry struct {
-	Name       string `json:"name"`        // output node name
-	SourceKind string `json:"source_kind"` // "mapping" | "subscription"
-	SourceRef  string `json:"source_ref"`  // mapping name, or subscription name
-	NodeRef    string `json:"node_ref"`    // node name inside the subscription; empty for mappings
-	P2P        bool   `json:"p2p"`
-	P2PUDP     bool   `json:"p2p-udp"`
-	V2         bool   `json:"v2"`
-	UDP        bool   `json:"udp"`
-	Server     string `json:"server,omitempty"` // override advertised host; empty = <nodeid>.phn
-	Port       int    `json:"port,omitempty"`   // override advertised port; 0 = source port
+	Name                string `json:"name"`        // output node name
+	SourceKind          string `json:"source_kind"` // "mapping" | "subscription"
+	SourceRef           string `json:"source_ref"`  // mapping name, or subscription name
+	NodeRef             string `json:"node_ref"`    // node name inside the subscription; empty for mappings
+	P2P                 bool   `json:"p2p"`
+	P2PUDP              bool   `json:"p2p-udp"`
+	P2PIdentityOptional bool   `json:"p2p-identity-optional"`
+	V2                  bool   `json:"v2"`
+	UDP                 bool   `json:"udp"`
+	Server              string `json:"server,omitempty"` // override advertised host; empty = <nodeid>.phn
+	Port                int    `json:"port,omitempty"`   // override advertised port; 0 = source port
 }
 
 // PublishToken is both the credential and the publish configuration: one token

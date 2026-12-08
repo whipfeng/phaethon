@@ -1570,6 +1570,10 @@ function routeTreeRow(node, depth, path, expanded) {
     return wrap;
 }
 
+function topologyHasRTT(link) {
+    return link && Number.isFinite(Number(link.srtt)) && Number(link.srtt) > 0;
+}
+
 async function fetchMeshStatus() {
     const summaryEl = document.getElementById('mesh-summary');
     const card = document.getElementById('mesh-card');
@@ -1638,8 +1642,9 @@ async function fetchMeshStatus() {
                         return String(a.friendlyName || '').localeCompare(String(b.friendlyName || ''));
                     });
                     const qualities = ordered.map(link => {
-                        const srtt = (link.srtt !== undefined && link.srtt !== null) ? link.srtt.toFixed(1) : '?';
-                        const loss = link.lossRate ? (link.lossRate * 100).toFixed(1) : '0';
+                        const hasRTT = topologyHasRTT(link);
+                        const srtt = hasRTT ? link.srtt.toFixed(1) : '';
+                        const loss = link.lossRate ? (link.lossRate * 100).toFixed(1) : '0.0';
                         const retx = link.retransRate ? (link.retransRate * 100).toFixed(4) : '0';
                         const cost = (link.cost !== undefined && link.cost !== null) ? link.cost.toFixed(1) : '?';
                         const friendlyName = link.friendlyName || '';
@@ -1655,8 +1660,10 @@ async function fetchMeshStatus() {
 
                         const parts = [];
                         if (seqStr) parts.push(seqStr);
-                        parts.push(`${srtt}ms`);
-                        parts.push(`loss ${loss}%`);
+                        if (hasRTT) {
+                            parts.push(`${srtt}ms`);
+                            parts.push(`loss ${loss}%`);
+                        }
                         parts.push(`retx ${retx}%`);
                         parts.push(`cost ${cost}`);
                         if (friendlyName) parts.push(`(${friendlyName})`);
@@ -2244,8 +2251,10 @@ function showTopologyTooltip(link, clientX, clientY) {
         const e = ed.link;
         const parts = [`${ed.from} → ${ed.to}`];
         if (e.localSeq) parts.push('#' + e.localSeq);
-        if (e.srtt !== undefined && e.srtt !== null) parts.push('srtt ' + e.srtt.toFixed(1) + 'ms');
-        if (e.lossRate !== undefined && e.lossRate !== null) parts.push('loss ' + (e.lossRate * 100).toFixed(1) + '%');
+        if (topologyHasRTT(e.link)) {
+            parts.push('srtt ' + e.srtt.toFixed(1) + 'ms');
+            parts.push('loss ' + ((e.lossRate || 0) * 100).toFixed(1) + '%');
+        }
         if (e.retransRate > 0) parts.push('retx ' + (e.retransRate * 100).toFixed(3) + '%');
         if (e.cost !== undefined && e.cost !== null) parts.push('cost ' + e.cost.toFixed(1));
         if (e.friendlyName) parts.push(e.friendlyName);
@@ -2487,12 +2496,14 @@ function drawMeshTopology(localNodeId, peers, directPeers, fullTopology) {
                 // Full details (retx/cost/friendly) are in the hover tooltip.
                 if (_topologyState.showMetrics) group.edges.forEach(e => {
                     const isFromFirst = e.from === firstEdge.from;
-                    const srtt = (e.link.srtt !== undefined && e.link.srtt !== null) ? `${e.link.srtt.toFixed(0)}ms` : '?';
+                    const hasRTT = topologyHasRTT(e.link);
+                    const srtt = hasRTT ? `${e.link.srtt.toFixed(0)}ms` : '';
                     const loss = e.link.lossRate > 0 ? `${(e.link.lossRate * 100).toFixed(1)}%` : '0%';
+                    const cost = (e.link.cost !== undefined && e.link.cost !== null) ? e.link.cost.toFixed(0) : '?';
                     const localSeq = e.link.localSeq || '';
                     if (!localSeq) return;
 
-                    const text = `#${localSeq} ${srtt} ${loss}`;
+                    const text = hasRTT ? `#${localSeq} ${srtt} ${loss}` : `#${localSeq} cost ${cost}`;
                     ctx.font = labelFontPx + 'px -apple-system, sans-serif';
                     const m = ctx.measureText(text);
                     const ts = isFromFirst

@@ -66,9 +66,12 @@ func TestResolveOwnLSAVersionContentDriven(t *testing.T) {
 // TestUpsertRejectsSameVersionRefresh：中继重发的同版本副本绝不刷新 LastSeen
 // （反重写不变量——消失 origin 不可被中继复活）。
 func TestUpsertRejectsSameVersionRefresh(t *testing.T) {
+	neighbors := func(srtt float64) []GossipNeighbor {
+		return []GossipNeighbor{{NodeID: "nodeY", Links: []GossipLink{{LocalSeq: 1, RemoteSeq: 2, SRTT: srtt}}}}
+	}
 	topo := NewTopology("self")
 	topo.mu.Lock()
-	ok, _ := topo.upsertLSALocked(&NodeLSA{Type: LSATypeTopology, Origin: "nodeX", Version: 5, Subnet: "203.0.113.0/16"})
+	ok, _ := topo.upsertLSALocked(&NodeLSA{Type: LSATypeTopology, Origin: "nodeX", Version: 5, Subnet: "203.0.113.0/16", Neighbors: neighbors(10)})
 	topo.mu.Unlock()
 	if !ok {
 		t.Fatal("initial upsert failed")
@@ -77,20 +80,29 @@ func TestUpsertRejectsSameVersionRefresh(t *testing.T) {
 	first := stored.LastSeen
 
 	time.Sleep(5 * time.Millisecond)
-	// 同版本同内容重发（中继副本）→ 拒绝且 LastSeen 不刷新。
 	topo.mu.Lock()
-	topo.upsertLSALocked(&NodeLSA{Type: LSATypeTopology, Origin: "nodeX", Version: 5, Subnet: "203.0.113.0/16"})
+	topo.upsertLSALocked(&NodeLSA{Type: LSATypeTopology, Origin: "nodeX", Version: 5, Subnet: "203.0.113.0/16", Neighbors: neighbors(99)})
 	topo.mu.Unlock()
-	if got := topo.GetLSA("nodeX").LastSeen; !got.Equal(first) {
+	stored = topo.GetLSA("nodeX")
+	if !stored.LastSeen.Equal(first) {
 		t.Fatal("same-version replay must not refresh LastSeen（中继不可复活 origin）")
 	}
+	if got := stored.Neighbors[0].Links[0].SRTT; got != 10 {
+		t.Fatalf("same-version replay replaced display quality: %v", got)
+	}
 
-	// 更高版本 → 接受并刷新。
 	topo.mu.Lock()
-	topo.upsertLSALocked(&NodeLSA{Type: LSATypeTopology, Origin: "nodeX", Version: 6, Subnet: "203.0.113.0/16"})
+	ok, changed := topo.upsertLSALocked(&NodeLSA{Type: LSATypeTopology, Origin: "nodeX", Version: 6, Subnet: "203.0.113.0/16", Neighbors: neighbors(20)})
 	topo.mu.Unlock()
-	if got := topo.GetLSA("nodeX").LastSeen; !got.After(first) {
+	if !ok || changed {
+		t.Fatalf("display-only refresh accepted=%v contentChanged=%v, want true/false", ok, changed)
+	}
+	stored = topo.GetLSA("nodeX")
+	if !stored.LastSeen.After(first) {
 		t.Fatal("newer version must refresh LastSeen")
+	}
+	if got := stored.Neighbors[0].Links[0].SRTT; got != 20 {
+		t.Fatalf("new-version display quality = %v, want 20", got)
 	}
 }
 

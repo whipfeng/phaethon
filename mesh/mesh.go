@@ -1687,8 +1687,8 @@ type FullTopologyLink struct {
 	LocalSeq     uint16  `json:"localSeq"`               // local sequence number
 	RemoteSeq    uint16  `json:"remoteSeq"`              // remote sequence number
 	FriendlyName string  `json:"friendlyName,omitempty"` // display name (proxy name)
-	SRTT         float64 `json:"srtt"`                   // smoothed RTT in milliseconds
-	LossRate     float64 `json:"lossRate"`               // ping loss rate (0.0-1.0)
+	SRTT         float64 `json:"srtt,omitempty"`         // measured RTT in milliseconds (0 = no sample)
+	LossRate     float64 `json:"lossRate,omitempty"`     // measured ACK loss rate (0.0-1.0)
 	RetransRate  float64 `json:"retransRate,omitempty"`  // carrier TCP retransmission rate (0.0-1.0)
 	Cost         float64 `json:"cost"`                   // path cost
 	LegMTU       uint16  `json:"legMtu,omitempty"`       // declared underlay path MTU (0 = undeclared)
@@ -1760,13 +1760,18 @@ func (m *MeshManager) GetFullTopology() map[string]interface{} {
 				friendlyName = p.Sender.GetProxyName() // fallback
 			}
 
-			// Get link quality from qualityTracker
+			// Routing cost uses the full tracker state (including its prior); display
+			// values use real measurements only so the prior is not shown as RTT.
 			var srtt, lossRate, retransRate, cost float64
+			var displaySRTT, displayLoss float64
 			if m.qualityTracker != nil {
 				quality := m.qualityTracker.Get(peerID, localSeq)
 				avgRTT, loss, _ := quality.Stats()
 				srtt = float64(avgRTT) / float64(time.Millisecond) // Preserve sub-millisecond precision
 				lossRate = loss
+				if measuredRTT, measuredLoss, ok := quality.DisplayStats(); ok {
+					displaySRTT, displayLoss = quantizeDisplayQuality(measuredRTT, measuredLoss)
+				}
 				if r, ok := quality.RetransRate(); ok {
 					retransRate = r
 				}
@@ -1787,8 +1792,8 @@ func (m *MeshManager) GetFullTopology() map[string]interface{} {
 				LocalSeq:     localSeq,
 				RemoteSeq:    remoteSeq,
 				FriendlyName: friendlyName,
-				SRTT:         srtt,
-				LossRate:     lossRate,
+				SRTT:         displaySRTT,
+				LossRate:     displayLoss,
 				RetransRate:  retransRate,
 				Cost:         cost,
 				LegMTU:       p.Sender.GetLegMTU(),
@@ -3204,9 +3209,9 @@ func (m *MeshManager) buildOwnLSA(allPeers []*PeerInfo, advertise, domainSuffixe
 			FriendlyName: peer.Sender.GetFriendlyName(), // empty for passive peers
 			LegMTU:       peer.Sender.GetLegMTU(),       // 声明值：老节点兼容消费保留
 		}
-		// gossip v2 G3 修订：质量观测不洪泛原始 SRTT/loss，改为洪泛 origin
-		// 本地量化后的 Dijkstra 链路成本（OSPF metric 语义，15% 迟滞防抖）。
-		// 未测量（hasData=false）→ Cost=0，消费端应用无数据基线。
+		// Cost 是 origin 本地量化后的 Dijkstra 链路成本（OSPF metric 语义，
+		// 15% 迟滞防抖），也是新格式节点的唯一选路质量输入。原始 SRTT/loss
+		// 由 resolveOwnLSAVersion 作为展示快照附加，不参与 routable 内容比较。
 		if m.qualityTracker != nil {
 			if cost, hasData := linkCostForPeer(m, peer.Sender); hasData {
 				q := m.qualityTracker.Get(nodeID, localSeq)
@@ -3269,6 +3274,57 @@ func (m *MeshManager) bumpOwnLSAVersionLocked() uint64 {
 	return m.ownLSAVer
 }
 
+func quantizeDisplayQuality(srtt time.Duration, loss float64) (float64, float64) {
+	ms := math.Round(float64(srtt) / float64(time.Millisecond))
+	if ms < 1 {
+		ms = 1
+	}
+	loss = math.Max(0, math.Min(1, loss))
+	return ms, math.Round(loss*1000) / 1000
+}
+
+// populateOwnLSADisplayQualityLocked attaches a display-only quality snapshot
+// to an LSA that is already being issued. Raw quality never drives a version;
+// the previous issued LSA is the deadband baseline and same-version sends reuse
+// that LSA verbatim in resolveOwnLSAVersion.
+func (m *MeshManager) populateOwnLSADisplayQualityLocked(own *GossipClaimedSubnet) {
+	if m.qualityTracker == nil {
+		return
+	}
+	type linkKey struct {
+		node          string
+		local, remote uint16
+	}
+	previous := make(map[linkKey]GossipLink)
+	if m.lastOwnLSA != nil {
+		for _, n := range m.lastOwnLSA.Neighbors {
+			for _, l := range n.Links {
+				previous[linkKey{n.NodeID, l.LocalSeq, l.RemoteSeq}] = l
+			}
+		}
+	}
+	for ni := range own.Neighbors {
+		for li := range own.Neighbors[ni].Links {
+			link := &own.Neighbors[ni].Links[li]
+			srtt, loss, valid := m.qualityTracker.Get(own.Neighbors[ni].NodeID, link.LocalSeq).DisplayStats()
+			if !valid {
+				link.SRTT, link.LossRate = 0, 0
+				continue
+			}
+			srttMs, loss := quantizeDisplayQuality(srtt, loss)
+			if old, ok := previous[linkKey{own.Neighbors[ni].NodeID, link.LocalSeq, link.RemoteSeq}]; ok && old.SRTT > 0 {
+				if math.Abs(srttMs-old.SRTT) < math.Max(5, old.SRTT*0.10) {
+					srttMs = old.SRTT
+				}
+				if math.Abs(loss-old.LossRate) < 0.01 {
+					loss = old.LossRate
+				}
+			}
+			link.SRTT, link.LossRate = srttMs, loss
+		}
+	}
+}
+
 // resolveOwnLSAVersion 内容驱动 + 周期刷新版本（gossip v2 G1，OSPF refresh
 // 语义）：内容变化 → 立即 bump；内容未变 → 每 refreshInterval 周期性重
 // originate（刷新全网 LastSeen）。中继重发的同版本副本不刷新 LastSeen。
@@ -3278,9 +3334,10 @@ func (m *MeshManager) resolveOwnLSAVersion(own *GossipClaimedSubnet) uint64 {
 	refreshDue := m.lastOwnLSA == nil ||
 		time.Since(m.lastBumpAt) >= m.refreshInterval()
 	if m.lastOwnLSA != nil && claimContentEqual(m.lastOwnLSA, own) && !refreshDue {
-		own.Version = m.lastOwnLSA.Version
+		*own = *m.lastOwnLSA
 		return own.Version
 	}
+	m.populateOwnLSADisplayQualityLocked(own)
 	own.Version = m.bumpOwnLSAVersionLocked()
 	cp := *own
 	m.lastOwnLSA = &cp

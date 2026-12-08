@@ -111,7 +111,10 @@ FrameLinkSignal 帧**（原列为备选，经再论证升级为目标架构第�
    同参数）→ `GossipLink.Cost`（omitempty，老节点忽略）；Cost 跨档纳入
    lsaContentEqual → 内容变化 → 版本 bump → 重洪泛。消费端三态回退：
    Cost>0 → 量化成本；Cost=0 且 SRTT>0 → 旧节点原始质量回退计算；都缺 →
-   1000 基线。原始丢包率/延迟仍不洪泛（展示层显示 cost）。
+   1000 基线。**展示快照补充（2026-12-08）**：真实 SRTT/ACK loss 经量化与展示
+   迟滞后随拓扑/Cost 变化或周期刷新发布；它们不参与 routable 内容比较、不独立
+   bump 版本，同版本重发完整复用上一版快照。未测量节点只显示 Cost，不显示
+   合成的 100ms 先验或误导性的 0ms/0%。
 4. **验签/解析缓存**：Topology 增 `sigCache map[lsaKey]error`（同版本同内容
    只验一次）；setPeerCertLocked 的 x509 解析按 certDER sha256 缓存。
 5. **Cert/Roster 节流**：Cert 仅 bootstrap + 版本变更帧携带；Roster 变更事件

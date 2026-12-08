@@ -17,6 +17,7 @@ type PeerQuality struct {
 	ackJitter      time.Duration // jitter (RTT standard deviation)
 	ackSampleCount int           // number of samples in the window
 	ackUpdated     time.Time     // last time ACK stats were updated
+	ackMeasured    bool          // real ACK sample, not the unprobed prior
 
 	// Egress health (Phase B): locally-observed forwarding health to this
 	// peer, pulled from the p2p layer's drop-window/sojourn measurement.
@@ -57,6 +58,7 @@ func (q *PeerQuality) resetToPrior() {
 	q.ackJitter = 0
 	q.ackSampleCount = 1
 	q.ackUpdated = time.Now()
+	q.ackMeasured = false
 	q.tcpSegs, q.tcpRetrans, q.tcpRate, q.tcpHave = 0, 0, 0, false
 	q.advCost, q.advCostSet = 0, false
 }
@@ -114,6 +116,14 @@ func (q *PeerQuality) Stats() (avgRTT time.Duration, loss, jitter float64) {
 	return q.ackRTT, q.ackLossRate, float64(q.ackJitter) / float64(time.Millisecond)
 }
 
+// DisplayStats returns measured ACK quality for presentation. The unprobed
+// routing prior is deliberately excluded so it cannot appear as a real RTT.
+func (q *PeerQuality) DisplayStats() (srtt time.Duration, loss float64, valid bool) {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	return q.ackRTT, q.ackLossRate, q.ackMeasured && q.ackRTT > 0
+}
+
 // StatsWithConfidence returns quality metrics with confidence score.
 func (q *PeerQuality) StatsWithConfidence() (avgRTT time.Duration, loss, jitter float64, confidence float64) {
 	q.mu.RLock()
@@ -149,6 +159,7 @@ func (q *PeerQuality) UpdateACKStats(srtt time.Duration, lossRate float64, jitte
 	q.ackJitter = jitter
 	q.ackSampleCount = sampleCount
 	q.ackUpdated = time.Now()
+	q.ackMeasured = srtt > 0
 }
 
 // UpdateEgressStats stores the p2p-layer egress health for this link (Phase B).

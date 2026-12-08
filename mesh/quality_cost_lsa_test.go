@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-// G3 修订回归：质量以量化 Dijkstra 成本回 LSA（OSPF metric 语义）。
-// 原始丢包率/延迟不再洪泛；量化 + 15% 迟滞保证噪声不 bump 版本。
+// G3 修订回归：Cost 是唯一选路质量输入；量化 SRTT/loss 仅作展示快照，
+// 随既有版本发布，原始采样变化不得独立 bump 版本或改变同版本内容。
 
 func TestQuantizeLinkCost(t *testing.T) {
 	cases := []struct {
@@ -77,12 +77,18 @@ func TestCostChangeBumpsLSAVersion(t *testing.T) {
 		t.Fatalf("own LSA cost = %+v, want 100", own1.Neighbors)
 	}
 	v1 := m.resolveOwnLSAVersion(&own1)
+	if got := own1.Neighbors[0].Links[0].SRTT; got != 100 {
+		t.Fatalf("initial display SRTT = %v, want 100", got)
+	}
 
 	// 10% 噪声：量化后 110，迟滞保持 100 → 内容不变 → 版本复用
 	m.qualityTracker.Get("peer", 1).UpdateACKStats(110*time.Millisecond, 0, 0, 20)
 	own1b := m.buildOwnLSA(peers, nil, nil)
 	if got := m.resolveOwnLSAVersion(&own1b); got != v1 {
 		t.Fatalf("noise bump version to %d, want reuse %d", got, v1)
+	}
+	if got := own1b.Neighbors[0].Links[0].SRTT; got != 100 {
+		t.Fatalf("same-version display SRTT mutated to %v, want previous 100", got)
 	}
 
 	// 5 倍劣化：跨越迟滞带 → 内容变化 → 版本 bump
@@ -92,11 +98,104 @@ func TestCostChangeBumpsLSAVersion(t *testing.T) {
 		t.Fatalf("degraded cost = %d, want 500", own2.Neighbors[0].Links[0].Cost)
 	}
 	v2 := m.resolveOwnLSAVersion(&own2)
+	if got := own2.Neighbors[0].Links[0].SRTT; got != 500 {
+		t.Fatalf("new-version display SRTT = %v, want 500", got)
+	}
 	if v2 <= v1 {
 		t.Fatalf("cost change must bump version: %d -> %d", v1, v2)
 	}
 	if claimContentEqual(m.lastOwnLSA, &own1) {
 		t.Fatal("cost change must be seen as content change")
+	}
+}
+
+func TestFreshPriorNotAdvertisedAsDisplayQuality(t *testing.T) {
+	m := g1Manager(t)
+	sender := &linkTestSender{nodeID: "peer", proxy: "peer-link", localSeq: 1, remoteQ: 2}
+	own := m.buildOwnLSA([]*PeerInfo{{Sender: sender}}, nil, nil)
+	m.resolveOwnLSAVersion(&own)
+	link := own.Neighbors[0].Links[0]
+	if link.SRTT != 0 || link.LossRate != 0 {
+		t.Fatalf("unprobed prior leaked into display quality: %+v", link)
+	}
+}
+
+func TestOwnLSADisplayQualityPiggybacksVersions(t *testing.T) {
+	m := g1Manager(t)
+	sender := &linkTestSender{nodeID: "peer", proxy: "peer-link", localSeq: 1, remoteQ: 2}
+	peers := []*PeerInfo{{Sender: sender}}
+	q := m.qualityTracker.Get("peer", 1)
+	q.UpdateACKStats(100*time.Millisecond, 0, 0, 20)
+	first := m.buildOwnLSA(peers, nil, nil)
+	v1 := m.resolveOwnLSAVersion(&first)
+	firstBump := m.lastBumpAt
+
+	q.UpdateACKStats(114*time.Millisecond, 0, 0, 20)
+	same := m.buildOwnLSA(peers, nil, nil)
+	if got := m.resolveOwnLSAVersion(&same); got != v1 {
+		t.Fatalf("raw-only change bumped version: %d -> %d", v1, got)
+	}
+	link := same.Neighbors[0].Links[0]
+	if link.SRTT != 100 || link.LossRate != 0 {
+		t.Fatalf("same-version display mutated: %+v", link)
+	}
+	if !m.lastBumpAt.Equal(firstBump) {
+		t.Fatal("same-version retransmission moved lastBumpAt")
+	}
+
+	m.ownLSAMu.Lock()
+	m.lastBumpAt = time.Now().Add(-m.refreshInterval() - time.Second)
+	m.ownLSAMu.Unlock()
+	refreshed := m.buildOwnLSA(peers, nil, nil)
+	v2 := m.resolveOwnLSAVersion(&refreshed)
+	if v2 <= v1 {
+		t.Fatalf("refresh did not bump: %d -> %d", v1, v2)
+	}
+	link = refreshed.Neighbors[0].Links[0]
+	if link.SRTT != 114 || link.LossRate != 0 {
+		t.Fatalf("refresh display = %+v, want 114ms/0", link)
+	}
+
+	q.UpdateACKStats(100*time.Millisecond, 0.02, 0, 20)
+	sameLoss := m.buildOwnLSA(peers, nil, nil)
+	if got := m.resolveOwnLSAVersion(&sameLoss); got != v2 {
+		t.Fatalf("loss-only change bumped version: %d -> %d", v2, got)
+	}
+	link = sameLoss.Neighbors[0].Links[0]
+	if link.SRTT != 114 || link.LossRate != 0 {
+		t.Fatalf("same-version loss display mutated: %+v", link)
+	}
+
+	m.ownLSAMu.Lock()
+	m.lastBumpAt = time.Now().Add(-m.refreshInterval() - time.Second)
+	m.ownLSAMu.Unlock()
+	lossRefreshed := m.buildOwnLSA(peers, nil, nil)
+	m.resolveOwnLSAVersion(&lossRefreshed)
+	link = lossRefreshed.Neighbors[0].Links[0]
+	if link.SRTT != 100 || link.LossRate != 0.02 {
+		t.Fatalf("loss refresh display = %+v, want 100ms/0.02", link)
+	}
+
+	q.UpdateACKStats(105*time.Millisecond, 0.025, 0, 20)
+	m.ownLSAMu.Lock()
+	m.lastBumpAt = time.Now().Add(-m.refreshInterval() - time.Second)
+	m.ownLSAMu.Unlock()
+	held := m.buildOwnLSA(peers, nil, nil)
+	m.resolveOwnLSAVersion(&held)
+	link = held.Neighbors[0].Links[0]
+	if link.SRTT != 100 || link.LossRate != 0.02 {
+		t.Fatalf("display deadband did not hold: %+v", link)
+	}
+
+	q.Reset()
+	m.ownLSAMu.Lock()
+	m.lastBumpAt = time.Now().Add(-m.refreshInterval() - time.Second)
+	m.ownLSAMu.Unlock()
+	cleared := m.buildOwnLSA(peers, nil, nil)
+	m.resolveOwnLSAVersion(&cleared)
+	link = cleared.Neighbors[0].Links[0]
+	if link.SRTT != 0 || link.LossRate != 0 {
+		t.Fatalf("invalid measurement did not clear display: %+v", link)
 	}
 }
 
@@ -107,7 +206,7 @@ func TestTopologyGraphConsumesCost(t *testing.T) {
 		return &NodeLSA{Type: LSATypeTopology, Origin: "A", Neighbors: []GossipNeighbor{{NodeID: "B", Links: links}}}
 	}
 
-	g := m.buildTopologyGraph(nil, []*NodeLSA{mkLSA([]GossipLink{{Cost: 3400}})})
+	g := m.buildTopologyGraph(nil, []*NodeLSA{mkLSA([]GossipLink{{Cost: 3400, SRTT: 1, LossRate: 0.9}})})
 	if got := g.Edges["A"]["B"][0].Cost; got != 3400 {
 		t.Fatalf("quantized cost = %v, want 3400", got)
 	}
@@ -124,9 +223,9 @@ func TestTopologyGraphConsumesCost(t *testing.T) {
 	}
 }
 
-// wire 往返：cost 字段随 JSON 序列化保留（老节点忽略未知字段）。
+// wire 往返：Cost 与展示快照均随 JSON 保留（老节点忽略未知 Cost）。
 func TestGossipLinkCostWireRoundTrip(t *testing.T) {
-	data, err := json.Marshal(GossipLink{LocalSeq: 3, RemoteSeq: 4, Cost: 3400})
+	data, err := json.Marshal(GossipLink{LocalSeq: 3, RemoteSeq: 4, Cost: 3400, SRTT: 25, LossRate: 0.02})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +233,27 @@ func TestGossipLinkCostWireRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(data, &back); err != nil {
 		t.Fatal(err)
 	}
-	if back.Cost != 3400 || back.LocalSeq != 3 {
+	if back.Cost != 3400 || back.LocalSeq != 3 || back.SRTT != 25 || back.LossRate != 0.02 {
 		t.Fatalf("roundtrip = %+v", back)
+	}
+}
+
+func TestFullTopologyOmitsMissingDisplayQuality(t *testing.T) {
+	data, err := json.Marshal(FullTopologyLink{Cost: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]interface{}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["srtt"]; ok {
+		t.Fatal("missing SRTT must be omitted, not serialized as zero")
+	}
+	if _, ok := fields["lossRate"]; ok {
+		t.Fatal("missing lossRate must be omitted, not serialized as zero")
+	}
+	if fields["cost"] != float64(100) {
+		t.Fatalf("cost = %v, want 100", fields["cost"])
 	}
 }

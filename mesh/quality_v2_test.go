@@ -18,6 +18,9 @@ func TestNewPeerQualityPrior(t *testing.T) {
 	if loss != 0 || jitter != 0 {
 		t.Fatalf("loss=%v jitter=%v, want 0/0", loss, jitter)
 	}
+	if _, _, valid := q.DisplayStats(); valid {
+		t.Fatal("unprobed prior must not be exposed as measured display quality")
+	}
 	if _, _, _, conf := q.StatsWithConfidence(); math.Abs(conf-0.1) > 1e-6 {
 		t.Fatalf("confidence = %v, want 0.1 (1 sample / 10)", conf)
 	}
@@ -69,8 +72,24 @@ func TestResetRestoresPrior(t *testing.T) {
 	if srtt != defaultAckRTT || loss != 0 {
 		t.Fatalf("after Reset srtt=%v loss=%v, want prior %v/0", srtt, loss, defaultAckRTT)
 	}
+	if _, _, valid := q.DisplayStats(); valid {
+		t.Fatal("Reset must clear measured display validity")
+	}
 	if _, _, _, conf := q.StatsWithConfidence(); math.Abs(conf-0.1) > 0.01 {
 		t.Fatalf("after Reset confidence = %v, want ~0.1", conf)
+	}
+}
+
+func TestDisplayStatsRequiresMeasurement(t *testing.T) {
+	q := NewPeerQuality()
+	q.UpdateACKStats(25*time.Millisecond, 0, 0, 20)
+	srtt, loss, valid := q.DisplayStats()
+	if !valid || srtt != 25*time.Millisecond || loss != 0 {
+		t.Fatalf("DisplayStats = %v/%v/%v, want measured 25ms/0/true", srtt, loss, valid)
+	}
+	q.UpdateACKStats(0, 0.2, 0, 20)
+	if _, _, valid := q.DisplayStats(); valid {
+		t.Fatal("RTT-less input must not be display-valid")
 	}
 }
 
@@ -117,28 +136,28 @@ type hysteresisPeerSender struct {
 	nic    *LinkNIC
 }
 
-func (s *hysteresisPeerSender) Send(data []byte) error    { return nil }
-func (s *hysteresisPeerSender) SendGossip(data []byte)    {}
+func (s *hysteresisPeerSender) Send(data []byte) error     { return nil }
+func (s *hysteresisPeerSender) SendGossip(data []byte)     {}
 func (s *hysteresisPeerSender) SendGossipPull(data []byte) {}
 func (s *hysteresisPeerSender) SendLinkSignal(data []byte) {}
 
-func (s *hysteresisPeerSender) SupportsIdentity() bool { return false }
+func (s *hysteresisPeerSender) SupportsIdentity() bool    { return false }
 func (s *hysteresisPeerSender) GossipFields() (bool, int) { return false, 0 }
 func (s *hysteresisPeerSender) LaneAckFields() (bool, bool, bool, []GossipLaneRx, int) {
 	return false, false, false, nil, 0
 }
 
 // MeshCapable mirrors the per-link gossip contract; tests do not use the MESH leg.
-func (s *hysteresisPeerSender) MeshCapable() bool { return false }
-func (s *hysteresisPeerSender) GetNodeID() string       { return s.nodeID }
-func (s *hysteresisPeerSender) GetProxyName() string    { return "" }
-func (s *hysteresisPeerSender) GetLocalSeq() uint16     { return 0 }
-func (s *hysteresisPeerSender) GetRemoteSeq() uint16    { return 0 }
-func (s *hysteresisPeerSender) GetFriendlyName() string { return s.nodeID }
-func (s *hysteresisPeerSender) HasProxy() bool          { return false }
-func (s *hysteresisPeerSender) GetLegMTU() uint16       { return 0 }
+func (s *hysteresisPeerSender) MeshCapable() bool        { return false }
+func (s *hysteresisPeerSender) GetNodeID() string        { return s.nodeID }
+func (s *hysteresisPeerSender) GetProxyName() string     { return "" }
+func (s *hysteresisPeerSender) GetLocalSeq() uint16      { return 0 }
+func (s *hysteresisPeerSender) GetRemoteSeq() uint16     { return 0 }
+func (s *hysteresisPeerSender) GetFriendlyName() string  { return s.nodeID }
+func (s *hysteresisPeerSender) HasProxy() bool           { return false }
+func (s *hysteresisPeerSender) GetLegMTU() uint16        { return 0 }
 func (s *hysteresisPeerSender) GetConfirmedPMTU() uint16 { return 0 }
-func (s *hysteresisPeerSender) GetLinkNIC() *LinkNIC    { return s.nic }
+func (s *hysteresisPeerSender) GetLinkNIC() *LinkNIC     { return s.nic }
 
 // TestApplyHysteresisBoundary verifies A4: a new nextHop is adopted only
 // when it beats the incumbent's CURRENT cost by ≥15%.

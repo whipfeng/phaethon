@@ -100,12 +100,12 @@ func dialHTP2PHTTP(p *config.Proxy, secure bool) (frame.FrameTransport, error) {
 		return nil, err
 	}
 	if secure {
-		secured, cn, err := secureActiveConn(conn, p)
+		secured, cn, fp, err := secureActiveConn(conn, p)
 		if err != nil {
 			conn.Close()
 			return nil, err
 		}
-		return wrapSecuredP2PFrame(meshLegBaseTransport{frame.NewStreamTransport(secured)}, cn, true), nil
+		return wrapSecuredP2PFrame(meshLegBaseTransport{frame.NewStreamTransport(secured)}, cn, fp, true), nil
 	}
 	return meshLegBaseTransport{frame.NewStreamTransport(conn)}, nil
 }

@@ -88,6 +88,42 @@ func TestEstablishAcceptsMatchingTLSCN(t *testing.T) {
 	}
 }
 
+type authorizingMeshHandler struct {
+	*recordingMeshHandler
+	allowed string
+	called  bool
+}
+
+func (h *authorizingMeshHandler) AuthorizePeerIdentity(_, fingerprint string) bool {
+	h.called = true
+	return h.allowed != "" && h.allowed == fingerprint
+}
+
+func TestEstablishRequiresRosterAuthorizedFingerprint(t *testing.T) {
+	h := &authorizingMeshHandler{recordingMeshHandler: &recordingMeshHandler{nic: linkNICFor(t, "cert-node")}, allowed: "good-fp"}
+	m := newBindingManager(t, h)
+	info := gossipWithSubnet("cert-node", "100.64.2.0/24")
+	info.ProtocolVersion = P2PProtocolVersion
+	info.MinProtocolVersion = mesh.P2PProtocolVersionMin
+
+	bad := &closeSpyTransport{}
+	peer := &Peer{ID: "1", transport: bad, tlsPeerCN: "cert-node", tlsPeerFingerprint: "bad-fp", pingTracker: newPingTracker()}
+	m.establishPeerFromGossip(peer, info)
+	if !h.called || !bad.closed.Load() || h.registerCalled {
+		t.Fatalf("unrostered fingerprint called=%v closed=%v registered=%v, want called/closed/not-registered",
+			h.called, bad.closed.Load(), h.registerCalled)
+	}
+
+	h.called, h.registerCalled = false, false
+	good := &closeSpyTransport{}
+	peer2 := &Peer{ID: "2", transport: good, tlsPeerCN: "cert-node", tlsPeerFingerprint: "good-fp", pingTracker: newPingTracker()}
+	m.establishPeerFromGossip(peer2, info)
+	if !h.called || good.closed.Load() || !h.registerCalled {
+		t.Fatalf("rostered fingerprint called=%v closed=%v registered=%v, want called/open/registered",
+			h.called, good.closed.Load(), h.registerCalled)
+	}
+}
+
 // TestGossipRejectsLaterNodeIDChangeAwayFromTLS: an established session must not
 // migrate to a different nodeID on the same TLS connection.
 func TestGossipRejectsLaterNodeIDChangeAwayFromTLS(t *testing.T) {

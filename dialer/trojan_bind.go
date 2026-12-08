@@ -76,12 +76,12 @@ func trojanOpenP2P(p *config.Proxy, secure bool) (frame.FrameTransport, error) {
 		return nil, err
 	}
 	if secure {
-		secured, cn, err := secureActiveConn(tlsConn, p)
+		secured, cn, fp, err := secureActiveConn(tlsConn, p)
 		if err != nil {
 			tlsConn.Close()
 			return nil, err
 		}
-		return wrapSecuredP2PFrame(frame.NewStreamTransport(secured), cn, false), nil
+		return wrapSecuredP2PFrame(frame.NewStreamTransport(secured), cn, fp, false), nil
 	}
 	return frame.NewStreamTransport(tlsConn), nil
 }

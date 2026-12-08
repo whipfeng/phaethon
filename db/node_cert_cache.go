@@ -31,3 +31,14 @@ func ListNodeCertCache() (map[string][]byte, error) {
 	})
 	return out, err
 }
+
+// PutMeshRoster persists the latest CA-signed roster so required mode can fail
+// closed across restart without waiting for an unauthenticated bootstrap.
+func PutMeshRoster(data []byte) error {
+	return PutRawKeyValue(string(BucketMeshRoster), "current", data)
+}
+
+// GetMeshRoster loads the persisted CA-signed roster JSON.
+func GetMeshRoster() ([]byte, error) {
+	return GetRawKeyValue(string(BucketMeshRoster), "current")
+}

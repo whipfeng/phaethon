@@ -201,12 +201,12 @@ func dialP2PWebSocket(proxy *config.Proxy, crypto *util.HTunnelCrypto, secure bo
 		util.LogModuleInfo("htunnel", "[HT-WS] persistent websocket established (plaintext identity): proxy=%s url=%s", proxy.Name, u.String())
 		return frame.NewWSTransport(ws, conn, crypto.SealBody, crypto.OpenBody), nil
 	}
-	secured, cn, err := secureActiveConn(&wsTargetConn{Conn: ws, crypto: crypto}, proxy)
+	secured, cn, fp, err := secureActiveConn(&wsTargetConn{Conn: ws, crypto: crypto}, proxy)
 	if err != nil {
 		ws.Close()
 		conn.Close()
 		return nil, err
 	}
 	util.LogModuleInfo("htunnel", "[HT-WS] persistent websocket established (mTLS): proxy=%s peerCN=%s url=%s", proxy.Name, cn, u.String())
-	return wrapSecuredP2PFrame(frame.NewStreamTransport(secured), cn, false), nil
+	return wrapSecuredP2PFrame(frame.NewStreamTransport(secured), cn, fp, false), nil
 }

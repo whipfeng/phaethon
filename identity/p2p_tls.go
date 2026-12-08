@@ -18,6 +18,7 @@ package identity
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -143,6 +144,19 @@ func PeerCNFromConn(c *tls.Conn) (string, error) {
 		return "", fmt.Errorf("%w: nil connection", ErrP2PPeerCN)
 	}
 	return PeerCNFromState(c.ConnectionState())
+}
+
+// PeerFingerprintFromConn returns the SHA-256 fingerprint of the verified leaf,
+// matching the fingerprint format used by the CA roster.
+func PeerFingerprintFromConn(c *tls.Conn) (string, error) {
+	if c == nil {
+		return "", fmt.Errorf("%w: nil connection", ErrP2PPeerCN)
+	}
+	cs := c.ConnectionState()
+	if len(cs.PeerCertificates) == 0 {
+		return "", fmt.Errorf("%w: peer sent no certificate", ErrP2PPeerCN)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(cs.PeerCertificates[0].Raw)), nil
 }
 
 // IsTLSRecordPrefix reports whether b starts a TLS handshake record. It matches

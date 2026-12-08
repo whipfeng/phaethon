@@ -3,6 +3,7 @@ package mesh
 import (
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"net"
 	"sort"
@@ -432,8 +433,31 @@ func NewTopology(selfID string) *Topology {
 		certRequested:    make(map[string]certRequestState),
 		selfID:           selfID,
 	}
+	t.loadPersistedRosterLocked()
 	t.loadPersistedCertsLocked()
 	return t
+}
+
+func (t *Topology) loadPersistedRosterLocked() {
+	if !db.IsInitialized() || identity.Current() == nil {
+		return
+	}
+	raw, err := db.GetMeshRoster()
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var r RosterLSA
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return
+	}
+	id := identity.Current()
+	caCert, err := identity.CACertFromPEM(id.CACertPEM)
+	if err != nil || identity.VerifyRoster(&r, caCert) != nil || r.Epoch == 0 {
+		return
+	}
+	t.lsaTable[lsaKey{typ: LSATypeRoster, origin: RosterOrigin}] = &NodeLSA{
+		Type: LSATypeRoster, Origin: RosterOrigin, Version: r.Epoch, Roster: &r,
+	}
 }
 
 func (t *Topology) loadPersistedCertsLocked() {
@@ -560,6 +584,27 @@ func (t *Topology) revalidateLSAsForOriginLocked(origin string, cert *x509.Certi
 // ReconcileCertsWithRoster evicts certificates that a newer roster no longer
 // authorizes and invalidates their topology LSAs. It returns true when routes
 // may have changed.
+// PeerAuthorized reports whether a peer certificate fingerprint is authorized
+// by the current CA-signed roster. In optional mode a missing roster keeps the
+// legacy CA-only behavior; required mode fails closed.
+func (t *Topology) PeerAuthorized(nodeID, fingerprint string) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	rosterLSA := t.lsaTable[lsaKey{typ: LSATypeRoster, origin: RosterOrigin}]
+	if rosterLSA == nil || rosterLSA.Roster == nil || len(rosterLSA.Roster.Entries) == 0 {
+		return !t.identityRequired
+	}
+	if nodeID == "" || fingerprint == "" {
+		return false
+	}
+	for _, e := range rosterLSA.Roster.Entries {
+		if strings.EqualFold(e.NodeID, nodeID) {
+			return strings.EqualFold(e.Fingerprint, fingerprint)
+		}
+	}
+	return false
+}
+
 func (t *Topology) ReconcileCertsWithRoster() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -882,6 +927,11 @@ func (t *Topology) upsertLSALocked(adv *NodeLSA) (accepted, contentChanged bool)
 	changed := !ok || !lsaContentEqual(cur, adv)
 	adv.LastSeen = time.Now()
 	t.lsaTable[key] = adv
+	if adv.Type == LSATypeRoster && adv.Roster != nil && db.IsInitialized() {
+		if raw, err := json.Marshal(adv.Roster); err == nil {
+			_ = db.PutMeshRoster(raw)
+		}
+	}
 	return true, changed
 }
 

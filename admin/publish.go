@@ -213,14 +213,15 @@ func (s *AdminServer) apiPublishSources(w http.ResponseWriter, r *http.Request) 
 		Port int    `json:"port"`
 	}
 	type nodeSource struct {
-		Name   string `json:"name"`
-		Type   string `json:"type"`
-		Server string `json:"server"`
-		Port   int    `json:"port"`
-		P2P    bool   `json:"p2p"`
-		P2PUDP bool   `json:"p2p-udp"`
-		V2     bool   `json:"v2"`
-		UDP    bool   `json:"udp"`
+		Name                string `json:"name"`
+		Type                string `json:"type"`
+		Server              string `json:"server"`
+		Port                int    `json:"port"`
+		P2P                 bool   `json:"p2p"`
+		P2PUDP              bool   `json:"p2p-udp"`
+		P2PIdentityOptional bool   `json:"p2p-identity-optional"`
+		V2                  bool   `json:"v2"`
+		UDP                 bool   `json:"udp"`
 	}
 	type subSource struct {
 		Name  string       `json:"name"`
@@ -253,10 +254,11 @@ func (s *AdminServer) apiPublishSources(w http.ResponseWriter, r *http.Request) 
 			}
 			list = append(list, nodeSource{
 				Name: p.Name, Type: p.Type, Server: p.Server, Port: p.Port,
-				P2P:    p.P2P != nil && *p.P2P,
-				P2PUDP: p.P2PUDP != nil && *p.P2PUDP,
-				V2:     p.V2,
-				UDP:    p.UDP != nil && *p.UDP,
+				P2P:                 p.P2P != nil && *p.P2P,
+				P2PUDP:              p.P2PUDP != nil && *p.P2PUDP,
+				P2PIdentityOptional: p.P2PIdentityOptional,
+				V2:                  p.V2,
+				UDP:                 p.UDP != nil && *p.UDP,
 			})
 		}
 		outSubs = append(outSubs, subSource{Name: sub.Name, Nodes: list})

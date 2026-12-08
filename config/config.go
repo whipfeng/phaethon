@@ -46,6 +46,13 @@ type Proxy struct {
 	UDP                  *bool  `yaml:"udp,omitempty" json:"udp,omitempty"`
 	P2P                  *bool  `yaml:"p2p,omitempty" json:"p2p,omitempty"`
 	P2PUDP               *bool  `yaml:"p2p-udp,omitempty" json:"p2p-udp,omitempty"`
+	// P2PIdentityOptional relaxes the per-link node-identity mTLS requirement
+	// for this active carrier. Zero value (false) is REQUIRED: a P2P session
+	// that cannot present/verify node identities fails closed. true permits a
+	// legacy plaintext session when the local identity is absent (mixed-version
+	// rollout) and lets the active side fall back to plaintext on handshake
+	// failure. Subscription-provided values never relax a passive Requirement.
+	P2PIdentityOptional bool `yaml:"p2p-identity-optional,omitempty" json:"p2p-identity-optional,omitempty"`
 	// PathMTU is the underlay path MTU this link's UDP leg traverses, declared
 	// by the operator. Absent/0 means undeclared (keep the 1400 overlay
 	// budget). One value drives leg datagram sizing, inner-IP fragmentation
@@ -143,6 +150,13 @@ func (p *Proxy) IsP2PUDPSet() bool {
 	return p != nil && p.P2PUDP != nil && *p.P2PUDP
 }
 
+// IsP2PIdentityOptional reports whether this active link permits a legacy
+// plaintext P2P session. The zero value is required: absent/false means the
+// session must complete inner node-identity mTLS or fail closed.
+func (p *Proxy) IsP2PIdentityOptional() bool {
+	return p != nil && p.P2PIdentityOptional
+}
+
 // PathMTUValue returns the declared underlay path MTU for this link, or 0 when
 // absent. Values outside [576,1500] are treated as undeclared: a nonsense
 // declaration must not silently shrink every packet on the link.
@@ -211,6 +225,11 @@ type Mapping struct {
 	Username              string `yaml:"username,omitempty" json:"username,omitempty"`
 	Password              string `yaml:"password,omitempty" json:"password,omitempty"`
 	Sni                   string `yaml:"sni,omitempty" json:"sni,omitempty"`
+	// P2PIdentityOptional is the passive-side policy for this inbound mapping.
+	// Zero value (false) is REQUIRED: only inner node-identity mTLS sessions are
+	// accepted. true also accepts legacy plaintext, but a peer that starts TLS
+	// must still complete full mutual authentication.
+	P2PIdentityOptional bool `yaml:"p2p-identity-optional,omitempty" json:"p2p-identity-optional,omitempty"`
 }
 
 // IsEnabled reports whether the mapping is enabled. Omitted or nil means enabled.
@@ -219,6 +238,13 @@ func (m *Mapping) IsEnabled() bool {
 		return true
 	}
 	return *m.Enabled
+}
+
+// IsP2PIdentityOptional reports whether this passive mapping accepts legacy
+// plaintext P2P sessions. Zero value (false) means required: plaintext is
+// rejected and a TLS-initiating peer must present a valid client certificate.
+func (m *Mapping) IsP2PIdentityOptional() bool {
+	return m != nil && m.P2PIdentityOptional
 }
 
 // ========== ProxyGroup ==========
@@ -248,15 +274,16 @@ type healthStatus struct {
 // LinkOverride is a consumer-side override for one subscription node. A nil
 // field follows the published value; a non-nil field forces it locally.
 type LinkOverride struct {
-	P2P    *bool `json:"p2p,omitempty" yaml:"p2p,omitempty"`
-	P2PUDP *bool `json:"p2p-udp,omitempty" yaml:"p2p-udp,omitempty"`
-	V2     *bool `json:"v2,omitempty" yaml:"v2,omitempty"`
-	UDP    *bool `json:"udp,omitempty" yaml:"udp,omitempty"`
+	P2P                 *bool `json:"p2p,omitempty" yaml:"p2p,omitempty"`
+	P2PUDP              *bool `json:"p2p-udp,omitempty" yaml:"p2p-udp,omitempty"`
+	P2PIdentityOptional *bool `json:"p2p-identity-optional,omitempty" yaml:"p2p-identity-optional,omitempty"`
+	V2                  *bool `json:"v2,omitempty" yaml:"v2,omitempty"`
+	UDP                 *bool `json:"udp,omitempty" yaml:"udp,omitempty"`
 }
 
 // IsZero reports whether the override carries no forced field.
 func (o LinkOverride) IsZero() bool {
-	return o.P2P == nil && o.P2PUDP == nil && o.V2 == nil && o.UDP == nil
+	return o.P2P == nil && o.P2PUDP == nil && o.P2PIdentityOptional == nil && o.V2 == nil && o.UDP == nil
 }
 
 type Subscription struct {
@@ -334,6 +361,9 @@ func applyLinkOverride(p *Proxy, ov LinkOverride) {
 	}
 	if ov.P2PUDP != nil {
 		p.P2PUDP = ov.P2PUDP
+	}
+	if ov.P2PIdentityOptional != nil {
+		p.P2PIdentityOptional = *ov.P2PIdentityOptional
 	}
 	if ov.V2 != nil {
 		p.V2 = *ov.V2
@@ -1610,14 +1640,14 @@ type MeshConfig struct {
 	NodeID               string                   `yaml:"node-id,omitempty" json:"node-id,omitempty"`
 	IdentityMode         string                   `yaml:"identity-mode,omitempty" json:"identity-mode,omitempty"`                   // optional（缺省）| required
 	GossipInterval       int                      `yaml:"gossip-interval,omitempty" json:"gossip-interval,omitempty"`               // LSDB 兜底全量周期秒（缺省 60）；LSA TTL=3×
-	Network              string                   `yaml:"network,omitempty" json:"network,omitempty"`                             // Overall mesh network (e.g., "100.0.0.0/8"), default "100.0.0.0/8"
-	Subnet               string                   `yaml:"subnet,omitempty" json:"subnet,omitempty"`                               // This node's subnet (e.g., "100.0.0.0/16")
-	DomainSuffixes       []string                 `yaml:"domain-suffixes,omitempty" json:"domain-suffixes,omitempty"`             // Advertised domain suffixes (dynamic, via gossip)
-	Advertise            []string                 `yaml:"advertise,omitempty" json:"advertise,omitempty"`                         // Advertised IP CIDRs (dynamic, via gossip)
-	AdvertiseIDs         []uint64                 `yaml:"advertise-ids,omitempty" json:"advertise-ids,omitempty"`                 // Stable admin IDs for Advertise (local only)
-	DomainSuffixIDs      []uint64                 `yaml:"domain-suffix-ids,omitempty" json:"domain-suffix-ids,omitempty"`         // Stable admin IDs for DomainSuffixes (local only)
-	NextMeshEntryID      uint64                   `yaml:"next-mesh-entry-id,omitempty" json:"next-mesh-entry-id,omitempty"`       // Monotonic ID allocator
-	StaticRoutes         []MeshStaticRoute        `yaml:"static-routes,omitempty" json:"static-routes,omitempty"`                 // Static IPIP routes by IP CIDR
+	Network              string                   `yaml:"network,omitempty" json:"network,omitempty"`                               // Overall mesh network (e.g., "100.0.0.0/8"), default "100.0.0.0/8"
+	Subnet               string                   `yaml:"subnet,omitempty" json:"subnet,omitempty"`                                 // This node's subnet (e.g., "100.0.0.0/16")
+	DomainSuffixes       []string                 `yaml:"domain-suffixes,omitempty" json:"domain-suffixes,omitempty"`               // Advertised domain suffixes (dynamic, via gossip)
+	Advertise            []string                 `yaml:"advertise,omitempty" json:"advertise,omitempty"`                           // Advertised IP CIDRs (dynamic, via gossip)
+	AdvertiseIDs         []uint64                 `yaml:"advertise-ids,omitempty" json:"advertise-ids,omitempty"`                   // Stable admin IDs for Advertise (local only)
+	DomainSuffixIDs      []uint64                 `yaml:"domain-suffix-ids,omitempty" json:"domain-suffix-ids,omitempty"`           // Stable admin IDs for DomainSuffixes (local only)
+	NextMeshEntryID      uint64                   `yaml:"next-mesh-entry-id,omitempty" json:"next-mesh-entry-id,omitempty"`         // Monotonic ID allocator
+	StaticRoutes         []MeshStaticRoute        `yaml:"static-routes,omitempty" json:"static-routes,omitempty"`                   // Static IPIP routes by IP CIDR
 	StaticDomainSuffixes []MeshStaticDomainSuffix `yaml:"static-domain-suffixes,omitempty" json:"static-domain-suffixes,omitempty"` // Static IPIP routes by domain suffix
 	TCPKeepalive         *MeshTCPKeepalive        `yaml:"tcp-keepalive,omitempty" json:"tcp-keepalive,omitempty"`                   // TCP keepalive settings
 	ForwardingTrace      bool                     `yaml:"forwarding-trace,omitempty" json:"forwarding-trace,omitempty"`             // Cross-layer forwarding diagnostics

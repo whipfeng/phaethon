@@ -170,7 +170,12 @@ func dialWSBind(ctx context.Context, proxy *config.Proxy, crypto *util.HTunnelCr
 // dialP2PWebSocket opens a persistent WebSocket to the h_tunnel server and
 // wraps it as a frame transport. The server allocates the P2P session and
 // speaks the same length-prefixed frame batches in both directions.
-func dialP2PWebSocket(proxy *config.Proxy, crypto *util.HTunnelCrypto) (frame.FrameTransport, error) {
+//
+// When secure is true the inner node-identity mTLS handshake runs inside the
+// (already encrypted) WebSocket byte stream before framing; the passive side
+// detects the TLS record in the first decrypted message. When false the legacy
+// WSTransport shape is kept byte-identical so older peers still interoperate.
+func dialP2PWebSocket(proxy *config.Proxy, crypto *util.HTunnelCrypto, secure bool) (frame.FrameTransport, error) {
 	u, origin, err := wsURLFor(proxy)
 	if err != nil {
 		return nil, err
@@ -192,6 +197,16 @@ func dialP2PWebSocket(proxy *config.Proxy, crypto *util.HTunnelCrypto) (frame.Fr
 	}
 	ws.MaxPayloadBytes = 32 << 20
 	markHTCarrierResult(proxy.Name, true)
-	util.LogModuleInfo("htunnel", "[HT-WS] persistent websocket established: proxy=%s url=%s", proxy.Name, u.String())
-	return frame.NewWSTransport(ws, conn, crypto.SealBody, crypto.OpenBody), nil
+	if !secure {
+		util.LogModuleInfo("htunnel", "[HT-WS] persistent websocket established (plaintext identity): proxy=%s url=%s", proxy.Name, u.String())
+		return frame.NewWSTransport(ws, conn, crypto.SealBody, crypto.OpenBody), nil
+	}
+	secured, cn, err := secureActiveConn(&wsTargetConn{Conn: ws, crypto: crypto}, proxy)
+	if err != nil {
+		ws.Close()
+		conn.Close()
+		return nil, err
+	}
+	util.LogModuleInfo("htunnel", "[HT-WS] persistent websocket established (mTLS): proxy=%s peerCN=%s url=%s", proxy.Name, cn, u.String())
+	return wrapSecuredP2PFrame(frame.NewStreamTransport(secured), cn, false), nil
 }

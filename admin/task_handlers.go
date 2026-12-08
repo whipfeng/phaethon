@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"phaethon/db"
-	"phaethon/p2p"
 	"phaethon/pkg/signing"
 	"phaethon/pkg/upgrade"
 	"phaethon/task"
@@ -126,9 +125,9 @@ func (h *TaskActivateHandler) Execute(ctx context.Context, params json.RawMessag
 	if err := h.deps.VerifyPackage(pkgPath); err != nil {
 		return nil, fmt.Errorf("包验签失败: %w", err)
 	}
-	if cmp := p2p.CompareVersions(p.Version, h.deps.LocalVersion()); cmp < 0 {
-		return nil, fmt.Errorf("防降级: %s 低于当前 %s", p.Version, h.deps.LocalVersion())
-	}
+	// Explicit activation is also the rollback path: the immutable signed
+	// package and the operator action are the authorization, so a lower version
+	// is allowed. Implicit pull/auto-upgrade remains monotonic elsewhere.
 
 	// 激活元数据（Published + retention，与手动激活同款）：可失败、可重试，
 	// 放在不可中断的提交点之前。

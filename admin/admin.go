@@ -3250,6 +3250,10 @@ func (s *AdminServer) apiTestRule(w http.ResponseWriter, r *http.Request) {
 
 func (s *AdminServer) apiMappings(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPatch {
+		if strings.HasSuffix(r.URL.Path, "/options") {
+			s.apiUpdateMappingOptions(w, r)
+			return
+		}
 		s.apiToggleMapping(w, r)
 		return
 	}
@@ -3339,6 +3343,48 @@ func (s *AdminServer) apiMappings(w http.ResponseWriter, r *http.Request) {
 		util.LogModuleInfo("admin", "mapping deleted: %s", name)
 		jsonResponse(w, map[string]string{"status": "deleted"})
 	}
+}
+
+// apiUpdateMappingOptions patches security-sensitive mapping options without
+// requiring the client to round-trip masked credentials.
+func (s *AdminServer) apiUpdateMappingOptions(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/mappings/"), "/options")
+	if name == "" {
+		httpError(w, "mapping name required", http.StatusBadRequest)
+		return
+	}
+	var body struct {
+		P2PIdentityOptional *bool `json:"p2p-identity-optional"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		httpError(w, "decode fail", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	m, err := db.GetMapping(name)
+	if err != nil || m == nil {
+		s.mu.Unlock()
+		httpError(w, "mapping not found", http.StatusNotFound)
+		return
+	}
+	oldCopy := *m
+	oldMapping := &oldCopy
+	if body.P2PIdentityOptional != nil {
+		m.P2PIdentityOptional = *body.P2PIdentityOptional
+	}
+	if err := db.PutMapping(m); err != nil {
+		s.mu.Unlock()
+		httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.mu.Unlock()
+	if s.OnMappingUpdate != nil {
+		if err := s.OnMappingUpdate(oldMapping, m); err != nil {
+			util.LogModuleWarn("admin", "mapping option update callback failed: %v", err)
+		}
+	}
+	db.BumpRuntimeVersion("mappings")
+	jsonResponse(w, mappingSummary(m))
 }
 
 func (s *AdminServer) apiToggleMapping(w http.ResponseWriter, r *http.Request) {

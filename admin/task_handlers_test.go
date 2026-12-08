@@ -190,17 +190,30 @@ func TestTaskActivateCommitThenTimeoutRetriesIdempotent(t *testing.T) {
 	}
 }
 
-func TestTaskActivateDowngradeRejected(t *testing.T) {
-	f := &fakeTaskDeps{localVersion: "v5"}
-	h := &TaskActivateHandler{deps: f.deps()}
-	// v2 < v5 → 防降级（假 deps 需要真实 CompareVersions——本地版本 v5、目标 v2）
-	// FindLocalPackage 返回 v2 的包
-	f.mu.Lock()
-	f.pkgMeta = &db.PackageMeta{ID: "p", Version: "v2"}
-	f.pkgPath = "/tmp/p.pkg"
-	f.mu.Unlock()
-	if _, err := h.Execute(context.Background(), []byte(`{"version":"v2"}`), &execHandleRecorder{f: f}); err == nil {
-		t.Fatal("防降级应拒绝")
+func TestTaskActivateAllowsExplicitRollback(t *testing.T) {
+	old := commitWaitTimeout
+	commitWaitTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { commitWaitTimeout = old })
+	f := &fakeTaskDeps{
+		localVersion: "v5",
+		pkgMeta:      &db.PackageMeta{ID: "p", Version: "v2"},
+		pkgPath:      "/tmp/p.pkg",
+	}
+	deps := f.deps()
+	deps.WriteUpgradeRequest = func(version, packageID string) error {
+		f.record("write")
+		f.mu.Lock()
+		f.localVersion = version
+		f.mu.Unlock()
+		return nil
+	}
+	h := &TaskActivateHandler{deps: deps}
+	rec := &execHandleRecorder{f: f}
+	if _, err := h.Execute(context.Background(), []byte(`{"version":"v2"}`), rec); err != nil {
+		t.Fatalf("explicit rollback must be allowed: %v", err)
+	}
+	if !rec.committed {
+		t.Fatal("rollback was not committed")
 	}
 }
 

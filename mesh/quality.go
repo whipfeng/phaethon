@@ -30,6 +30,12 @@ type PeerQuality struct {
 	tcpSegs, tcpRetrans uint64
 	tcpRate             float64
 	tcpHave             bool
+
+	// Advertised link cost (gossip v2 G3 修订): the quantized Dijkstra cost
+	// flooded in this link's LSA. The 15% deadband around the advertised
+	// value keeps ping-cycle noise from bumping the LSA version.
+	advCost    uint32
+	advCostSet bool
 }
 
 // defaultAckRTT is the prior estimate for an unprobed link, injected as a
@@ -52,6 +58,52 @@ func (q *PeerQuality) resetToPrior() {
 	q.ackSampleCount = 1
 	q.ackUpdated = time.Now()
 	q.tcpSegs, q.tcpRetrans, q.tcpRate, q.tcpHave = 0, 0, 0, false
+	q.advCost, q.advCostSet = 0, false
+}
+
+// quantizeLinkCost rounds a link cost to 2 significant digits so oscillating
+// measurements map to the same bucket and the LSA content stays stable.
+func quantizeLinkCost(c float64) uint32 {
+	if c <= 0 {
+		return 0
+	}
+	if c > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	step := math.Pow(10, math.Floor(math.Log10(c))-1)
+	q := math.Round(c/step) * step
+	if q < 1 {
+		q = 1
+	}
+	return uint32(q + 0.5)
+}
+
+// costAdvertiseDeadband is the minimum relative move of the quantized cost
+// required before the origin re-advertises it (matches routeHysteresis so a
+// single cost update alone can never flip a hysteresis-damped route).
+const costAdvertiseDeadband = 0.15
+
+// AdvertisedCost quantizes the measured link cost and applies the 15%
+// advertising deadband around the currently advertised value. hasData=false
+// collapses to 0 (consumers apply the no-data baseline).
+func (q *PeerQuality) AdvertisedCost(rawCost float64, hasData bool) uint32 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !hasData || rawCost <= 0 {
+		q.advCost, q.advCostSet = 0, true
+		return 0
+	}
+	qc := quantizeLinkCost(rawCost)
+	if !q.advCostSet {
+		q.advCost, q.advCostSet = qc, true
+		return qc
+	}
+	delta := math.Abs(float64(qc) - float64(q.advCost))
+	if delta >= math.Max(20, float64(q.advCost)*costAdvertiseDeadband) {
+		q.advCost, q.advCostSet = qc, true
+		return qc
+	}
+	return q.advCost
 }
 
 // Stats returns a snapshot of the quality metrics.

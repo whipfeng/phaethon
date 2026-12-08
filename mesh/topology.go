@@ -126,6 +126,11 @@ type GossipLink struct {
 	// Carrier TCP retransmission rate (link-level, all inner protocols share
 	// it). Omitted by nodes without TCP_INFO; receivers fall back to loss/drop.
 	RetransRate float64 `json:"retransRate,omitempty"`
+	// Cost is the origin's quantized Dijkstra link cost for this link's
+	// OUTGOING direction (gossip v2 G3 修订: OSPF 风格 metric 洪泛——origin
+	// 本地实测后量化 + 15% 迟滞，仅跨档才 bump LSA 版本)。0 = 未测量，
+	// 消费端回退：旧节点原始 SRTT/loss > 旧链路成本公式 > 无数据基线 1000。
+	Cost uint32 `json:"cost,omitempty"`
 	// LegMTU is the origin's declared underlay path MTU for this link's
 	// outbound direction (0/omitted = undeclared). Relayed verbatim; the
 	// origin is its only authority.
@@ -289,10 +294,10 @@ type GossipLaneRx struct {
 // Type 字段把 LSA 按负载分类（设计 §7）：不同类型共享同一条洪泛/对账/老化
 // 管线，但签名者与老化策略各自声明（lsaAges / lsaSigner）。
 type NodeLSA struct {
-	Type    uint8 // LSATypeTopology（缺省 0 兼容旧载荷）等
-	Origin  string
-	Version uint64
-	Subnet  string
+	Type      uint8 // LSATypeTopology（缺省 0 兼容旧载荷）等
+	Origin    string
+	Version   uint64
+	Subnet    string
 	Neighbors []GossipNeighbor
 	Routes    []string
 	Domains   []string
@@ -870,16 +875,16 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 			}
 		}
 		adv := &NodeLSA{
-			Type:      LSATypeTopology,
-			Origin:    cs.NodeID,
-			Version:   cs.Version,
-			Subnet:    cs.Subnet,
-			Neighbors: cs.Neighbors,
-			Routes:    routes,
-			Domains:   domains,
-			Sig:       cs.Sig,
+			Type:       LSATypeTopology,
+			Origin:     cs.NodeID,
+			Version:    cs.Version,
+			Subnet:     cs.Subnet,
+			Neighbors:  cs.Neighbors,
+			Routes:     routes,
+			Domains:    domains,
+			Sig:        cs.Sig,
 			Unverified: !verified,
-			via:       senderID,
+			via:        senderID,
 		}
 		ok, changed := t.upsertLSALocked(adv)
 		accepted = accepted || ok
@@ -1025,7 +1030,8 @@ func compareGossipNeighbors(a, b GossipNeighbor) bool {
 	for i := range a.Links {
 		if a.Links[i].LocalSeq != b.Links[i].LocalSeq ||
 			a.Links[i].RemoteSeq != b.Links[i].RemoteSeq ||
-			a.Links[i].FriendlyName != b.Links[i].FriendlyName {
+			a.Links[i].FriendlyName != b.Links[i].FriendlyName ||
+			a.Links[i].Cost != b.Links[i].Cost {
 			return false
 		}
 	}

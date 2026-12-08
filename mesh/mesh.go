@@ -430,8 +430,8 @@ type MeshManager struct {
 	// refresh 语义）：内容变化立即 bump；内容未变每 refreshInterval 周期性
 	// 重 originate（版本 bump）以刷新全网 LastSeen。中继重发的同版本副本
 	// 绝不刷新 LastSeen（反重写不变量）。
-	lastOwnLSA   *GossipClaimedSubnet
-	lastBumpAt   time.Time
+	lastOwnLSA *GossipClaimedSubnet
+	lastBumpAt time.Time
 	// gossipIntervalSeconds LSDB 兜底全量周期（G2）；TTL = max(45s, 3×refresh)。
 	gossipIntervalSeconds int
 
@@ -1826,7 +1826,14 @@ func (m *MeshManager) GetFullTopology() map[string]interface{} {
 			// Convert GossipLink to FullTopologyLink
 			var links []FullTopologyLink
 			for _, gossipLink := range neighbor.Links {
-				cost := linkCost(gossipLink.SRTT, gossipLink.LossRate, gossipLink.RetransRate, gossipLink.DropRate, gossipLink.SojournMs, 1.0)
+				// 与 buildTopologyGraph 同款回退：量化 Cost 优先，旧节点原始
+				// SRTT/loss 兜底。
+				cost := 1000.0
+				if gossipLink.Cost > 0 {
+					cost = float64(gossipLink.Cost)
+				} else if gossipLink.SRTT > 0 {
+					cost = linkCost(gossipLink.SRTT, gossipLink.LossRate, gossipLink.RetransRate, gossipLink.DropRate, gossipLink.SojournMs, 1.0)
+				}
 				links = append(links, FullTopologyLink{
 					LocalSeq:     gossipLink.LocalSeq,
 					RemoteSeq:    gossipLink.RemoteSeq,
@@ -3168,10 +3175,15 @@ func (m *MeshManager) buildOwnLSA(allPeers []*PeerInfo, advertise, domainSuffixe
 			FriendlyName: peer.Sender.GetFriendlyName(), // empty for passive peers
 			LegMTU:       peer.Sender.GetLegMTU(),       // 声明值：老节点兼容消费保留
 		}
-		// gossip v2 G3：链路质量（SRTT/loss/jitter/dropRate/sojournMs/retransRate）
-		// 移出 LSA——它们每 ping 周期变化且不影响路由决策（lsaContentEqual 本就
-		// 忽略），此前占洪泛体量大头；本机质量走 qualityTracker，远端展示二期
-		// 走按需拉取。LegMTU 是声明值非观测值，保留。
+		// gossip v2 G3 修订：质量观测不洪泛原始 SRTT/loss，改为洪泛 origin
+		// 本地量化后的 Dijkstra 链路成本（OSPF metric 语义，15% 迟滞防抖）。
+		// 未测量（hasData=false）→ Cost=0，消费端应用无数据基线。
+		if m.qualityTracker != nil {
+			if cost, hasData := linkCostForPeer(m, peer.Sender); hasData {
+				q := m.qualityTracker.Get(nodeID, localSeq)
+				link.Cost = q.AdvertisedCost(cost, true)
+			}
+		}
 		neighborMap[nodeID].Links = append(neighborMap[nodeID].Links, link)
 	}
 	neighbors := make([]GossipNeighbor, 0, len(neighborMap))
@@ -3802,8 +3814,12 @@ func (m *MeshManager) buildTopologyGraph(allPeers []*PeerInfo, lsas []*NodeLSA) 
 			graph.Nodes[toNode] = true
 
 			for _, gossipLink := range neighbor.Links {
+				// 消费端（G3 修订）：新节点洪泛量化 Cost；旧节点洪泛原始
+				// SRTT/loss（回退成本公式）；两者都缺省 → 无数据基线 1000。
 				cost := 1000.0
-				if gossipLink.SRTT > 0 {
+				if gossipLink.Cost > 0 {
+					cost = float64(gossipLink.Cost)
+				} else if gossipLink.SRTT > 0 {
 					cost = linkCost(gossipLink.SRTT, gossipLink.LossRate, gossipLink.RetransRate, gossipLink.DropRate, gossipLink.SojournMs, 1.0)
 				}
 				link := &LinkQualityInfo{
@@ -3814,9 +3830,7 @@ func (m *MeshManager) buildTopologyGraph(allPeers []*PeerInfo, lsas []*NodeLSA) 
 					SRTT:      gossipLink.SRTT,
 					LossRate:  gossipLink.LossRate,
 					LegMTU:    gossipLink.LegMTU,
-					// Remote nodes already bake confidence into the values
-					// they gossip; LSA freshness covers staleness.
-					Cost: cost,
+					Cost:      cost,
 				}
 
 				if graph.Edges[fromNode] == nil {

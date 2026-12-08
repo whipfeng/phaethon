@@ -20,7 +20,7 @@ func TestCanonicalTopologyLSADeterministic(t *testing.T) {
 		},
 	}
 	b := a
-	b.Routes = []string{"10.0.1.0/24", "10.0.0.0/24"}           // 顺序不同
+	b.Routes = []string{"10.0.1.0/24", "10.0.0.0/24"}              // 顺序不同
 	b.Neighbors = []GossipNeighbor{a.Neighbors[1], a.Neighbors[0]} // 顺序不同
 	if string(CanonicalTopologyLSA(&a)) != string(CanonicalTopologyLSA(&b)) {
 		t.Fatal("canonical bytes must be order-independent")
@@ -175,9 +175,11 @@ func TestUpdateGossipAcceptsUnsignedInOptional(t *testing.T) {
 	}
 }
 
-// TestUpdateGossipRejectsUnsignedWhenBothCapable：双方都有身份能力时进入
-// 强制验签语义——无签名 LSA 拒绝（设计 §10 步二）。
-func TestUpdateGossipRejectsUnsignedWhenBothCapable(t *testing.T) {
+// TestUpdateGossipAcceptsUnsignedWhenBothCapable：optional 混跑（设计 §10 步二
+// 修订 2026-12-08）——双方都有身份能力时验不过的 LSA 也 untrusted 接受，不再
+// 拒绝：强制验签在证书仅一跳自举的现实下会拒绝所有多跳中继 LSA（2026-12-08
+// 全网事故根因）。required 模式（步三）才无条件拒绝。
+func TestUpdateGossipAcceptsUnsignedWhenBothCapable(t *testing.T) {
 	caKey, caDER, _, caPool := testCA(t)
 	id := newTestIdentity(t, "self", caKey, caDER, caPool)
 	identity.SetCurrent(id)
@@ -193,15 +195,18 @@ func TestUpdateGossipRejectsUnsignedWhenBothCapable(t *testing.T) {
 		Version: 1,
 		Hop:     0,
 	}
-	if accepted, _ := topo.UpdateGossip(sender, GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{unsigned}}); accepted {
-		t.Fatal("unsigned LSA from identity-capable peer must be rejected（强制验签）")
+	if accepted, _ := topo.UpdateGossip(sender, GossipInfo{ClaimedSubnets: []GossipClaimedSubnet{unsigned}}); !accepted {
+		t.Fatal("unsigned LSA from identity-capable peer must be accepted UNVERIFIED（混跑语义）")
 	}
-	if topo.GetLSA("nodeX") != nil {
-		t.Fatal("rejected LSA must not enter LSDB")
+	l := topo.GetLSA("nodeX")
+	if l == nil || !l.Unverified {
+		t.Fatalf("unverified-accepted LSA must be marked Unverified: %+v", l)
 	}
 
-	// 同一对端改发签名 LSA → 立即恢复接受（协商语义按帧生效）。
+	// 同一对端改发签名 LSA → 立即恢复验签通过（协商语义按帧生效；
+	// 签名/内容变化必须伴随版本 bump——版本门控防重放不变）。
 	signed := unsigned
+	signed.Version = 2
 	idX := newTestIdentity(t, "nodeX", caKey, caDER, caPool)
 	if err := SignTopologyLSA(idX.Certificate.PrivateKey, &signed); err != nil {
 		t.Fatalf("sign: %v", err)

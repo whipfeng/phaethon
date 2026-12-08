@@ -2746,10 +2746,12 @@ func (m *MeshManager) handleDigestSync(sender PeerSender, digests []LSADigest) {
 		ProtocolVersion:    P2PProtocolVersion,
 		MinProtocolVersion: P2PProtocolVersionMin,
 	}
+	pushOrigins := make([]string, 0, len(push))
 	for _, l := range push {
 		if l.Origin == "" {
 			continue
 		}
+		pushOrigins = append(pushOrigins, l.Origin)
 		switch l.Type {
 		case LSATypeRoster:
 			if l.Roster != nil {
@@ -2767,6 +2769,11 @@ func (m *MeshManager) handleDigestSync(sender PeerSender, digests []LSADigest) {
 				Sig:       l.Sig,
 			})
 		}
+	}
+	// 证书束随推送走（G3 修订）：推送的签名 LSA 的 origin 证书必须同步可达，
+	// 否则接收方无法验签（多跳证书分发）。
+	if len(pushOrigins) > 0 {
+		info.Certs = m.topology.CertBundle(pushOrigins)
 	}
 	if info.ClaimedSubnets != nil || info.Rosters != nil {
 		if data, err := json.Marshal(info); err == nil {
@@ -2879,6 +2886,7 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 		ProtocolVersion:    P2PProtocolVersion,
 		MinProtocolVersion: P2PProtocolVersionMin,
 	}
+	pullOrigins := make([]string, 0, len(wanted))
 	for _, w := range wanted {
 		if w.Origin == m.nodeID {
 			continue // 自己的 LSA 由周期宣告，不响应回声拉取
@@ -2887,6 +2895,7 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 		if ty == 0 {
 			ty = LSATypeTopology
 		}
+		pullOrigins = append(pullOrigins, w.Origin)
 		switch ty {
 		case LSATypeRoster:
 			if w.Origin != RosterOrigin {
@@ -2909,6 +2918,10 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 				})
 			}
 		}
+	}
+	// 证书束随拉取响应走（G3 修订）：所回 LSA 的 origin 证书同步可达。
+	if len(pullOrigins) > 0 {
+		info.Certs = m.topology.CertBundle(pullOrigins)
 	}
 	if info.ClaimedSubnets == nil && info.Rosters == nil {
 		return
@@ -3055,6 +3068,19 @@ func (m *MeshManager) floodLSDB() {
 	// its origin's version; we never rewrite hops or pick a "best" copy.
 	lsas := m.topology.GetLSAs()
 
+	// 多跳证书分发（G3 修订）：每帧附带本帧全部 LSA origin 的节点证书束，
+	// 接收方据此验证中继而来的签名 LSA（证书自举的多跳补全——原实现只带
+	// 发送者自己的证书，两跳以外 origin 的签名 LSA 永远无法验签）。
+	bundleOrigins := make([]string, 0, len(lsas)+1)
+	bundleOrigins = append(bundleOrigins, m.nodeID)
+	for _, l := range lsas {
+		bundleOrigins = append(bundleOrigins, l.Origin)
+	}
+	certBundle := m.topology.CertBundle(bundleOrigins)
+	if id := identity.Current(); id != nil && len(id.Certificate.Certificate) > 0 {
+		certBundle = append([][]byte{id.Certificate.Certificate[0]}, certBundle...)
+	}
+
 	debug := util.GetModuleLogLevel("mesh") <= util.LogLevelDebug
 	for _, peer := range allPeers {
 		if peer.Sender == nil {
@@ -3092,6 +3118,9 @@ func (m *MeshManager) floodLSDB() {
 		if id := identity.Current(); id != nil && len(id.Certificate.Certificate) > 0 {
 			info.Cert = id.Certificate.Certificate[0]
 		}
+		// 证书束（G3 修订）：本帧全部 LSA origin 的节点证书随帧分发——
+		// 两跳以外 origin 的签名 LSA 才可验签（多跳证书分发）。
+		info.Certs = certBundle
 		// LSDB 摘要（版本向量）：对端据此双向对账（设计 §7）——本端更新者由
 		// 对端拉取，对端更新者由本端拉取；重启/分区恢复不再依赖下一次周期洪泛。
 		info.Digests = m.topologyDigests(ownLSA.Version)
@@ -3707,6 +3736,17 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 	}
 	if id := identity.Current(); id != nil && len(id.Certificate.Certificate) > 0 {
 		info.Cert = id.Certificate.Certificate[0]
+	}
+	// 证书束（G3 修订）：本帧全部 LSA origin 的节点证书随帧分发
+	// （多跳证书分发，与 floodLSDB 同语义）。
+	bundleOrigins := make([]string, 0, len(claims)+1)
+	bundleOrigins = append(bundleOrigins, m.nodeID)
+	for _, cs := range claims {
+		bundleOrigins = append(bundleOrigins, cs.NodeID)
+	}
+	info.Certs = m.topology.CertBundle(bundleOrigins)
+	if id2 := identity.Current(); id2 != nil && len(id2.Certificate.Certificate) > 0 {
+		info.Certs = append([][]byte{id2.Certificate.Certificate[0]}, info.Certs...)
 	}
 	return info
 }

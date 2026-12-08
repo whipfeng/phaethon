@@ -170,6 +170,10 @@ qgw 因平台为 `windows7` 需单独用 windows7 包。desk-c / desk-b 离线�
 3. 任一层失败立即停止扩散并回退该层，不得带着已知问题继续向内；
 4. 回退必须使用已保存的签名旧包，不覆盖 watchdog 的 `.old` 自动备份。
 
+安全策略迁移分两阶段：链路 mTLS 的升级版默认继承节点级
+`p2p-identity-mode=optional`，否则外层节点升级后会先与旧 peer 失联；
+全网升级并确认身份覆盖后，再把各节点切换为 `required`。
+
 ### 5.2 引导部署（仅旧版本节点需要）
 
 664 及更早的 watchdog 不识别 `upgrade-request`，必须**手动替换一次**

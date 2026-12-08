@@ -2206,6 +2206,13 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 			}
 			meshCfg.IdentityMode = mode
 		}
+		if mode, ok := updates["p2p-identity-mode"].(string); ok && mode != "" {
+			if mode != config.IdentityModeOptional && mode != config.IdentityModeRequired {
+				httpError(w, "p2p-identity-mode 仅支持 optional|required", http.StatusBadRequest)
+				return
+			}
+			meshCfg.P2PIdentityMode = mode
+		}
 		if subnet, ok := updates["subnet"].(string); ok && subnet != "" {
 			meshCfg.Subnet = subnet
 		}
@@ -2289,6 +2296,7 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 		if mesh.GlobalMeshManager != nil {
 			mesh.GlobalMeshManager.SetIdentityRequired(meshCfg.GetIdentityMode() == config.IdentityModeRequired)
 		}
+		config.SetP2PIdentityOptionalDefault(meshCfg.GetP2PIdentityOptionalDefault())
 
 		if identityChanged {
 			util.LogModuleInfo("admin", "identity changed (node-id %s->%s, subnet %s->%s), node will restart",
@@ -2951,7 +2959,7 @@ func (s *AdminServer) apiUpdateProxyOptions(w http.ResponseWriter, r *http.Reque
 		p.P2PUDP = body.P2PUDP
 	}
 	if body.P2PIdentityOptional != nil {
-		p.P2PIdentityOptional = *body.P2PIdentityOptional
+		p.P2PIdentityOptional = body.P2PIdentityOptional
 	}
 	if body.V2 != nil {
 		p.V2 = *body.V2
@@ -3370,7 +3378,7 @@ func (s *AdminServer) apiUpdateMappingOptions(w http.ResponseWriter, r *http.Req
 	oldCopy := *m
 	oldMapping := &oldCopy
 	if body.P2PIdentityOptional != nil {
-		m.P2PIdentityOptional = *body.P2PIdentityOptional
+		m.P2PIdentityOptional = body.P2PIdentityOptional
 	}
 	if err := db.PutMapping(m); err != nil {
 		s.mu.Unlock()
@@ -4609,7 +4617,7 @@ func linkOptionsOf(p *config.Proxy) map[string]bool {
 		"udp":                   p != nil && p.UDP != nil && *p.UDP,
 		"p2p":                   p != nil && p.P2P != nil && *p.P2P,
 		"p2p-udp":               p != nil && p.P2PUDP != nil && *p.P2PUDP,
-		"p2p-identity-optional": p != nil && p.P2PIdentityOptional,
+		"p2p-identity-optional": p.IsP2PIdentityOptional(),
 		"v2":                    p != nil && p.V2,
 	}
 }

@@ -75,7 +75,7 @@ func (p *p2pFrame) SetKernelBacklogLimit(n int) bool {
 }
 
 func p2pIdentityOptional(p *config.Proxy) bool {
-	return p != nil && p.P2PIdentityOptional
+	return p.IsP2PIdentityOptional()
 }
 
 // secureActiveConn performs the inner mTLS client handshake when this node has

@@ -45,7 +45,7 @@ func RenderPublishYAML(tok *PublishToken, src PublishSources) ([]byte, error) {
 		p.P2PUDP = boolValue(e.P2PUDP)
 		// Identity mTLS policy is consumer-local and must never be controlled by
 		// a published subscription.
-		p.P2PIdentityOptional = false
+		p.P2PIdentityOptional = nil
 		p.UDP = boolValue(e.UDP)
 		p.V2 = e.V2
 

@@ -103,6 +103,15 @@ FrameLinkSignal 帧**（原列为备选，经再论证升级为目标架构第�
 3. **质量出 LSA**：GossipLink 发送侧不再填质量字段（wire 字段保留做接收兼容，
    老节点照收）；lsaContentEqual 不变；远端拓扑图展示降级为"结构可见、质量
    ——"（或二期 telemetry LSA）。
+   **G3 修订（2026-12-08，v0.8.7-20 全网后实锤）**：质量全撤后远端边成本恒为
+   1000 基线，Dijkstra 多跳选路退化为纯跳数比较——"质量不影响路由决策"的原
+   判断错误（buildTopologyGraph 远端边消费 `SRTT>0 → linkCost(...)`）。
+   修订为 **OSPF metric 语义**：origin 本地算 `linkCostForPeer` → 量化到两位
+   有效数字 → 15% 宣告迟滞（`PeerQuality.AdvertisedCost`，与 routeHysteresis
+   同参数）→ `GossipLink.Cost`（omitempty，老节点忽略）；Cost 跨档纳入
+   lsaContentEqual → 内容变化 → 版本 bump → 重洪泛。消费端三态回退：
+   Cost>0 → 量化成本；Cost=0 且 SRTT>0 → 旧节点原始质量回退计算；都缺 →
+   1000 基线。原始丢包率/延迟仍不洪泛（展示层显示 cost）。
 4. **验签/解析缓存**：Topology 增 `sigCache map[lsaKey]error`（同版本同内容
    只验一次）；setPeerCertLocked 的 x509 解析按 certDER sha256 缓存。
 5. **Cert/Roster 节流**：Cert 仅 bootstrap + 版本变更帧携带；Roster 变更事件

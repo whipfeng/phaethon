@@ -1,10 +1,18 @@
 package mesh
 
 import (
+	"encoding/json"
 	"testing"
 
+	"phaethon/db"
 	"phaethon/identity"
 )
+
+type certSyncTestSender struct {
+	*fakePeerSender
+}
+
+func (s *certSyncTestSender) SupportsCertSync() bool { return true }
 
 // G3 修订回归：证书束多跳分发——两跳以外 origin 的签名 LSA 必须可验签
 // （2026-12-08 全网事故根因：证书自举仅一跳，强制验签拒绝所有多跳中继 LSA）。
@@ -138,4 +146,104 @@ func TestCertBundleValidatesAgainstCA(t *testing.T) {
 		t.Fatal("rogue-CA bundle entry must be rejected")
 	}
 	_ = idC
+}
+
+func TestCertDirectoryDigestRequestAndResponse(t *testing.T) {
+	caKey, caDER, _, caPool := testCA(t)
+	idSelf := newTestIdentity(t, "self", caKey, caDER, caPool)
+	idA := newTestIdentity(t, "A", caKey, caDER, caPool)
+	identity.SetCurrent(idSelf)
+	t.Cleanup(func() { identity.SetCurrent(nil) })
+
+	topo := NewTopology("self")
+	if err := topo.SetPeerCert("A", idA.Certificate.Certificate[0]); err != nil {
+		t.Fatal(err)
+	}
+	m := &MeshManager{nodeID: "self", topology: topo}
+	sender := &certSyncTestSender{fakePeerSender: &fakePeerSender{}}
+	fp := certFingerprint(idA.Certificate.Certificate[0])
+	advertisedFP := "0000000000000000000000000000000000000000000000000000000000000000"
+
+	m.requestMissingCerts(sender, []CertDigest{{NodeID: "A", Fingerprint: advertisedFP}})
+	if len(sender.gossipSent) != 1 {
+		t.Fatalf("gossip frames = %d, want request", len(sender.gossipSent))
+	}
+	var req GossipInfo
+	if err := json.Unmarshal(sender.gossipSent[0], &req); err != nil {
+		t.Fatal(err)
+	}
+	if len(req.CertRequests) != 1 || req.CertRequests[0] != "A" || len(req.Certs) != 0 {
+		t.Fatalf("request = %+v", req)
+	}
+
+	m.requestMissingCerts(sender, []CertDigest{{NodeID: "A", Fingerprint: advertisedFP}})
+	if len(sender.gossipSent) != 1 {
+		t.Fatal("same digest inside backoff window must not re-request")
+	}
+
+	m.respondCertRequests(sender, []string{"A"})
+	if len(sender.gossipSent) != 2 {
+		t.Fatal("certificate request was not answered")
+	}
+	var resp GossipInfo
+	if err := json.Unmarshal(sender.gossipSent[1], &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Certs) != 1 || certFingerprint(resp.Certs[0]) != fp {
+		t.Fatalf("response = %+v, want exactly requested cert", resp)
+	}
+	if len(resp.CertDigests) == 0 {
+		t.Fatal("response should advertise directory digests")
+	}
+}
+
+func TestCertDirectoryPersistsAndRosterRevokes(t *testing.T) {
+	if err := db.Init(t.TempDir() + "/cert-dir.db"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	caKey, caDER, _, caPool := testCA(t)
+	self := newTestIdentity(t, "self", caKey, caDER, caPool)
+	idA := newTestIdentity(t, "A", caKey, caDER, caPool)
+	identity.SetCurrent(self)
+	t.Cleanup(func() { identity.SetCurrent(nil) })
+
+	topo := NewTopology("self")
+	if err := topo.SetPeerCert("A", idA.Certificate.Certificate[0]); err != nil {
+		t.Fatal(err)
+	}
+	if NewTopology("self").PeerCert("A") == nil {
+		t.Fatal("verified certificate did not persist across topology restart")
+	}
+
+	topo.mu.Lock()
+	topo.lsaTable[lsaKey{typ: LSATypeRoster, origin: RosterOrigin}] = &NodeLSA{
+		Type:   LSATypeRoster,
+		Origin: RosterOrigin,
+		Roster: &RosterLSA{Entries: []RosterEntry{{NodeID: "B", Fingerprint: "deadbeef"}}},
+	}
+	topo.mu.Unlock()
+	if !topo.ReconcileCertsWithRoster() {
+		t.Fatal("roster reconciliation must report revoked origin")
+	}
+	if topo.PeerCert("A") != nil {
+		t.Fatal("roster revocation must evict cached certificate")
+	}
+	if NewTopology("self").PeerCert("A") != nil {
+		t.Fatal("revoked certificate must not reload from persistence")
+	}
+}
+
+func TestBootstrapGossipUsesCertDigestsNotBundle(t *testing.T) {
+	m := g1Manager(t)
+	caKey, caDER, _, caPool := testCA(t)
+	identity.SetCurrent(newTestIdentity(t, "self", caKey, caDER, caPool))
+	t.Cleanup(func() { identity.SetCurrent(nil) })
+	info := m.BuildGossipInfo()
+	if len(info.Certs) != 0 {
+		t.Fatalf("bootstrap still carries full cert bundle: %d entries", len(info.Certs))
+	}
+	if len(info.CertDigests) == 0 {
+		t.Fatal("bootstrap must advertise certificate digests")
+	}
 }

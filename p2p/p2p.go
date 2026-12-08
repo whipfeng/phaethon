@@ -354,6 +354,10 @@ func (s *peerSender) SupportsIdentity() bool {
 	return s.peer.DeclaredCapability(mesh.CapabilityIdentity)
 }
 
+func (s *peerSender) SupportsCertSync() bool {
+	return s.peer.DeclaredCapability(mesh.CapabilityCertSync)
+}
+
 // GossipFields returns this link's UDP leg negotiation fields (udp/udpPort)
 // for mesh-layer gossip injection (design §3 R1: every gossip build path
 // must carry them; absence reads as "not advertising" on the peer).
@@ -876,7 +880,7 @@ func (p *Peer) resetDataQueues() {
 // Identity 能力位按部署状态动态附加（设计 §7/§10）；link-signal 恒声明
 // （本 build 恒支持 FrameLinkSignal 信令帧）。
 func localCapabilities() []string {
-	caps := []string{mesh.CapabilityStripe, mesh.CapabilityMTUBudget, mesh.CapabilityMTUProbe, mesh.CapabilityLinkSignal}
+	caps := []string{mesh.CapabilityStripe, mesh.CapabilityMTUBudget, mesh.CapabilityMTUProbe, mesh.CapabilityLinkSignal, mesh.CapabilityCertSync}
 	if identity.Current() != nil {
 		caps = append(caps, mesh.CapabilityIdentity)
 	}
@@ -3639,6 +3643,10 @@ func (m *P2PManager) broadcastGossipToPeer(peer *Peer) {
 		info.DomainSuffixes = gossipInfo.DomainSuffixes
 		info.Routes = gossipInfo.Routes
 		info.ClaimedSubnets = gossipInfo.ClaimedSubnets
+		info.Cert = gossipInfo.Cert
+		info.CertDigests = gossipInfo.CertDigests
+		info.Digests = gossipInfo.Digests
+		info.Rosters = gossipInfo.Rosters
 	}
 
 	// 注意：udp/udpPort 协商字段不经此引导帧注入——构建职责唯一归属

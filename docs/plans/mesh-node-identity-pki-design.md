@@ -203,10 +203,24 @@ gossip/握手新增身份能力位（延续意愿位先例）。三步：
 致命前提缺口——**证书自举只分发发送者自己的证书（一跳）**，多跳中继 LSA 的
 原节点证书永远到不了接收方 → 强制验签在多跳场景**逻辑上不可能通过** → 拓扑
 塌缩为 1 跳邻域（qg 加载身份 07:53 起开始、11:40-12:15 全网加载后全面爆发）。
-修订：(a) 步二混跑期验不过一律 untrusted 接受 + 告警（不拒绝，S9 required 语义
-保留）；(b) **证书束多跳分发**——GossipInfo.Certs[] 随 LSA 洪泛携带本帧全部
-LSA origin 的节点证书，接收方 CA 链+CN/名单核对入库 → 端到端验签真正可行。
-强制验签的启用前提（步三）：全网 v0.8.7-24+ 且证书束链路验证稳定。
+修订：(a) 步二混跑期验不过一律 untrusted 接受 + 告警（不拒绝，S9 required 语义保留）；
+(b) **证书束多跳分发**——GossipInfo.Certs[] 随 LSA 洪泛携带本帧全部 LSA origin
+的节点证书，接收方 CA 链+CN/名单核对入库 → 端到端验签真正可行。
+
+**签名 v2 与证书目录（2026-12-08 安全方案定稿）**：
+
+- 旧 `sig`（lsatop1）保持不变，只覆盖 origin/version/subnet/routes/domains/邻居
+  链路标识；新增 `sigV2`（lsatop2）覆盖 **Cost、LegMTU、SRTT/loss 等全部
+  选路回退字段**。新节点双签，required 只接受有效 v2。
+- 已验签 v2 LSA 只能使用签名体中的 per-LSA routes/domains，top-level flat
+  字段仅用于旧节点兼容，防止未签名路由注入。
+- 切换到 required 时清除所有 `!V2Verified` 拓扑 LSA 并把版本写入 floor，
+  防止旧副本在证书缺失窗口内复活。
+- 证书分发改为 `cert-sync-v1`：新-新洪泛只发 `CertDigests`，对端发现缺失/不匹配
+  后发 `CertRequests`，响应 `Certs` 仅含被请求 DER；旧节点继续收兼容束。
+- 已验证 DER 持久化到 `mesh-node-cert-cache`（仅公开证书）；名单更新/吊销时
+  立即清理证书及对应 LSA。证书仍由 CA 链、CN 和名单共同准入。
+- 严格 A/B 信任模式不在同一洪泛域混跑；迁移期只有显式 v1/unsigned 兼容。
 
 ## 11. CN=all 万能证书边界（D5 补充）
 

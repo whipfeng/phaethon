@@ -2717,6 +2717,9 @@ func (m *MeshManager) criticalWorker() {
 				info := ev.gossip
 				util.LogModuleDebug("mesh", "[MESH] gossip from %s: routes=%d domainSuffixes=%d claimedSubnets=%d",
 					ev.sender.GetNodeID(), len(info.Routes), len(info.DomainSuffixes), len(info.ClaimedSubnets))
+				// 名单必须先于 LSA/证书处理：同一帧同时携带 roster+cert+LSA 时，
+				// 证书准入和 required 校验都要使用本帧的新 roster。
+				m.handleRosters(ev.sender, info.Rosters)
 				m.respondCertRequests(ev.sender, info.CertRequests)
 				if accepted, _ := m.topology.UpdateGossip(ev.sender, info); accepted {
 					m.updateTopologySnapshot()
@@ -2726,8 +2729,6 @@ func (m *MeshManager) criticalWorker() {
 				m.requestMissingCerts(ev.sender, info.CertDigests)
 				// LSDB 摘要对账（设计 §7）：本端更新者推送、对端更新者拉取。
 				m.handleDigestSync(ev.sender, info.Digests)
-				// 名单 LSA：CA 签名验证后入 LSDB（设计 §8）。
-				m.handleRosters(ev.sender, info.Rosters)
 				// Subnet conflict: reselectSubnet persists the new subnet and exits
 				// the process (exit 0) — the watchdog restarts us with the new identity.
 				// If allocation/persist fails it returns false and we keep the old subnet.

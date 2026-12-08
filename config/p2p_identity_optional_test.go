@@ -8,36 +8,42 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// TestP2PIdentityOptionalZeroIsRequired locks the core policy: the zero value
-// of the new flag means REQUIRED on both the active (Proxy) and passive
-// (Mapping) sides.
-func TestP2PIdentityOptionalZeroIsRequired(t *testing.T) {
+// TestP2PIdentityOptionalInheritance locks the two-phase policy: nil inherits
+// the node-level mode, while explicit true/false overrides it.
+func TestP2PIdentityOptionalInheritance(t *testing.T) {
+	old := P2PIdentityOptionalDefault()
+	SetP2PIdentityOptionalDefault(false)
+	t.Cleanup(func() { SetP2PIdentityOptionalDefault(old) })
+
 	p := &Proxy{}
-	if p.P2PIdentityOptional {
-		t.Fatal("Proxy zero value must not be optional")
-	}
-	if p.IsP2PIdentityOptional() {
-		t.Fatal("Proxy.IsP2PIdentityOptional zero = true, want required")
+	if p.P2PIdentityOptional != nil || p.IsP2PIdentityOptional() {
+		t.Fatal("nil Proxy policy must inherit required node mode")
 	}
 	m := &Mapping{}
-	if m.P2PIdentityOptional {
-		t.Fatal("Mapping zero value must not be optional")
+	if m.P2PIdentityOptional != nil || m.IsP2PIdentityOptional() {
+		t.Fatal("nil Mapping policy must inherit required node mode")
 	}
-	if m.IsP2PIdentityOptional() {
-		t.Fatal("Mapping.IsP2PIdentityOptional zero = true, want required")
-	}
-
 	var nilProxy *Proxy
 	var nilMapping *Mapping
 	if nilProxy.IsP2PIdentityOptional() || nilMapping.IsP2PIdentityOptional() {
-		t.Fatal("nil receivers must behave as required")
+		t.Fatal("nil receivers must inherit required node mode")
+	}
+
+	SetP2PIdentityOptionalDefault(true)
+	if !p.IsP2PIdentityOptional() || !m.IsP2PIdentityOptional() {
+		t.Fatal("nil policy must inherit optional migration mode")
+	}
+	p.P2PIdentityOptional = boolPtr(false)
+	m.P2PIdentityOptional = boolPtr(false)
+	if p.IsP2PIdentityOptional() || m.IsP2PIdentityOptional() {
+		t.Fatal("explicit false must force required")
 	}
 }
 
 // TestP2PIdentityOptionalSerialization verifies the wire key on both JSON and
 // YAML and that the true value round-trips.
 func TestP2PIdentityOptionalSerialization(t *testing.T) {
-	p := &Proxy{Name: "n", Type: ProxyTROJAN, P2PIdentityOptional: true}
+	p := &Proxy{Name: "n", Type: ProxyTROJAN, P2PIdentityOptional: boolPtr(true)}
 	js, err := json.Marshal(p)
 	if err != nil {
 		t.Fatalf("json marshal: %v", err)
@@ -61,7 +67,7 @@ func TestP2PIdentityOptionalSerialization(t *testing.T) {
 		t.Fatalf("yaml key missing: %s", ys)
 	}
 
-	m := &Mapping{Name: "m", Type: ProxyTROJAN, P2PIdentityOptional: true}
+	m := &Mapping{Name: "m", Type: ProxyTROJAN, P2PIdentityOptional: boolPtr(true)}
 	ys, err = yaml.Marshal(m)
 	if err != nil {
 		t.Fatalf("yaml marshal mapping: %v", err)
@@ -75,7 +81,10 @@ func TestP2PIdentityOptionalSerialization(t *testing.T) {
 // required (false) even when a subscription published optional (true), so a
 // consumer's local required policy always wins.
 func TestP2PIdentityOptionalOverride(t *testing.T) {
-	published := &Proxy{Name: "n", Type: ProxyTROJAN, P2PIdentityOptional: true}
+	old := P2PIdentityOptionalDefault()
+	SetP2PIdentityOptionalDefault(false)
+	t.Cleanup(func() { SetP2PIdentityOptionalDefault(old) })
+	published := &Proxy{Name: "n", Type: ProxyTROJAN, P2PIdentityOptional: boolPtr(true)}
 	if published.WithOverride(LinkOverride{}).IsP2PIdentityOptional() {
 		t.Fatal("subscription-provided optional must be ignored without a local override")
 	}

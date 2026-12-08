@@ -38,7 +38,7 @@ func TestHTunnelMeshLegXL_E2E(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	srv := &HTunnelServer{
 		BaseServer: BaseServer{
-			Mapping: &config.Mapping{Name: "ht-meshleg-test", Port: port, P2PIdentityOptional: true},
+			Mapping: &config.Mapping{Name: "ht-meshleg-test", Port: port, P2PIdentityOptional: optionalBool(true)},
 		},
 		Password: "testpw",
 	}
@@ -51,7 +51,7 @@ func TestHTunnelMeshLegXL_E2E(t *testing.T) {
 		Type:                "h_tunnel",
 		URL:                 fmt.Sprintf("http://127.0.0.1:%d/", port),
 		Password:            "testpw",
-		P2PIdentityOptional: true,
+		P2PIdentityOptional: optionalBool(true),
 	}}}
 
 	tr, err := d.DialP2P()

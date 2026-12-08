@@ -158,9 +158,12 @@ func TestHTunnelP2P_MTLS_E2E(t *testing.T) {
 // TestHTunnelP2P_MTLSRequiredRejectsPlaintext: required passive policy with no
 // inner TLS must fail closed even though the carrier (h_tunnel) itself works.
 func TestHTunnelP2P_MTLSRequiredRejectsPlaintext(t *testing.T) {
-	// No local identity and no optional flag: both sides required.
+	// No local identity and required node policy: both sides required.
 	identity.SetCurrent(nil)
 	t.Cleanup(func() { identity.SetCurrent(nil) })
+	oldDefault := config.P2PIdentityOptionalDefault()
+	config.SetP2PIdentityOptionalDefault(false)
+	t.Cleanup(func() { config.SetP2PIdentityOptionalDefault(oldDefault) })
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

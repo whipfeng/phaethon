@@ -132,6 +132,9 @@ BIND/PORT=2 成功后、frame transport 前增加 **P2P inner TLS**：
 - 不禁用 Trojan 外层 listener 的普通客户端访问；inner TLS 只包 P2P 会话；
 - 策略矩阵：required/required 成功；required/optional-new 走 mTLS；
   optional/optional 允许旧明文；optional/required 失败；required 缺身份失败。
+- 两阶段迁移：链路未显式配置时继承节点级 `p2p-identity-mode`；升级发布版
+  默认 optional，保证外层节点可先升级而不与旧 peer 失联；全网覆盖并验证
+  身份后统一切 required。显式 `p2p-identity-optional=false` 始终强制 required。
 - 身份策略是**本机安全配置**，不写入订阅发布内容；远端订阅/发布值一律忽略，
   只有本机 `LinkOverride` 能显式设置 optional 例外。
 

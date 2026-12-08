@@ -17,6 +17,8 @@ import (
 	"phaethon/p2p"
 )
 
+func optionalBool(v bool) *bool { return &v }
+
 // meshTestHandler is a p2p.MeshHandler stub capturing hello registrations and
 // echoing mesh frames back to the sender.
 type meshTestHandler struct {
@@ -106,7 +108,7 @@ func TestHTunnelP2P_E2E(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	srv := &HTunnelServer{
 		BaseServer: BaseServer{
-			Mapping: &config.Mapping{Name: "ht-mesh-test", Port: port, P2PIdentityOptional: true},
+			Mapping: &config.Mapping{Name: "ht-mesh-test", Port: port, P2PIdentityOptional: optionalBool(true)},
 		},
 		Password: "testpw",
 	}
@@ -119,7 +121,7 @@ func TestHTunnelP2P_E2E(t *testing.T) {
 		Type:                "h_tunnel",
 		URL:                 fmt.Sprintf("http://127.0.0.1:%d/", port),
 		Password:            "testpw",
-		P2PIdentityOptional: true,
+		P2PIdentityOptional: optionalBool(true),
 	}}}
 
 	tr, err := d.DialP2P()

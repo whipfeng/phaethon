@@ -13,6 +13,26 @@ import (
 	"time"
 )
 
+// p2pIdentityOptionalDefault is the node-level fallback for links without an
+// explicit p2p-identity-optional value. Migration releases default to optional
+// so an outer-layer node can be upgraded before peers understand inner mTLS;
+// after fleet convergence the node-level mode is switched to required.
+var p2pIdentityOptionalDefault atomic.Bool
+
+func init() {
+	p2pIdentityOptionalDefault.Store(true)
+}
+
+// SetP2PIdentityOptionalDefault applies the node-level mesh trust mode.
+func SetP2PIdentityOptionalDefault(optional bool) {
+	p2pIdentityOptionalDefault.Store(optional)
+}
+
+// P2PIdentityOptionalDefault reports the node-level fallback policy.
+func P2PIdentityOptionalDefault() bool {
+	return p2pIdentityOptionalDefault.Load()
+}
+
 // ========== Proxy ==========
 
 const (
@@ -46,14 +66,11 @@ type Proxy struct {
 	UDP                  *bool  `yaml:"udp,omitempty" json:"udp,omitempty"`
 	P2P                  *bool  `yaml:"p2p,omitempty" json:"p2p,omitempty"`
 	P2PUDP               *bool  `yaml:"p2p-udp,omitempty" json:"p2p-udp,omitempty"`
-	// P2PIdentityOptional relaxes the per-link node-identity mTLS requirement
-	// for this active carrier. Zero value (false) is REQUIRED: a P2P session
-	// that cannot present/verify node identities fails closed. true permits a
-	// legacy plaintext session when the local identity is absent (mixed-version
-	// rollout) and lets the active side fall back to plaintext on handshake
-	// failure. Identity policy is local-only: published/subscribed values are
-	// ignored; only a local LinkOverride may set the exception.
-	P2PIdentityOptional bool `yaml:"p2p-identity-optional,omitempty" json:"p2p-identity-optional,omitempty"`
+	// P2PIdentityOptional is an explicit active-link exception. nil inherits the
+	// node-level p2p-identity-mode; true permits a legacy plaintext session;
+	// false forces required. Identity policy is local-only: published/subscribed
+	// values are ignored; only a local LinkOverride may set the exception.
+	P2PIdentityOptional *bool `yaml:"p2p-identity-optional,omitempty" json:"p2p-identity-optional,omitempty"`
 	// PathMTU is the underlay path MTU this link's UDP leg traverses, declared
 	// by the operator. Absent/0 means undeclared (keep the 1400 overlay
 	// budget). One value drives leg datagram sizing, inner-IP fragmentation
@@ -152,10 +169,12 @@ func (p *Proxy) IsP2PUDPSet() bool {
 }
 
 // IsP2PIdentityOptional reports whether this active link permits a legacy
-// plaintext P2P session. The zero value is required: absent/false means the
-// session must complete inner node-identity mTLS or fail closed.
+// plaintext P2P session. nil inherits the node-level migration/required mode.
 func (p *Proxy) IsP2PIdentityOptional() bool {
-	return p != nil && p.P2PIdentityOptional
+	if p == nil || p.P2PIdentityOptional == nil {
+		return P2PIdentityOptionalDefault()
+	}
+	return *p.P2PIdentityOptional
 }
 
 // PathMTUValue returns the declared underlay path MTU for this link, or 0 when
@@ -226,11 +245,10 @@ type Mapping struct {
 	Username              string `yaml:"username,omitempty" json:"username,omitempty"`
 	Password              string `yaml:"password,omitempty" json:"password,omitempty"`
 	Sni                   string `yaml:"sni,omitempty" json:"sni,omitempty"`
-	// P2PIdentityOptional is the passive-side policy for this inbound mapping.
-	// Zero value (false) is REQUIRED: only inner node-identity mTLS sessions are
-	// accepted. true also accepts legacy plaintext, but a peer that starts TLS
-	// must still complete full mutual authentication.
-	P2PIdentityOptional bool `yaml:"p2p-identity-optional,omitempty" json:"p2p-identity-optional,omitempty"`
+	// P2PIdentityOptional is the explicit passive-side exception for this
+	// mapping. nil inherits the node-level mode; true accepts legacy plaintext
+	// (a TLS-initiating peer still needs full mTLS); false forces required.
+	P2PIdentityOptional *bool `yaml:"p2p-identity-optional,omitempty" json:"p2p-identity-optional,omitempty"`
 }
 
 // IsEnabled reports whether the mapping is enabled. Omitted or nil means enabled.
@@ -242,10 +260,12 @@ func (m *Mapping) IsEnabled() bool {
 }
 
 // IsP2PIdentityOptional reports whether this passive mapping accepts legacy
-// plaintext P2P sessions. Zero value (false) means required: plaintext is
-// rejected and a TLS-initiating peer must present a valid client certificate.
+// plaintext P2P sessions. nil inherits the node-level mode.
 func (m *Mapping) IsP2PIdentityOptional() bool {
-	return m != nil && m.P2PIdentityOptional
+	if m == nil || m.P2PIdentityOptional == nil {
+		return P2PIdentityOptionalDefault()
+	}
+	return *m.P2PIdentityOptional
 }
 
 // ========== ProxyGroup ==========
@@ -351,7 +371,7 @@ func (p *Proxy) WithOverride(ov LinkOverride) *Proxy {
 	cp := *p
 	// Identity policy is local-only. A subscription/published node may never
 	// weaken it; only an explicit local LinkOverride can set the exception.
-	cp.P2PIdentityOptional = false
+	cp.P2PIdentityOptional = nil
 	applyLinkOverride(&cp, ov)
 	return &cp
 }
@@ -367,7 +387,8 @@ func applyLinkOverride(p *Proxy, ov LinkOverride) {
 		p.P2PUDP = ov.P2PUDP
 	}
 	if ov.P2PIdentityOptional != nil {
-		p.P2PIdentityOptional = *ov.P2PIdentityOptional
+		v := *ov.P2PIdentityOptional
+		p.P2PIdentityOptional = &v
 	}
 	if ov.V2 != nil {
 		p.V2 = *ov.V2
@@ -1643,6 +1664,7 @@ type MeshConfig struct {
 	// 回落与首次向导保留；身份部署后运行时忽略残留值并告警，改名走换证流程。
 	NodeID               string                   `yaml:"node-id,omitempty" json:"node-id,omitempty"`
 	IdentityMode         string                   `yaml:"identity-mode,omitempty" json:"identity-mode,omitempty"`                   // optional（缺省）| required
+	P2PIdentityMode      string                   `yaml:"p2p-identity-mode,omitempty" json:"p2p-identity-mode,omitempty"`           // 链路 mTLS 节点级基线：optional（迁移期缺省）| required
 	GossipInterval       int                      `yaml:"gossip-interval,omitempty" json:"gossip-interval,omitempty"`               // LSDB 兜底全量周期秒（缺省 60）；LSA TTL=3×
 	Network              string                   `yaml:"network,omitempty" json:"network,omitempty"`                               // Overall mesh network (e.g., "100.0.0.0/8"), default "100.0.0.0/8"
 	Subnet               string                   `yaml:"subnet,omitempty" json:"subnet,omitempty"`                                 // This node's subnet (e.g., "100.0.0.0/16")
@@ -1670,6 +1692,20 @@ func (m *MeshConfig) GetIdentityMode() string {
 		return IdentityModeRequired
 	}
 	return IdentityModeOptional
+}
+
+// GetP2PIdentityMode 归一化 P2P 链路认证的节点级基线。
+func (m *MeshConfig) GetP2PIdentityMode() string {
+	if m != nil && strings.EqualFold(m.P2PIdentityMode, IdentityModeRequired) {
+		return IdentityModeRequired
+	}
+	return IdentityModeOptional
+}
+
+// GetP2PIdentityOptionalDefault reports the fallback for links without an
+// explicit p2p-identity-optional value.
+func (m *MeshConfig) GetP2PIdentityOptionalDefault() bool {
+	return m.GetP2PIdentityMode() != IdentityModeRequired
 }
 
 // GetGossipInterval LSDB 兜底全量周期（秒）：缺省 60，钳制 [15, 600]。

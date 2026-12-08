@@ -22,10 +22,11 @@ type WSTransport struct {
 	raw   net.Conn // underlying TCP (or TLS wrapping TCP) for backpressure tuning
 	lowat bool     // TCP_NOTSENT_LOWAT is in effect on raw
 
-	mu     sync.Mutex
-	ctrlQ  []wsQueued
-	dataQ  []wsQueued
-	closed bool
+	mu      sync.Mutex
+	ctrlQ   []wsQueued
+	dataQ   []wsQueued
+	pending []byte // already-decrypted message replayed before the socket
+	closed  bool
 
 	done      chan struct{}
 	closeOnce sync.Once
@@ -121,6 +122,18 @@ func (t *WSTransport) sendFrames(frames []Frame) error {
 	return websocket.Message.Send(t.Conn, data)
 }
 
+// PrependRecv injects an already-decrypted message at the head of the receive
+// stream. The passive mesh WebSocket handler peeks the first message to detect
+// inner TLS and, for a legacy plaintext peer, replays it here unchanged.
+func (t *WSTransport) PrependRecv(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	t.mu.Lock()
+	t.pending = append(t.pending, data...)
+	t.mu.Unlock()
+}
+
 func (t *WSTransport) Recv() (byte, []byte, error) {
 	t.mu.Lock()
 	if len(t.ctrlQ) > 0 {
@@ -135,13 +148,18 @@ func (t *WSTransport) Recv() (byte, []byte, error) {
 		t.mu.Unlock()
 		return q.frameType, q.payload, nil
 	}
+	pending := t.pending
+	t.pending = nil
 	t.mu.Unlock()
 
 	var msg []byte
-	if err := websocket.Message.Receive(t.Conn, &msg); err != nil {
+	fromPending := len(pending) > 0
+	if fromPending {
+		msg = pending // already decrypted by the peeking handler
+	} else if err := websocket.Message.Receive(t.Conn, &msg); err != nil {
 		return 0, nil, err
 	}
-	if t.Open != nil {
+	if !fromPending && t.Open != nil {
 		plain, err := t.Open(msg)
 		if err != nil {
 			return 0, nil, err

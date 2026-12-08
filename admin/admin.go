@@ -2922,11 +2922,12 @@ func (s *AdminServer) apiUpdateProxyOptions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var body struct {
-		UDP     *bool `json:"udp"`
-		P2P     *bool `json:"p2p"`
-		P2PUDP  *bool `json:"p2p-udp"`
-		V2      *bool `json:"v2"`
-		PathMTU *int  `json:"path-mtu"`
+		UDP                 *bool `json:"udp"`
+		P2P                 *bool `json:"p2p"`
+		P2PUDP              *bool `json:"p2p-udp"`
+		P2PIdentityOptional *bool `json:"p2p-identity-optional"`
+		V2                  *bool `json:"v2"`
+		PathMTU             *int  `json:"path-mtu"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		httpError(w, "decode fail", http.StatusBadRequest)
@@ -2948,6 +2949,9 @@ func (s *AdminServer) apiUpdateProxyOptions(w http.ResponseWriter, r *http.Reque
 	}
 	if body.P2PUDP != nil {
 		p.P2PUDP = body.P2PUDP
+	}
+	if body.P2PIdentityOptional != nil {
+		p.P2PIdentityOptional = *body.P2PIdentityOptional
 	}
 	if body.V2 != nil {
 		p.V2 = *body.V2
@@ -4389,15 +4393,15 @@ func (s *AdminServer) apiSubscriptionActions(w http.ResponseWriter, r *http.Requ
 			h := healthByNode[n]
 			ov := sub.Overrides[n]
 			nodes[i] = map[string]interface{}{
-				"name":         n,
-				"type":         p.Type,
-				"server":       p.Server,
-				"port":         p.Port,
-				"alive":        h.Alive,
-				"latencyMs":    h.Latency.Milliseconds(),
-				"lastCheck":    h.LastCheck,
-				"linkOptions":  linkOptionsOf(p.WithOverride(ov)),
-				"overrides":    linkOverrideState(ov),
+				"name":        n,
+				"type":        p.Type,
+				"server":      p.Server,
+				"port":        p.Port,
+				"alive":       h.Alive,
+				"latencyMs":   h.Latency.Milliseconds(),
+				"lastCheck":   h.LastCheck,
+				"linkOptions": linkOptionsOf(p.WithOverride(ov)),
+				"overrides":   linkOverrideState(ov),
 			}
 		}
 		jsonResponse(w, nodes)
@@ -4517,6 +4521,8 @@ func (s *AdminServer) apiSubscriptionNodeOptions(w http.ResponseWriter, r *http.
 			target = &ov.P2P
 		case "p2p-udp":
 			target = &ov.P2PUDP
+		case "p2p-identity-optional":
+			target = &ov.P2PIdentityOptional
 		case "v2":
 			target = &ov.V2
 		case "udp":
@@ -4554,10 +4560,11 @@ func (s *AdminServer) apiSubscriptionNodeOptions(w http.ResponseWriter, r *http.
 // linkOptionsOf reports the effective on/off state of the four link switches.
 func linkOptionsOf(p *config.Proxy) map[string]bool {
 	return map[string]bool{
-		"udp":     p != nil && p.UDP != nil && *p.UDP,
-		"p2p":     p != nil && p.P2P != nil && *p.P2P,
-		"p2p-udp": p != nil && p.P2PUDP != nil && *p.P2PUDP,
-		"v2":      p != nil && p.V2,
+		"udp":                   p != nil && p.UDP != nil && *p.UDP,
+		"p2p":                   p != nil && p.P2P != nil && *p.P2P,
+		"p2p-udp":               p != nil && p.P2PUDP != nil && *p.P2PUDP,
+		"p2p-identity-optional": p != nil && p.P2PIdentityOptional,
+		"v2":                    p != nil && p.V2,
 	}
 }
 
@@ -4569,6 +4576,9 @@ func linkOverrideState(ov config.LinkOverride) map[string]bool {
 	}
 	if ov.P2PUDP != nil {
 		state["p2p-udp"] = *ov.P2PUDP
+	}
+	if ov.P2PIdentityOptional != nil {
+		state["p2p-identity-optional"] = *ov.P2PIdentityOptional
 	}
 	if ov.V2 != nil {
 		state["v2"] = *ov.V2
@@ -6587,6 +6597,7 @@ func proxySummary(p *config.Proxy) map[string]interface{} {
 		// is derived by the console so the sub-options stay visible while the
 		// parent switch is off and there is a single source of truth.
 		"p2p-udp":                p.IsP2PUDPSet(),
+		"p2p-identity-optional":  p.IsP2PIdentityOptional(),
 		"v2":                     p.V2,
 		"path-mtu":               p.PathMTUValue(),
 		"carrier":                dialer.HTCarrierLabel(p),
@@ -6609,15 +6620,16 @@ func mappingSummary(m *config.Mapping) map[string]interface{} {
 		return nil
 	}
 	return map[string]interface{}{
-		"name":           m.Name,
-		"enabled":        m.IsEnabled(),
-		"type":           m.Type,
-		"port":           m.Port,
-		"reverseAddress": m.ReverseAddress,
-		"dstHost":        m.DstHost,
-		"dstPort":        m.DstPort,
-		"sni":            m.Sni,
-		"password":       m.Password,
+		"name":                  m.Name,
+		"enabled":               m.IsEnabled(),
+		"type":                  m.Type,
+		"port":                  m.Port,
+		"reverseAddress":        m.ReverseAddress,
+		"dstHost":               m.DstHost,
+		"dstPort":               m.DstPort,
+		"sni":                   m.Sni,
+		"password":              m.Password,
+		"p2p-identity-optional": m.IsP2PIdentityOptional(),
 	}
 }
 

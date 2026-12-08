@@ -118,8 +118,8 @@ type GossipLink struct {
 	LocalSeq     uint16  `json:"localSeq"`               // 本端声明的 seq
 	RemoteSeq    uint16  `json:"remoteSeq"`              // 对端声明的 seq
 	FriendlyName string  `json:"friendlyName,omitempty"` // 友好名称（代理名，仅展示）
-	SRTT         float64 `json:"srtt,omitempty"`         // 平滑 RTT (ms)
-	LossRate     float64 `json:"lossRate,omitempty"`     // 丢包率 (0.0-1.0)
+	SRTT         float64 `json:"srtt,omitempty"`         // 量化 RTT 展示快照 (ms)，不独立驱动版本
+	LossRate     float64 `json:"lossRate,omitempty"`     // 量化 ACK 丢包展示快照 (0.0-1.0)
 	Jitter       float64 `json:"jitter,omitempty"`       // 抖动 (ms)
 	DropRate     float64 `json:"dropRate,omitempty"`     // 本机出向队列丢包率 (0.0-1.0, Phase B)
 	SojournMs    float64 `json:"sojournMs,omitempty"`    // 排队时延 EMA (ms, Phase B)

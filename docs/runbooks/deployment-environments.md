@@ -161,6 +161,15 @@ edge-a / edge-b / edge-c / vm / qgw / desk-a / mb 共 12 台全部 `succeeded`�
 `current=requested=v0.8.3-123-gab8aaed`；edge-c 为扇出后直接激活，
 qgw 因平台为 `windows7` 需单独用 windows7 包。desk-c / desk-b 离线未覆盖。
 
+### 5.1.2 分层扩散纪律（2026-12-09）
+
+安全/协议类版本必须按拓扑从外到内逐层扩散，禁止一次性全量：
+
+1. 先升级最外层 canary，验证进程、pin、控制台、直连链路和数据面；
+2. 每升级一层，先验证该层到上一层/下一层的连通性，再升级更内一层；
+3. 任一层失败立即停止扩散并回退该层，不得带着已知问题继续向内；
+4. 回退必须使用已保存的签名旧包，不覆盖 watchdog 的 `.old` 自动备份。
+
 ### 5.2 引导部署（仅旧版本节点需要）
 
 664 及更早的 watchdog 不识别 `upgrade-request`，必须**手动替换一次**
@@ -170,7 +179,11 @@ qgw 因平台为 `windows7` 需单独用 windows7 包。desk-c / desk-b 离线�
 ### 5.3 备份与回滚
 
 - 升级自动保留 `<exe>.old`、`<exe>.old2` 两版；
-- 回滚：把 `.old` 恢复为稳定路径并重启，或在控制台激活旧版本包；
+- 回滚：把 `.old` 恢复为稳定路径并重启，或在控制台/任务/批量 activate
+  一个已保存的**签名旧包**；
+- **显式 activate 允许降级**：签名包 + 操作员动作即授权。单调版本限制只
+  用于隐式自动升级/拉取，不能阻止故障回退；
+- 回滚仍需走 watchdog 自替换，禁止直接覆盖运行中的稳定路径；
 - 断电安全网：`data/state/upgrade-in-progress` marker + 启动修复；
   Windows 启动器 `start-phaethon.vbs` 也会在 exe 缺失时先恢复 `.old`。
 

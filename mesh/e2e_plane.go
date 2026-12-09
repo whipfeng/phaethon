@@ -298,6 +298,7 @@ func (m *MeshManager) openE2E(srcEIP tcpip.Address, payload []byte) ([]byte, boo
 	}
 	if !ok {
 		m.e2eOpenFail.Add(1)
+		m.recoverUnknownSession(peer, h.SessionIndex)
 		return nil, false
 	}
 	_, pt, err := sess.Open(payload)
@@ -319,6 +320,42 @@ func (m *MeshManager) openE2E(srcEIP tcpip.Address, payload []byte) ([]byte, boo
 		return inner, true
 	}
 	return pt, true
+}
+
+// e2eRehandshakeMinGap bounds recovery handshakes per peer: an unknown session
+// index is also what random/spoofed sealed packets look like, and each recovery
+// discards cached sessions for that peer.
+const e2eRehandshakeMinGap = 10 * time.Second
+
+// recoverUnknownSession repairs the "peer restarted, sender keeps sealing with
+// the cached session" blackhole. Sessions are bidirectional, so the receiving
+// side re-initiating a handshake is enough to fix both directions: the peer
+// stores the new session and its seal path prefers the newest accepted session
+// over the stale cached one. Our cached manager/store sessions for that peer
+// are dead (its process lost the matching keys), so they are dropped first.
+func (m *MeshManager) recoverUnknownSession(peer string, index uint32) {
+	if m.e2eMgr == nil {
+		return
+	}
+	now := time.Now()
+	m.e2eRehandMu.Lock()
+	if m.e2eRehandLast == nil {
+		m.e2eRehandLast = make(map[string]time.Time)
+	}
+	if last, ok := m.e2eRehandLast[peer]; ok && now.Sub(last) < e2eRehandshakeMinGap {
+		m.e2eRehandMu.Unlock()
+		return
+	}
+	m.e2eRehandLast[peer] = now
+	m.e2eRehandMu.Unlock()
+
+	m.e2eRehandshake.Add(1)
+	if m.e2eStore != nil {
+		m.e2eStore.Drop(peer)
+	}
+	m.e2eMgr.Close(peer)
+	util.LogModuleInfo("e2e", "[E2E] unknown session %d from %s; dropped cached sessions, re-handshaking", index, peer)
+	m.e2eMgr.Ensure(peer)
 }
 
 func (m *MeshManager) reassemblerFor(peer string) *e2e.Reassembler {

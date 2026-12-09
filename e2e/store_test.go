@@ -36,6 +36,30 @@ func TestStoreLatestAndRemove(t *testing.T) {
 	}
 }
 
+func TestStoreDrop(t *testing.T) {
+	s := NewStore()
+	s.Put(&Session{PeerNodeID: "nodeA", SessionIndex: 1})
+	s.Put(&Session{PeerNodeID: "nodeA", SessionIndex: 2})
+	s.Put(&Session{PeerNodeID: "nodeB", SessionIndex: 3})
+
+	s.Drop("nodeA")
+	if _, ok := s.Lookup("nodeA", 1); ok {
+		t.Fatal("dropped session 1 still returned")
+	}
+	if _, ok := s.Lookup("nodeA", 2); ok {
+		t.Fatal("dropped session 2 still returned")
+	}
+	if _, ok := s.Latest("nodeA"); ok {
+		t.Fatal("dropped latest still returned")
+	}
+	if _, ok := s.Latest("nodeB"); !ok {
+		t.Fatal("other peer session dropped")
+	}
+	if s.Len() != 1 {
+		t.Fatalf("store len=%d want 1", s.Len())
+	}
+}
+
 func TestStoreSweep(t *testing.T) {
 	s := NewStore()
 	now := time.Unix(1000, 0)

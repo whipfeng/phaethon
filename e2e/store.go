@@ -85,6 +85,20 @@ func (s *Store) Remove(nodeID string, index uint32) {
 	s.mu.Unlock()
 }
 
+// Drop discards every accepted session for a peer. Used when the peer reports
+// an unknown session index: its process restarted and lost the matching
+// sessions, so all cached indexes for it are dead.
+func (s *Store) Drop(nodeID string) {
+	s.mu.Lock()
+	for key := range s.sessions {
+		if key.NodeID == nodeID {
+			delete(s.sessions, key)
+		}
+	}
+	delete(s.latest, nodeID)
+	s.mu.Unlock()
+}
+
 // Sweep drops sessions idle for longer than ttl. ttl <= 0 disables expiry.
 func (s *Store) Sweep(ttl time.Duration) {
 	if ttl <= 0 {

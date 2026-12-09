@@ -1,6 +1,8 @@
 package mesh
 
 import (
+	"fmt"
+
 	"phaethon/e2e"
 	"phaethon/util"
 
@@ -89,4 +91,47 @@ func (n *Netstack) EnableE2E(seal stack.E2ESealFunc, open stack.E2EOpenFunc) {
 	}
 	n.ns.RegisterTunnelProtocol(newE2ETunnelProtocol(tcpip.AddrFrom4Slice(localEIP), open))
 	util.LogModuleInfo("e2e", "[E2E] netstack hooks enabled localEIP=%s", localEIP)
+}
+
+// WriteE2EOuter writes already-sealed E2E parts as outer IPv4 packets to
+// egressEIP. It is used by the first-packet queue and the keepalive path, which
+// cannot go through the original packet's endpoint once the handshake
+// completes.
+func (n *Netstack) WriteE2EOuter(egressEIP tcpip.Address, parts []stack.E2ESealed) error {
+	if n == nil || n.ns == nil || n.meshSubnet == nil {
+		return fmt.Errorf("e2e outer: netstack not ready")
+	}
+	localIP := CalculateEIP(n.meshSubnet)
+	if localIP == nil {
+		return fmt.Errorf("e2e outer: local EIP unknown")
+	}
+	localEIP := tcpip.AddrFrom4Slice(localIP.To4())
+	route, tcpErr := n.ns.FindRoute(0, tcpip.Address{}, egressEIP, header.IPv4ProtocolNumber, false)
+	if tcpErr != nil {
+		return fmt.Errorf("e2e outer: find route to %s: %v", egressEIP, tcpErr)
+	}
+	defer route.Release()
+	for _, part := range parts {
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			ReserveHeaderBytes: header.IPv4MinimumSize,
+			Payload:            buffer.MakeWithData(part.Payload),
+		})
+		pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
+		h := header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize))
+		h.Encode(&header.IPv4Fields{
+			TotalLength: uint16(header.IPv4MinimumSize + len(part.Payload)),
+			TTL:         64,
+			Protocol:    part.Proto,
+			SrcAddr:     localEIP,
+			DstAddr:     egressEIP,
+		})
+		h.SetChecksum(^h.CalculateChecksum())
+		pkt.IsMeshOuter = true
+		werr := route.WriteHeaderIncludedPacket(pkt)
+		pkt.DecRef()
+		if werr != nil {
+			return fmt.Errorf("e2e outer: write: %v", werr)
+		}
+	}
+	return nil
 }

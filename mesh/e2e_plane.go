@@ -13,10 +13,14 @@ import (
 	"phaethon/util"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 const (
 	e2eWireOverhead = 20 + 16 // E2E base header + AEAD tag (steady state)
+	e2eSessionTTL   = 10 * time.Minute
+	e2eRekeyEvery   = 30 * time.Minute
+	e2eRetiredTTL   = 2 * time.Minute
 )
 
 // E2EEnabled reports whether the E2E data plane is active on this node.
@@ -39,6 +43,7 @@ func (m *MeshManager) EnableE2E(required bool) error {
 		return fmt.Errorf("e2e: netstack not bound")
 	}
 	m.e2eStore = e2e.NewStore()
+	m.e2eReasm = make(map[string]*e2e.Reassembler)
 	m.e2eMgr = e2e.NewManager(e2e.ManagerConfig{
 		Dial: m.dialE2E,
 		ConfigForPeer: func(peer string) (e2e.HandshakeConfig, error) {
@@ -55,13 +60,63 @@ func (m *MeshManager) EnableE2E(required bool) error {
 				},
 			}, nil
 		},
-		IdleTimeout: 10 * time.Minute,
+		IdleTimeout:   10 * time.Minute,
+		RekeyInterval: e2eRekeyEvery,
+		RetiredTTL:    e2eRetiredTTL,
+		OnError: func(peer string, err error) {
+			util.LogModuleWarn("e2e", "[E2E] handshake/rekey to %s failed: %v", peer, err)
+		},
 	})
 	m.e2eEnabled = true
 	m.e2eRequired = required
 	m.netstack.EnableE2E(m.sealE2E, m.openE2E)
+	go m.e2eMaintenance()
+	if required {
+		m.prewarmE2E()
+	}
 	util.LogModuleInfo("e2e", "[E2E] data plane enabled (required=%v)", m.E2ERequired())
 	return nil
+}
+
+// e2eMaintenance ages out sessions and rekeys long-lived ones.
+func (m *MeshManager) e2eMaintenance() {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.closeCh:
+			return
+		case <-ticker.C:
+			if m.e2eMgr != nil {
+				m.e2eMgr.Sweep()
+			}
+			if m.e2eStore != nil {
+				m.e2eStore.Sweep(e2eSessionTTL)
+			}
+			m.e2eReasmMu.Lock()
+			for _, r := range m.e2eReasm {
+				r.Sweep()
+			}
+			m.e2eReasmMu.Unlock()
+		}
+	}
+}
+
+// prewarmE2E starts background handshakes for known peers so required mode
+// does not drop the first packets of every new flow.
+func (m *MeshManager) prewarmE2E() {
+	if m.e2eMgr == nil {
+		return
+	}
+	rt := m.getRouteTable()
+	if rt == nil {
+		return
+	}
+	for id := range rt.nodeMap {
+		if id != m.nodeID {
+			m.e2eMgr.Ensure(id)
+		}
+	}
 }
 
 // ServeE2EConn accepts one E2E handshake connection from the built-in TCP
@@ -125,23 +180,24 @@ func (m *MeshManager) dialE2E(ctx context.Context, peer string) (net.Conn, error
 	}
 }
 
-// sealE2E is the netstack hook: it seals an inner packet for egress and picks
-// the outer protocol. drop=true is fail-closed (required mode).
-func (m *MeshManager) sealE2E(egressEIP tcpip.Address, inner []byte) ([]byte, uint8, bool, bool) {
+// sealE2E is the netstack hook: it seals an inner packet for egress, splitting
+// it into E2E-layer fragments when it exceeds maxPayload. drop=true is
+// fail-closed (required mode).
+func (m *MeshManager) sealE2E(egressEIP tcpip.Address, inner []byte, maxPayload uint32) ([]stack.E2ESealed, bool, bool) {
 	if m.e2eMgr == nil {
-		return nil, 0, false, false
+		return nil, false, false
 	}
 	// The E2E handshake itself runs over a normal TCP connection to the peer's
 	// control port. Sealing it would recursively require the session it is
 	// trying to create, so control traffic deliberately falls back to IPIP.
 	if isE2EControlPacket(inner) {
 		m.e2eSealFallback.Add(1)
-		return nil, 0, false, false
+		return nil, false, false
 	}
 	peer := m.NodeIDForEIP(net.IP(egressEIP.AsSlice()))
 	if peer == "" {
 		m.e2eSealFallback.Add(1)
-		return nil, 0, false, false
+		return nil, false, false
 	}
 	// Prefer the session the peer initiated: it is bidirectional and needs no
 	// second handshake for return traffic. Otherwise use a cached client-side
@@ -161,37 +217,68 @@ func (m *MeshManager) sealE2E(egressEIP tcpip.Address, inner []byte) ([]byte, ui
 		m.e2eMgr.Ensure(peer)
 		if m.E2ERequired() {
 			m.e2eSealDrop.Add(1)
-			return nil, 0, false, true
+			return nil, false, true
 		}
 		m.e2eSealFallback.Add(1)
-		return nil, 0, false, false
+		return nil, false, false
 	}
-	sealed, err := sess.Seal(flowIDFromIP(inner), inner)
-	if err != nil {
-		if m.E2ERequired() {
-			m.e2eSealDrop.Add(1)
-			util.LogModuleWarn("e2e", "[E2E] seal to %s failed, dropping: %v", peer, err)
-			return nil, 0, false, true
+
+	flowID := flowIDFromIP(inner)
+	if maxPayload > 0 && uint32(len(inner)) > maxPayload {
+		chunk := int(maxPayload)
+		if chunk < 256 {
+			chunk = 256
 		}
-		m.e2eSealFallback.Add(1)
-		return nil, 0, false, false
+		pieces, err := e2e.SplitPayload(m.e2eFragID.Add(1), inner, chunk)
+		if err != nil {
+			return m.sealFail(peer, err)
+		}
+		parts := make([]stack.E2ESealed, 0, len(pieces))
+		for _, p := range pieces {
+			frag := p.Frag
+			sealed, err := sess.SealFragment(flowID, &frag, p.Payload)
+			if err != nil {
+				return m.sealFail(peer, err)
+			}
+			parts = append(parts, stack.E2ESealed{Payload: sealed, Proto: e2e.ProtocolNumber})
+		}
+		m.e2eSealed.Add(uint64(len(parts)))
+		return parts, true, false
+	}
+
+	sealed, err := sess.Seal(flowID, inner)
+	if err != nil {
+		return m.sealFail(peer, err)
 	}
 	m.e2eSealed.Add(1)
-	return sealed, e2e.ProtocolNumber, true, false
+	return []stack.E2ESealed{{Payload: sealed, Proto: e2e.ProtocolNumber}}, true, false
+}
+
+func (m *MeshManager) sealFail(peer string, err error) ([]stack.E2ESealed, bool, bool) {
+	if m.E2ERequired() {
+		m.e2eSealDrop.Add(1)
+		util.LogModuleWarn("e2e", "[E2E] seal to %s failed, dropping: %v", peer, err)
+		return nil, false, true
+	}
+	m.e2eSealFallback.Add(1)
+	return nil, false, false
 }
 
 // openE2E is the proto-253 tunnel hook: it authenticates and decrypts one
-// sealed packet from the ingress node.
+// sealed packet, reassembling E2E-layer fragments before injection.
 func (m *MeshManager) openE2E(srcEIP tcpip.Address, payload []byte) ([]byte, bool) {
 	if m.e2eStore == nil {
+		m.e2eOpenFail.Add(1)
 		return nil, false
 	}
 	peer := m.NodeIDForEIP(net.IP(srcEIP.AsSlice()))
 	if peer == "" {
+		m.e2eOpenFail.Add(1)
 		return nil, false
 	}
 	h, _, err := e2e.ParseHeader(payload)
 	if err != nil {
+		m.e2eOpenFail.Add(1)
 		return nil, false
 	}
 	sess, ok := m.e2eStore.Lookup(peer, h.SessionIndex)
@@ -203,13 +290,39 @@ func (m *MeshManager) openE2E(srcEIP tcpip.Address, payload []byte) ([]byte, boo
 		m.e2eOpenFail.Add(1)
 		return nil, false
 	}
-	_, inner, err := sess.Open(payload)
+	_, pt, err := sess.Open(payload)
 	if err != nil {
 		m.e2eOpenFail.Add(1)
 		return nil, false
 	}
 	m.e2eOpened.Add(1)
-	return inner, true
+	if h.Frag != nil {
+		r := m.reassemblerFor(peer)
+		inner, done, err := r.Add(h, pt)
+		if err != nil {
+			m.e2eOpenFail.Add(1)
+			return nil, false
+		}
+		if !done {
+			return nil, true // partial fragment: consume, wait for the rest
+		}
+		return inner, true
+	}
+	return pt, true
+}
+
+func (m *MeshManager) reassemblerFor(peer string) *e2e.Reassembler {
+	m.e2eReasmMu.Lock()
+	defer m.e2eReasmMu.Unlock()
+	if m.e2eReasm == nil {
+		m.e2eReasm = make(map[string]*e2e.Reassembler)
+	}
+	r := m.e2eReasm[peer]
+	if r == nil {
+		r = e2e.NewReassembler(64, 256<<10, 5*time.Second)
+		m.e2eReasm[peer] = r
+	}
+	return r
 }
 
 // NodeIDForEIP maps a node's EIP to its nodeID (local node included).

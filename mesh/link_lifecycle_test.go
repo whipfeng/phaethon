@@ -14,7 +14,7 @@ func TestNextHopLinkSkipsClosedLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nic := NewLinkNIC(7, &hysteresisPeerSender{nodeID: "peerA"}, "peerA", subnet)
+	nic := NewLinkNIC(7, &nicTestSender{nodeID: "peerA"}, "peerA", subnet)
 	m.routeTable.Store(&routeTable{bestPaths: map[string]dijkstraResult{
 		"peerA": {NextHop: "peerA", LinkNIC: nic, Cost: 10},
 		"peerB": {NextHop: "peerA", LinkNIC: nic, Cost: 20},
@@ -39,10 +39,10 @@ func TestNextHopLinkFallsBackToFreshDirectLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldNIC := NewLinkNIC(7, &hysteresisPeerSender{nodeID: "peerA"}, "peerA", subnet)
+	oldNIC := NewLinkNIC(7, &nicTestSender{nodeID: "peerA"}, "peerA", subnet)
 	oldNIC.MarkClosed()
-	newNIC := NewLinkNIC(8, &hysteresisPeerSender{nodeID: "peerA"}, "peerA", subnet)
-	m.topology.RegisterPeer(&hysteresisPeerSender{nodeID: "peerA", nic: newNIC})
+	newNIC := NewLinkNIC(8, &nicTestSender{nodeID: "peerA"}, "peerA", subnet)
+	m.topology.RegisterPeer(&nicTestSender{nodeID: "peerA", nic: newNIC})
 	m.routeTable.Store(&routeTable{bestPaths: map[string]dijkstraResult{
 		"peerA": {NextHop: "peerA", LinkNIC: oldNIC, Cost: 10},
 	}})

@@ -2490,9 +2490,16 @@ func (m *MeshManager) recomputeRoutes() {
 	// Build the topology graph from the flooded link-state database and
 	// compute best paths with Dijkstra. LSAs are version-gated and age out
 	// after LSATTL, so no neighbor mutual-validation pass is needed.
+	//
+	// Next-hop hysteresis is deliberately absent (2026-12-09 qg/qgw incident):
+	// retaining an incumbent next hop while the neighbouring node retains its
+	// own incumbent produced a stable two-node forwarding loop (each kept the
+	// other as next hop for the same destinations). Loop freedom of a link-
+	// state protocol relies on every node forwarding on the SPF tree computed
+	// from the same flooded graph; flap damping belongs at the origin, in the
+	// 15% advertisement deadband of the flooded metric.
 	graph := m.buildTopologyGraph(peers, lsas)
 	bestPaths := dijkstra(graph, m.nodeID)
-	bestPaths = m.applyHysteresis(graph, bestPaths)
 
 	// Diagnostic: log bestPaths for debugging
 	if ForwardingTraceEnabled() {
@@ -3977,13 +3984,19 @@ func (m *MeshManager) buildTopologyGraph(allPeers []*PeerInfo, lsas []*NodeLSA) 
 		}
 		if m.qualityTracker != nil {
 			quality := m.qualityTracker.Get(neighborID, localSeq)
-			avgRTT, lossRate, jitterVal, confidence := quality.StatsWithConfidence()
-			dropRate, sojournMs := quality.EgressStats()
-			retrans, _ := quality.RetransRate()
+			avgRTT, lossRate, jitterVal, _ := quality.StatsWithConfidence()
 			link.SRTT = float64(avgRTT) / float64(time.Millisecond) // Preserve sub-millisecond precision
 			link.LossRate = lossRate
 			link.Jitter = jitterVal
-			link.Cost = linkCost(link.SRTT, lossRate, retrans, dropRate, sojournMs, confidence)
+			// Routing cost MUST be the value this origin floods. Peers consume
+			// the quantized/deadbanded Cost from the LSA; using the raw local
+			// measurement here made our view of the same link differ from every
+			// other node's view, so SPF results could disagree and form loops.
+			raw, hasData := linkCostForPeer(m, peer.Sender)
+			link.Cost = 1000
+			if adv := quality.AdvertisedCost(raw, hasData); adv > 0 {
+				link.Cost = float64(adv)
+			}
 		} else {
 			link.Cost = 1000
 		}
@@ -4132,9 +4145,6 @@ const (
 	// hopPenaltyMs compensates the hidden cost of each extra transit hop
 	// (failure domain, relay queuing, blackhole probability) — Babel-style.
 	hopPenaltyMs = 5.0
-	// routeHysteresis: a new nextHop is adopted only when it beats the
-	// incumbent path's current cost by this fraction (design §A4).
-	routeHysteresis = 0.15
 )
 
 // dijkstraResult represents the result of Dijkstra's algorithm for a single destination.
@@ -4142,7 +4152,6 @@ type dijkstraResult struct {
 	NextHop string   // next hop node ID
 	LinkNIC *LinkNIC // LinkNIC for the first hop (direct link)
 	Cost    float64  // total path cost
-	Path    []string // full hop sequence from nextHop to target (for hysteresis re-evaluation)
 	// PathMTU is the minimum declared leg MTU along the path (0 = every edge
 	// is undeclared, i.e. unconstrained).
 	PathMTU uint16
@@ -4155,7 +4164,6 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 		cost    float64
 		nextHop string
 		linkNIC *LinkNIC // LinkNIC for the first hop (direct link)
-		path    []string // hop sequence from source's neighbor to this node
 		pathMTU uint16   // min declared leg MTU along path (0 = unconstrained)
 		visited bool
 	}
@@ -4202,20 +4210,17 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 				}
 				newCost := nodes[minNode].cost + bestCost + hopPenaltyMs
 
-				// Determine next hop, LinkNIC and path
+				// Determine next hop and LinkNIC
 				var nextHop string
 				var linkNIC *LinkNIC
-				var path []string
 				var pathMTU uint16
 				if minNode == source {
 					nextHop = toNode           // direct neighbor
 					linkNIC = bestLink.LinkNIC // direct link has LinkNIC
-					path = []string{toNode}
 					pathMTU = bestLink.LegMTU
 				} else {
 					nextHop = nodes[minNode].nextHop // inherit next hop
 					linkNIC = nodes[minNode].linkNIC // inherit first hop's LinkNIC
-					path = append(append([]string{}, nodes[minNode].path...), toNode)
 					pathMTU = minPathMTU(nodes[minNode].pathMTU, bestLink.LegMTU)
 				}
 
@@ -4224,7 +4229,6 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 					nodes[toNode].cost = newCost
 					nodes[toNode].nextHop = nextHop
 					nodes[toNode].linkNIC = linkNIC
-					nodes[toNode].path = path
 					nodes[toNode].pathMTU = pathMTU
 				}
 			}
@@ -4239,7 +4243,6 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 				NextHop: info.nextHop,
 				LinkNIC: info.linkNIC,
 				Cost:    info.cost,
-				Path:    info.path,
 				PathMTU: info.pathMTU,
 			}
 		}
@@ -4258,111 +4261,6 @@ func minPathMTU(a, b uint16) uint16 {
 		return a
 	}
 	return b
-}
-
-// pathMinMTU re-derives the minimum declared leg MTU of a stored hop sequence
-// against the current graph, choosing the same per-hop link as pathCost.
-// Returns 0 when every edge is undeclared.
-func pathMinMTU(source string, graph *TopologyGraph, path []string) uint16 {
-	if len(path) == 0 {
-		return 0
-	}
-	var mtu uint16
-	from := source
-	for _, to := range path {
-		links := graph.Edges[from][to]
-		if len(links) == 0 {
-			return 0
-		}
-		best := links[0]
-		for _, l := range links[1:] {
-			if l.Cost < best.Cost || (l.Cost == best.Cost && l.LocalSeq < best.LocalSeq) {
-				best = l
-			}
-		}
-		mtu = minPathMTU(mtu, best.LegMTU)
-		from = to
-	}
-	return mtu
-}
-
-// pathCost re-evaluates a stored hop sequence against the current graph,
-// applying the same per-hop selection and hop penalty as dijkstra.
-// Returns 1e18 if any hop is no longer present.
-func pathCost(source string, graph *TopologyGraph, path []string) float64 {
-	if len(path) == 0 {
-		return 1e18
-	}
-	total := 0.0
-	from := source
-	for _, to := range path {
-		links := graph.Edges[from][to]
-		if len(links) == 0 {
-			return 1e18
-		}
-		best := links[0].Cost
-		for _, l := range links[1:] {
-			if l.Cost < best {
-				best = l.Cost
-			}
-		}
-		total += best + hopPenaltyMs
-		from = to
-	}
-	return total
-}
-
-// applyHysteresis dampens nextHop flapping (design §A4): when the newly
-// computed best path differs from the incumbent, the incumbent is kept
-// unless the new path beats the incumbent's CURRENT cost by routeHysteresis.
-// The incumbent's cost is re-derived from the current graph via its stored
-// Path, so a degrading incumbent is not masked by a frozen stale cost.
-func (m *MeshManager) applyHysteresis(graph *TopologyGraph, bestPaths map[string]dijkstraResult) map[string]dijkstraResult {
-	old := m.getRouteTable()
-	if old == nil {
-		return bestPaths
-	}
-	for target, newPath := range bestPaths {
-		oldPath, ok := old.bestPaths[target]
-		if !ok || oldPath.NextHop == "" || oldPath.NextHop == newPath.NextHop || len(oldPath.Path) == 0 {
-			continue
-		}
-		incumbent := pathCost(m.nodeID, graph, oldPath.Path)
-		if incumbent >= 1e17 {
-			continue // incumbent no longer viable — adopt new path
-		}
-		// The retained incumbent reuses oldPath wholesale, including its
-		// LinkNIC pointer — pathCost only validates graph edges, so a dead
-		// NIC would be installed silently (audit item 19). Re-resolve the
-		// first-hop LinkNIC from the live peer set; if it is gone, do not
-		// retain.
-		nic := resolvePeerLinkNIC(m.topology, oldPath.NextHop)
-		if nic == nil {
-			continue
-		}
-		if newPath.Cost >= incumbent*(1-routeHysteresis) {
-			oldPath.Cost = incumbent
-			oldPath.LinkNIC = nic
-			// The retained path may have narrowed inside the hysteresis window;
-			// re-derive its budget from the current graph just like its cost.
-			oldPath.PathMTU = pathMinMTU(m.nodeID, graph, oldPath.Path)
-			bestPaths[target] = oldPath
-		}
-	}
-	return bestPaths
-}
-
-// resolvePeerLinkNIC returns the live LinkNIC for a first-hop peer node ID,
-// or nil when the peer (or its NIC) is gone.
-func resolvePeerLinkNIC(t *Topology, nextHop string) *LinkNIC {
-	for _, peer := range t.GetAllPeers() {
-		if peer.NodeID() == nextHop && peer.Sender != nil {
-			if nic := peer.Sender.GetLinkNIC(); nic != nil && !nic.IsClosed() {
-				return nic
-			}
-		}
-	}
-	return nil
 }
 
 // edgeKey returns a canonical key for an edge between two nodes (sorted order).

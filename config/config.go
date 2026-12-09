@@ -1665,6 +1665,7 @@ type MeshConfig struct {
 	NodeID               string                   `yaml:"node-id,omitempty" json:"node-id,omitempty"`
 	IdentityMode         string                   `yaml:"identity-mode,omitempty" json:"identity-mode,omitempty"`                   // optional（缺省）| required
 	P2PIdentityMode      string                   `yaml:"p2p-identity-mode,omitempty" json:"p2p-identity-mode,omitempty"`           // 链路 mTLS 节点级基线：optional（迁移期缺省）| required
+	E2EMode              string                   `yaml:"e2e-mode,omitempty" json:"e2e-mode,omitempty"`                             // E2E 数据面：off（缺省）| optional | required
 	GossipInterval       int                      `yaml:"gossip-interval,omitempty" json:"gossip-interval,omitempty"`               // LSDB 兜底全量周期秒（缺省 60）；LSA TTL=3×
 	Network              string                   `yaml:"network,omitempty" json:"network,omitempty"`                               // Overall mesh network (e.g., "100.0.0.0/8"), default "100.0.0.0/8"
 	Subnet               string                   `yaml:"subnet,omitempty" json:"subnet,omitempty"`                                 // This node's subnet (e.g., "100.0.0.0/16")
@@ -1706,6 +1707,52 @@ func (m *MeshConfig) GetP2PIdentityMode() string {
 // explicit p2p-identity-optional value.
 func (m *MeshConfig) GetP2PIdentityOptionalDefault() bool {
 	return m.GetP2PIdentityMode() != IdentityModeRequired
+}
+
+// E2E 数据面模式（docs/plans/e2e-data-plane-design.md §9）。
+const (
+	E2EModeOff      = "off"      // 关闭：仅 legacy 明文交付（回滚/未部署）
+	E2EModeOptional = "optional" // 开启：无会话时回退明文（灰度）
+	E2EModeRequired = "required" // 开启且 fail-closed：无会话/无法映射即丢
+)
+
+// GetE2EMode 归一化 E2E 模式。空值与 off 都表示关闭；未知值按 required
+// 处理（安全模式 fail-closed，配置错误不能静默降级为明文）。
+func (m *MeshConfig) GetE2EMode() string {
+	if m == nil {
+		return E2EModeOff
+	}
+	return normalizeE2EMode(m.E2EMode)
+}
+
+func normalizeE2EMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case E2EModeRequired:
+		return E2EModeRequired
+	case E2EModeOptional:
+		return E2EModeOptional
+	case "", E2EModeOff, "0":
+		return E2EModeOff
+	default:
+		return E2EModeRequired
+	}
+}
+
+// ResolveE2EMode 决定启动时的有效模式与来源：
+//  1. MeshConfig.e2e-mode 已显式配置 → 以 DB 为准（source=db）；
+//  2. 否则使用旧 env/标记文件的一次性迁移值（source=legacy）；
+//  3. 否则 identity 已部署 → required（fail-closed 缺省），未部署 → off。
+func (m *MeshConfig) ResolveE2EMode(legacyMode string, identityDeployed bool) (mode, source string) {
+	if m != nil && strings.TrimSpace(m.E2EMode) != "" {
+		return m.GetE2EMode(), "db"
+	}
+	if strings.TrimSpace(legacyMode) != "" {
+		return normalizeE2EMode(legacyMode), "legacy"
+	}
+	if identityDeployed {
+		return E2EModeRequired, "default"
+	}
+	return E2EModeOff, "default"
 }
 
 // GetGossipInterval LSDB 兜底全量周期（秒）：缺省 60，钳制 [15, 600]。

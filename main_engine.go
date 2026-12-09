@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	"phaethon/admin"
@@ -12,6 +13,7 @@ import (
 	"phaethon/db"
 	"phaethon/dialer"
 	"phaethon/handler"
+	"phaethon/identity"
 	"phaethon/mesh"
 	"phaethon/p2p"
 	"phaethon/tun"
@@ -29,7 +31,7 @@ import (
 // the caller must exit so the watchdog retries instead of running a
 // half-initialized worker (the QG 2026-11-15 17:27 failure mode: mesh/P2P up,
 // TUN/DNS dead, no egress for LAN clients).
-func startEngine(meshMgr *mesh.MeshManager, adminHandler *admin.AdminServer) (*tun.Manager, *mesh.Netstack, *handler.ConnectionHandler, error) {
+func startEngine(meshMgr *mesh.MeshManager, meshConfig *config.MeshConfig, adminHandler *admin.AdminServer) (*tun.Manager, *mesh.Netstack, *handler.ConnectionHandler, error) {
 	// Load TUN config directly from database
 	tunConfig, err := db.GetTUNConfig()
 	if err != nil {
@@ -208,22 +210,28 @@ func startEngine(meshMgr *mesh.MeshManager, adminHandler *admin.AdminServer) (*t
 			LocalConsoleAddr: mesh.ConsoleAddrForSubnet(meshMgr.GetNodeSubnet()),
 		})
 
-		// Optional E2E data plane. Off by default so legacy proto-4 IPIP
-		// remains the steady state until the canary validates. Besides the env
-		// var, a marker file in the working directory lets a deploy enable it
-		// without editing service units: e2e.enable (optional) or
-		// e2e.required (fail-closed).
-		e2eMode := os.Getenv("PHAETHON_E2E")
-		if e2eMode == "" {
-			if _, err := os.Stat("e2e.required"); err == nil {
-				e2eMode = "required"
-			} else if _, err := os.Stat("e2e.enable"); err == nil {
-				e2eMode = "optional"
+		// E2E mode is a first-class MeshConfig field (e2e-mode, DB). The legacy
+		// env/marker switches are read only when the DB value is absent and are
+		// migrated once; after that the DB is authoritative.
+		legacyMode := legacyE2EMode()
+		e2eMode, e2eSource := meshConfig.ResolveE2EMode(legacyMode, identity.Current() != nil)
+		// Persist legacy intent and the identity-deployed secure default. The
+		// no-identity off default is deliberately not persisted: a node enrolled
+		// later must still resolve to required.
+		shouldPersist := e2eSource == "legacy" || (e2eSource == "default" && e2eMode == config.E2EModeRequired)
+		if shouldPersist {
+			meshConfig.E2EMode = e2eMode
+			if err := db.PutMeshConfig(meshConfig); err != nil {
+				util.LogModuleWarn("e2e", "persist e2e-mode=%s (source=%s) failed: %v", e2eMode, e2eSource, err)
+			} else {
+				util.LogModuleInfo("e2e", "[E2E] persisted e2e-mode=%s (source=%s)", e2eMode, e2eSource)
 			}
+		} else if e2eSource == "db" && legacyMode != "" {
+			util.LogModuleWarn("e2e", "[E2E] ignoring legacy switch %q; config e2e-mode=%s is authoritative", legacyMode, e2eMode)
 		}
-		if e2eMode != "" && e2eMode != "0" {
-			required := e2eMode == "required" || os.Getenv("PHAETHON_E2E_REQUIRED") == "1"
-			if err := meshMgr.EnableE2E(required); err != nil {
+		util.LogModuleInfo("e2e", "[E2E] mode=%s source=%s", e2eMode, e2eSource)
+		if e2eMode != config.E2EModeOff {
+			if err := meshMgr.EnableE2E(e2eMode == config.E2EModeRequired); err != nil {
 				util.LogModuleWarn("e2e", "E2E enable failed: %v", err)
 			} else if connHandler != nil {
 				connHandler.SetE2EHandler(meshMgr)
@@ -272,6 +280,31 @@ func startEngine(meshMgr *mesh.MeshManager, adminHandler *admin.AdminServer) (*t
 	go tunHealthLoop(engine)
 
 	return engine, ns, connHandler, nil
+}
+
+// legacyE2EMode reads the pre-config E2E switches (env first, then the marker
+// files) for a one-time migration into MeshConfig.e2e-mode. It returns "" when
+// none is present.
+func legacyE2EMode() string {
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("PHAETHON_E2E"))); v != "" {
+		switch v {
+		case "0", config.E2EModeOff:
+			return config.E2EModeOff
+		case config.E2EModeRequired:
+			return config.E2EModeRequired
+		}
+		if os.Getenv("PHAETHON_E2E_REQUIRED") == "1" {
+			return config.E2EModeRequired
+		}
+		return config.E2EModeOptional
+	}
+	if _, err := os.Stat("e2e.required"); err == nil {
+		return config.E2EModeRequired
+	}
+	if _, err := os.Stat("e2e.enable"); err == nil {
+		return config.E2EModeOptional
+	}
+	return ""
 }
 
 // tunHealthLoop keeps the host TUN healthy for the lifetime of the worker:

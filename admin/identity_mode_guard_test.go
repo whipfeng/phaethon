@@ -72,4 +72,31 @@ func TestMeshConfigNodeIDGuard(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("PUT bogus identity-mode: status %d, want 400", rec.Code)
 	}
+
+	// PUT 非法 e2e-mode → 400。
+	body, _ = json.Marshal(map[string]interface{}{
+		"e2e-mode": "bogus",
+	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/config/mesh", bytes.NewReader(body)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT bogus e2e-mode: status %d, want 400", rec.Code)
+	}
+
+	// PUT 合法 e2e-mode → 持久化；E2E 尚未启用时提示重启。
+	body, _ = json.Marshal(map[string]interface{}{
+		"e2e-mode": "required",
+	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/config/mesh", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT e2e-mode: status %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	persisted, err := db.GetMeshConfig()
+	if err != nil || persisted == nil {
+		t.Fatalf("reload mesh config: %v", err)
+	}
+	if persisted.E2EMode != config.E2EModeRequired {
+		t.Fatalf("persisted e2e-mode=%q want required", persisted.E2EMode)
+	}
 }

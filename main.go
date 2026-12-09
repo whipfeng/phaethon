@@ -399,7 +399,7 @@ func run(prev *activeResources) (*activeResources, error) {
 		mappingReverse:     make(map[string]*server.ReverseServer),
 		reverseClientStops: make(map[string]chan struct{}),
 	}
-	tunMgr, netstack, connHandler, engineErr := startEngine(meshMgr, nil)
+	tunMgr, netstack, connHandler, engineErr := startEngine(meshMgr, meshConfig, nil)
 	if engineErr != nil {
 		util.LogModuleError("system", "[STARTUP] engine init failed: %v; exiting so the watchdog retries", engineErr)
 		os.Exit(1)

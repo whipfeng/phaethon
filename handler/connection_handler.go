@@ -14,6 +14,7 @@ import (
 	"phaethon/connlog"
 	"phaethon/db"
 	"phaethon/dialer"
+	"phaethon/e2e"
 	"phaethon/util"
 
 	"phaethon/mesh"
@@ -29,6 +30,12 @@ type AdminHandler interface {
 // same single-conn pattern as AdminHandler. Implemented by server.SSHServer.
 type SSHHandler interface {
 	ServeConn(conn net.Conn)
+}
+
+// E2EHandler serves the mesh-internal E2E handshake connection. The connection
+// carries only capabilities + confirmation; data uses the sealed data plane.
+type E2EHandler interface {
+	ServeE2EConn(conn net.Conn, srcAddr string, srcPort int, dstAddr string, dstPort int)
 }
 
 // ConnectionHandler manages TCP and UDP connection handling for the mesh network.
@@ -47,6 +54,9 @@ type ConnectionHandler struct {
 
 	// SSH handler for nodeID.phn:22 (built-in SSH service, netstack-terminated)
 	sshHandler SSHHandler
+
+	// E2E handshake handler (mesh-internal control port)
+	e2eHandler E2EHandler
 
 	// Mode B table for proxy entry connection tracking
 	modeBTable *mesh.ModeBTable
@@ -96,6 +106,11 @@ func (h *ConnectionHandler) SetAdminHandler(handler AdminHandler) {
 // SetSSHHandler updates the SSH handler for nodeID.phn:22 connections.
 func (h *ConnectionHandler) SetSSHHandler(handler SSHHandler) {
 	h.sshHandler = handler
+}
+
+// SetE2EHandler installs the E2E handshake handler.
+func (h *ConnectionHandler) SetE2EHandler(handler E2EHandler) {
+	h.e2eHandler = handler
 }
 
 // HandleTCPConn handles an incoming TCP connection from the netstack forwarder.
@@ -208,6 +223,14 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 		// the OS-level listeners keep behaving as before. The admin port is
 		// configurable, so it is intentionally not hard-coded here.
 		switch dstPort {
+		case e2e.ControlPort:
+			if h.e2eHandler != nil {
+				util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-E2E] [%s] serving E2E handshake (dstPort=%d)", connID, dstPort)
+				h.e2eHandler.ServeE2EConn(conn, srcAddr, srcPort, dstAddr, dstPort)
+			} else {
+				util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-E2E] [%s] E2E not enabled on this node, closing", connID)
+			}
+			return
 		case builtinSSHPort:
 			if h.sshHandler != nil {
 				util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-SSH] [%s] serving via ssh handler (dstPort=22)", connID)

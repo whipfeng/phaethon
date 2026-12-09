@@ -1,0 +1,81 @@
+package mesh
+
+import (
+	"phaethon/e2e"
+	"phaethon/util"
+
+	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+)
+
+// E2EProtocolNumber is the inner delivery protocol for sealed packets.
+const E2EProtocolNumber tcpip.TransportProtocolNumber = e2e.ProtocolNumber
+
+// e2eTunnelProtocol decapsulates sealed packets whose outer destination is the
+// local EIP. Only the owner can decrypt; transit never registers this handler.
+type e2eTunnelProtocol struct {
+	localEIP tcpip.Address
+	open     stack.E2EOpenFunc
+}
+
+func newE2ETunnelProtocol(localEIP tcpip.Address, open stack.E2EOpenFunc) stack.TunnelProtocol {
+	return &e2eTunnelProtocol{localEIP: localEIP, open: open}
+}
+
+func (p *e2eTunnelProtocol) Number() tcpip.TransportProtocolNumber {
+	return E2EProtocolNumber
+}
+
+func (p *e2eTunnelProtocol) ShouldDecapsulate(pkt *stack.PacketBuffer) bool {
+	if p.localEIP.Len() == 0 || pkt.NetworkProtocolNumber != header.IPv4ProtocolNumber {
+		return false
+	}
+	outer := header.IPv4(pkt.NetworkHeader().Slice())
+	if len(outer) < header.IPv4MinimumSize {
+		return false
+	}
+	return outer.DestinationAddress() == p.localEIP
+}
+
+func (p *e2eTunnelProtocol) Decapsulate(pkt *stack.PacketBuffer) *stack.PacketBuffer {
+	if p.open == nil {
+		return nil
+	}
+	outer := header.IPv4(pkt.NetworkHeader().Slice())
+	if len(outer) < header.IPv4MinimumSize {
+		return nil
+	}
+	buf := pkt.Data().ToBuffer()
+	defer buf.Release()
+	sealed := buf.Flatten()
+	if len(sealed) == 0 {
+		return nil
+	}
+	inner, ok := p.open(outer.SourceAddress(), sealed)
+	if !ok || len(inner) < header.IPv4MinimumSize {
+		util.LogModuleWarn("e2e", "[E2E-TUNNEL] open failed from %s len=%d", outer.SourceAddress(), len(sealed))
+		return nil
+	}
+	innerPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload:           buffer.MakeWithData(inner),
+		IsForwardedPacket: false,
+	})
+	innerPkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
+	return innerPkt
+}
+
+// EnableE2E installs the seal hook and the proto-253 tunnel handler.
+func (n *Netstack) EnableE2E(seal stack.E2ESealFunc, open stack.E2EOpenFunc) {
+	if n == nil || n.ns == nil || n.meshSubnet == nil {
+		return
+	}
+	n.ns.SetE2EHooks(seal, open)
+	localEIP := CalculateEIP(n.meshSubnet)
+	if localEIP == nil {
+		return
+	}
+	n.ns.RegisterTunnelProtocol(newE2ETunnelProtocol(tcpip.AddrFrom4Slice(localEIP), open))
+	util.LogModuleInfo("e2e", "[E2E] netstack hooks enabled localEIP=%s", localEIP)
+}

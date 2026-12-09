@@ -208,6 +208,28 @@ func startEngine(meshMgr *mesh.MeshManager, adminHandler *admin.AdminServer) (*t
 			LocalConsoleAddr: mesh.ConsoleAddrForSubnet(meshMgr.GetNodeSubnet()),
 		})
 
+		// Optional E2E data plane. Off by default so legacy proto-4 IPIP
+		// remains the steady state until the canary validates. Besides the env
+		// var, a marker file in the working directory lets a deploy enable it
+		// without editing service units: e2e.enable (optional) or
+		// e2e.required (fail-closed).
+		e2eMode := os.Getenv("PHAETHON_E2E")
+		if e2eMode == "" {
+			if _, err := os.Stat("e2e.required"); err == nil {
+				e2eMode = "required"
+			} else if _, err := os.Stat("e2e.enable"); err == nil {
+				e2eMode = "optional"
+			}
+		}
+		if e2eMode != "" && e2eMode != "0" {
+			required := e2eMode == "required" || os.Getenv("PHAETHON_E2E_REQUIRED") == "1"
+			if err := meshMgr.EnableE2E(required); err != nil {
+				util.LogModuleWarn("e2e", "E2E enable failed: %v", err)
+			} else if connHandler != nil {
+				connHandler.SetE2EHandler(meshMgr)
+			}
+		}
+
 		// Set up forwarder callbacks directly on netstack
 		ns.SetCallbacks(&mesh.ForwarderCallbacks{
 			HandleTCPConn: func(conn net.Conn, srcAddr string, srcPort int, dstAddr string, dstPort int, inbound string, modeBMapping *config.Mapping) {

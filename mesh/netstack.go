@@ -57,6 +57,7 @@ type Netstack struct {
 	// Multi-NIC architecture (design §1.1)
 	meshMgr       *MeshManager  // Mesh manager for routing decisions
 	linkNextNICID atomic.Uint64 // Next NIC ID for link NICs (starting at 2)
+	ipipPolicy    *ipipPolicy   // legacy plaintext IPIP admission (E2E required)
 
 	// Multi-link load balancing: round-robin across links to the same node
 	linkSelectMu  sync.Mutex
@@ -246,7 +247,10 @@ func (n *Netstack) SetMeshManager(meshMgr *MeshManager) {
 			// Register IPIP tunnel protocol handler for decapsulation.
 			// The handler maintains its own state (local EIP) and decapsulates
 			// IPIP packets when outer destination matches local EIP.
-			ipipHandler := newIPIPTunnelProtocol(tcpip.AddrFrom4Slice(localEIP))
+			if n.ipipPolicy == nil {
+				n.ipipPolicy = &ipipPolicy{}
+			}
+			ipipHandler := newIPIPTunnelProtocol(tcpip.AddrFrom4Slice(localEIP), n.ipipPolicy)
 			n.ns.RegisterTunnelProtocol(ipipHandler)
 			util.LogModuleInfo("netstack", "netstack: RouteSelector configured (VIP=%s, EIP=%s)", localVIP, localEIP)
 		}

@@ -17,12 +17,14 @@ const IPIPProtocolNumber tcpip.TransportProtocolNumber = 4
 // the local EIP (tunnel terminator).
 type ipipTunnelProtocol struct {
 	localEIP tcpip.Address
+	policy   *ipipPolicy
 }
 
 // newIPIPTunnelProtocol creates a new IPIP tunnel protocol handler.
-func newIPIPTunnelProtocol(localEIP tcpip.Address) stack.TunnelProtocol {
+func newIPIPTunnelProtocol(localEIP tcpip.Address, policy *ipipPolicy) stack.TunnelProtocol {
 	return &ipipTunnelProtocol{
 		localEIP: localEIP,
+		policy:   policy,
 	}
 }
 
@@ -101,6 +103,11 @@ func (p *ipipTunnelProtocol) Decapsulate(pkt *stack.PacketBuffer) *stack.PacketB
 		outerIP.SourceAddress(), outerIP.DestinationAddress(),
 		innerIP.SourceAddress(), innerIP.DestinationAddress(),
 		innerIP.TransportProtocol(), len(innerData))
+
+	if !p.policy.Allow(innerData) {
+		util.LogModuleInfo("ipip", "[IPIP-TUNNEL] legacy plaintext dropped (E2E required) from %s", outerIP.SourceAddress())
+		return nil
+	}
 
 	// Create a new packet buffer for the inner packet
 	// The inner packet is a complete IP packet (IP header + transport header + data)

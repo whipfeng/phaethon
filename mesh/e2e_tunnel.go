@@ -69,6 +69,14 @@ func (p *e2eTunnelProtocol) Decapsulate(pkt *stack.PacketBuffer) *stack.PacketBu
 	return innerPkt
 }
 
+// SetIPIPLegacyPolicy controls whether legacy plaintext IPIP payloads are
+// admitted (E2E required allows only the handshake control flow).
+func (n *Netstack) SetIPIPLegacyPolicy(f func(inner []byte) bool) {
+	if n.ipipPolicy != nil {
+		n.ipipPolicy.Set(f)
+	}
+}
+
 // EnableE2E installs the seal hook and the proto-253 tunnel handler.
 func (n *Netstack) EnableE2E(seal stack.E2ESealFunc, open stack.E2EOpenFunc) {
 	if n == nil || n.ns == nil || n.meshSubnet == nil {

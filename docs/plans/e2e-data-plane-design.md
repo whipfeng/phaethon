@@ -165,6 +165,7 @@ P2P frame：逐跳加密、链路认证、FlowID→lane/DRR
 - `PHAETHON_E2E=1`：启用 seal/open 和 `proto=253` 隧道处理；
 - `PHAETHON_E2E_REQUIRED=1`：握手失败时丢弃（fail-closed），否则回退 `proto=4`；
 - 等价的部署目录标记文件（不改服务环境）：`e2e.enable`（optional）、`e2e.required`（required）；
+- required 同时拒绝**入向**明文 IPIP：只放行 26909 控制握手流，其余 legacy 明文包丢弃；
 - 未启用/旧节点：握手失败 → 自动回退 IPIP，因此可先只给 canary 两台开启。
 
 实现要点：

@@ -70,6 +70,7 @@ func (m *MeshManager) EnableE2E(required bool) error {
 	m.e2eEnabled = true
 	m.e2eRequired = required
 	m.netstack.EnableE2E(m.sealE2E, m.openE2E)
+	m.netstack.SetIPIPLegacyPolicy(m.allowLegacyIPIP)
 	go m.e2eMaintenance()
 	if required {
 		m.prewarmE2E()
@@ -100,6 +101,15 @@ func (m *MeshManager) e2eMaintenance() {
 			m.e2eReasmMu.Unlock()
 		}
 	}
+}
+
+// allowLegacyIPIP admits plaintext IPIP only when E2E is optional. In required
+// mode the handshake control flow (port 26909) is the sole exception.
+func (m *MeshManager) allowLegacyIPIP(inner []byte) bool {
+	if !m.E2EEnabled() || !m.E2ERequired() {
+		return true
+	}
+	return isE2EControlPacket(inner)
 }
 
 // prewarmE2E starts background handshakes for known peers so required mode

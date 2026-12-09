@@ -21,7 +21,19 @@ const (
 	e2eSessionTTL   = 10 * time.Minute
 	e2eRekeyEvery   = 30 * time.Minute
 	e2eRetiredTTL   = 2 * time.Minute
+
+	// First-packet queue (required mode): hold a small bounded burst per peer
+	// while the handshake completes instead of dropping it.
+	e2eQueueMaxPackets = 16
+	e2eQueueTTL        = 2 * time.Second
 )
+
+type queuedE2EPacket struct {
+	egressEIP  tcpip.Address
+	inner      []byte
+	maxPayload uint32
+	at         time.Time
+}
 
 // E2EEnabled reports whether the E2E data plane is active on this node.
 func (m *MeshManager) E2EEnabled() bool { return m != nil && m.e2eEnabled.Load() }
@@ -122,6 +134,7 @@ func (m *MeshManager) e2eMaintenance() {
 				r.Sweep()
 			}
 			m.e2eReasmMu.Unlock()
+			m.keepalivePeers()
 		}
 	}
 }
@@ -257,13 +270,23 @@ func (m *MeshManager) sealE2E(egressEIP tcpip.Address, inner []byte, maxPayload 
 	if sess == nil {
 		m.e2eMgr.Ensure(peer)
 		if m.E2ERequired() {
+			// Hold the first packets instead of dropping them while the
+			// handshake completes; flushE2EQueue re-sends them afterwards.
+			if m.enqueueE2E(peer, egressEIP, inner, maxPayload) {
+				return nil, false, true
+			}
 			m.e2eSealDrop.Add(1)
 			return nil, false, true
 		}
 		m.e2eSealFallback.Add(1)
 		return nil, false, false
 	}
+	return m.sealWithSession(sess, inner, maxPayload)
+}
 
+// sealWithSession seals one inner packet with an established session. It is
+// shared by the packet path and the first-packet queue flush.
+func (m *MeshManager) sealWithSession(sess *e2e.Session, inner []byte, maxPayload uint32) ([]stack.E2ESealed, bool, bool) {
 	flowID := flowIDFromIP(inner)
 	if maxPayload > 0 && uint32(len(inner)) > maxPayload {
 		chunk := int(maxPayload)
@@ -272,14 +295,14 @@ func (m *MeshManager) sealE2E(egressEIP tcpip.Address, inner []byte, maxPayload 
 		}
 		pieces, err := e2e.SplitPayload(m.e2eFragID.Add(1), inner, chunk)
 		if err != nil {
-			return m.sealFail(peer, err)
+			return m.sealFail(sess.PeerNodeID, err)
 		}
 		parts := make([]stack.E2ESealed, 0, len(pieces))
 		for _, p := range pieces {
 			frag := p.Frag
 			sealed, err := sess.SealFragment(flowID, &frag, p.Payload)
 			if err != nil {
-				return m.sealFail(peer, err)
+				return m.sealFail(sess.PeerNodeID, err)
 			}
 			parts = append(parts, stack.E2ESealed{Payload: sealed, Proto: e2e.ProtocolNumber})
 		}
@@ -289,10 +312,151 @@ func (m *MeshManager) sealE2E(egressEIP tcpip.Address, inner []byte, maxPayload 
 
 	sealed, err := sess.Seal(flowID, inner)
 	if err != nil {
-		return m.sealFail(peer, err)
+		return m.sealFail(sess.PeerNodeID, err)
 	}
 	m.e2eSealed.Add(1)
 	return []stack.E2ESealed{{Payload: sealed, Proto: e2e.ProtocolNumber}}, true, false
+}
+
+func (m *MeshManager) enqueueE2E(peer string, egressEIP tcpip.Address, inner []byte, maxPayload uint32) bool {
+	cp := append([]byte(nil), inner...)
+	m.e2eQueueMu.Lock()
+	if m.e2eQueue == nil {
+		m.e2eQueue = make(map[string][]queuedE2EPacket)
+	}
+	if m.e2eFlushing == nil {
+		m.e2eFlushing = make(map[string]bool)
+	}
+	if len(m.e2eQueue[peer]) >= e2eQueueMaxPackets {
+		m.e2eQueueMu.Unlock()
+		m.e2eQueueDropped.Add(1)
+		return false
+	}
+	m.e2eQueue[peer] = append(m.e2eQueue[peer], queuedE2EPacket{
+		egressEIP:  egressEIP,
+		inner:      cp,
+		maxPayload: maxPayload,
+		at:         time.Now(),
+	})
+	start := !m.e2eFlushing[peer]
+	if start {
+		m.e2eFlushing[peer] = true
+	}
+	m.e2eQueueMu.Unlock()
+	m.e2eQueued.Add(1)
+	if start {
+		go m.flushE2EQueue(peer)
+	}
+	return true
+}
+
+func (m *MeshManager) dropE2EQueue(peer string) {
+	m.e2eQueueMu.Lock()
+	n := len(m.e2eQueue[peer])
+	delete(m.e2eQueue, peer)
+	delete(m.e2eFlushing, peer)
+	m.e2eQueueMu.Unlock()
+	if n > 0 {
+		m.e2eQueueDropped.Add(uint64(n))
+	}
+}
+
+func (m *MeshManager) flushE2EQueue(peer string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	sess, err := m.e2eMgr.Get(ctx, peer)
+	if err != nil {
+		m.dropE2EQueue(peer)
+		util.LogModuleWarn("e2e", "[E2E] queued packets to %s dropped: handshake failed: %v", peer, err)
+		return
+	}
+	for {
+		m.e2eQueueMu.Lock()
+		q := m.e2eQueue[peer]
+		delete(m.e2eQueue, peer)
+		if len(q) == 0 {
+			delete(m.e2eFlushing, peer)
+			m.e2eQueueMu.Unlock()
+			return
+		}
+		m.e2eQueueMu.Unlock()
+		for _, p := range q {
+			if time.Since(p.at) > e2eQueueTTL {
+				m.e2eQueueDropped.Add(1)
+				continue
+			}
+			parts, sealed, drop := m.sealWithSession(sess, p.inner, p.maxPayload)
+			if drop || !sealed || len(parts) == 0 || m.netstack == nil {
+				m.e2eQueueDropped.Add(1)
+				continue
+			}
+			if err := m.netstack.WriteE2EOuter(p.egressEIP, parts); err != nil {
+				m.e2eQueueDropped.Add(1)
+				util.LogModuleWarn("e2e", "[E2E] flush to %s failed: %v", peer, err)
+			} else {
+				m.e2eQueueFlushed.Add(1)
+			}
+		}
+	}
+}
+
+// keepalivePeers keeps established sessions warm and detects peer restarts:
+// an empty sealed frame refreshes both sides' lastUsed, and a restarted peer
+// answers it with the existing unknown-session recovery path.
+func (m *MeshManager) keepalivePeers() {
+	if m == nil || !m.E2EEnabled() || m.e2eMgr == nil || m.netstack == nil {
+		return
+	}
+	rt := m.getRouteTable()
+	if rt == nil {
+		return
+	}
+	for id := range rt.nodeMap {
+		if id == m.nodeID {
+			continue
+		}
+		m.e2eMgr.Ensure(id)
+		eip := m.GetEIPForNode(id)
+		if eip == nil {
+			continue
+		}
+		var sess *e2e.Session
+		if m.e2eStore != nil {
+			if s, ok := m.e2eStore.Latest(id); ok {
+				sess = s
+			}
+		}
+		if sess == nil {
+			if s, ok := m.e2eMgr.Peek(id); ok {
+				sess = s
+			}
+		}
+		if sess == nil {
+			continue
+		}
+		sealed, err := sess.Seal(0, []byte{0})
+		if err != nil {
+			continue
+		}
+		if err := m.netstack.WriteE2EOuter(tcpip.AddrFrom4Slice(eip.To4()), []stack.E2ESealed{{Payload: sealed, Proto: e2e.ProtocolNumber}}); err == nil {
+			m.e2eKeepalives.Add(1)
+		}
+	}
+}
+
+func (m *MeshManager) keepalivePeersThrottled() {
+	if m == nil || !m.E2EEnabled() {
+		return
+	}
+	now := time.Now()
+	m.e2eKeepaliveMu.Lock()
+	if now.Sub(m.e2eKeepaliveLast) < 10*time.Second {
+		m.e2eKeepaliveMu.Unlock()
+		return
+	}
+	m.e2eKeepaliveLast = now
+	m.e2eKeepaliveMu.Unlock()
+	m.keepalivePeers()
 }
 
 func (m *MeshManager) sealFail(peer string, err error) ([]stack.E2ESealed, bool, bool) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	"phaethon/e2e"
 
@@ -140,6 +141,51 @@ func TestSetE2ERequiredHotSwap(t *testing.T) {
 	m.SetE2ERequired(false)
 	if m.E2EMode() != "optional" {
 		t.Fatalf("idempotent swap mode=%q", m.E2EMode())
+	}
+}
+
+// Required mode queues the first packets per peer while the handshake runs
+// instead of dropping them. The flush goroutine re-sends them once the session
+// is ready; a failed handshake drops the queue and is counted separately.
+func TestSealE2EQueuesWithoutSession(t *testing.T) {
+	block := make(chan struct{})
+	m := &MeshManager{}
+	m.e2eEnabled.Store(true)
+	m.e2eRequired.Store(true)
+	m.e2eMgr = e2e.NewManager(e2e.ManagerConfig{
+		Dial: func(context.Context, string) (net.Conn, error) {
+			<-block
+			return nil, errors.New("test dial")
+		},
+	})
+	peerSubnet := &net.IPNet{IP: net.IPv4(100, 79, 0, 0).To4(), Mask: net.CIDRMask(16, 32)}
+	m.routeTable.Store(&routeTable{nodeMap: map[string]*nodeInfo{"peerX": {subnet: peerSubnet}}})
+	eip := tcpip.AddrFrom4Slice(net.IPv4(100, 79, 0, 4).To4())
+
+	parts, sealed, drop := m.sealE2E(eip, tcpPacket(443, 6), 0)
+	if !drop || sealed || parts != nil {
+		t.Fatalf("no-session required: parts=%v sealed=%v drop=%v, want queued/drop", parts, sealed, drop)
+	}
+	if got := m.e2eQueued.Load(); got != 1 {
+		t.Fatalf("queued counter=%d want 1", got)
+	}
+	if got := m.e2eSealDrop.Load(); got != 0 {
+		t.Fatalf("queued packet counted as drop: %d", got)
+	}
+	m.e2eQueueMu.Lock()
+	queued := len(m.e2eQueue["peerX"])
+	m.e2eQueueMu.Unlock()
+	if queued != 1 {
+		t.Fatalf("queue len=%d want 1", queued)
+	}
+
+	close(block)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && m.e2eQueueDropped.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := m.e2eQueueDropped.Load(); got != 1 {
+		t.Fatalf("queue dropped counter=%d want 1", got)
 	}
 }
 

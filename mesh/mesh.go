@@ -505,6 +505,18 @@ type MeshManager struct {
 	e2eOpenFail     atomic.Uint64
 	e2eRehandshake  atomic.Uint64
 
+	// First-packet queue: required mode holds the first packets per peer while
+	// the handshake completes instead of dropping them (WireGuard-style).
+	e2eQueueMu       sync.Mutex
+	e2eQueue         map[string][]queuedE2EPacket
+	e2eFlushing      map[string]bool
+	e2eQueued        atomic.Uint64
+	e2eQueueFlushed  atomic.Uint64
+	e2eQueueDropped  atomic.Uint64
+	e2eKeepalives    atomic.Uint64
+	e2eKeepaliveMu   sync.Mutex
+	e2eKeepaliveLast time.Time
+
 	// Recovery handshakes triggered by unknown session indexes are throttled
 	// per peer (see recoverUnknownSession).
 	e2eRehandMu   sync.Mutex
@@ -1645,6 +1657,10 @@ func (m *MeshManager) GetStatus() map[string]interface{} {
 			"sealDrop":     m.e2eSealDrop.Load(),
 			"openFail":     m.e2eOpenFail.Load(),
 			"rehandshake":  m.e2eRehandshake.Load(),
+			"queued":       m.e2eQueued.Load(),
+			"queueFlushed": m.e2eQueueFlushed.Load(),
+			"queueDropped": m.e2eQueueDropped.Load(),
+			"keepalive":    m.e2eKeepalives.Load(),
 		},
 	}
 }
@@ -2573,6 +2589,12 @@ func (m *MeshManager) recomputeRoutes() {
 		nextHopSenders: nextHopSenders,
 	})
 	util.LogModuleInfo("mesh", "[MESH] routes installed: %d routes", len(routes))
+
+	// Re-warm E2E sessions after topology changes so a peer restart does not
+	// leave the next console/data packet to discover the stale session first.
+	if m.E2EEnabled() {
+		go m.keepalivePeersThrottled()
+	}
 
 	// Notify netstack of route change (for tunnel NIC updates)
 	if m.onRouteChange != nil {

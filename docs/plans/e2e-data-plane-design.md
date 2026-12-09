@@ -158,32 +158,32 @@ P2P frame：逐跳加密、链路认证、FlowID→lane/DRR
 - 交付头未做 AEAD：改 dst 到别的节点会因无密钥解不开而丢弃（可用性），不会冒充成功。
 - owner 必须校验自己确实是目标（session 查找 + 内层目的），避免被诱导解错包。
 
-## 9. 灰度与回退
+## 9. 配置、灰度与回退
 
-当前实现（v1）使用进程环境变量控制，默认关闭：
+E2E 模式是 `MeshConfig` 的正式配置项（内嵌 DB，`GET/PUT /api/config/mesh`）：
 
-- `PHAETHON_E2E=1`：启用 seal/open 和 `proto=253` 隧道处理；
-- `PHAETHON_E2E_REQUIRED=1`：握手失败时丢弃（fail-closed），否则回退 `proto=4`；
-- 等价的部署目录标记文件（不改服务环境）：`e2e.enable`（optional）、`e2e.required`（required）；
-- required 同时拒绝**入向**明文 IPIP：只放行 26909 控制握手流，其余 legacy 明文包丢弃；
-- 未启用/旧节点：握手失败 → 自动回退 IPIP，因此可先只给 canary 两台开启。
+- `e2e-mode: off`：不启用 E2E，保持 legacy 明文交付（未部署/回滚）；
+- `optional`：启用 seal/open 和 `proto=253`；无会话时回退明文（灰度）；
+- `required`：启用且 fail-closed；无会话/无法映射即丢，入向只放行 26909 控制握手；
+- `required ↔ optional` 热生效；`off ↔ on` 需要重启（会话管理器与 netstack hook 只在启动时创建/销毁）；
+- 启动解析优先级：DB `e2e-mode` > 旧 env/标记文件（仅一次性迁移）> identity 已部署时缺省 `required` > `off`。首次启动把 legacy 值或 identity 已部署时的 required 缺省写回 DB（未部署 identity 的 off 不落库，入网后再解析）；之后 DB 是唯一真源，旧开关只告警。
 
 实现要点：
 
-- 握手控制端口 `e2e.ControlPort=26909`，走普通 TCP over IPIP；该 TCP 流（源或目的端口为 26909）**豁免 E2E 封装**，否则会递归依赖尚未建立的会话。
+- 握手控制端口 `e2e.ControlPort=26909`，拨号地址为 **LIP**（控制台静态地址 `subnet+9`，`ConsoleAddrForSubnet`），走普通 TCP over IPIP；该 TCP 流（源或目的端口为 26909）**豁免 E2E 封装**，否则会递归依赖尚未建立的会话。数据交付头始终用 EIP（`src=ingress EIP`、`dst=owner EIP`），LIP 只用于握手，不参与数据封装。
 - 返回流量优先复用对端主动建立的会话（`e2e.Store.Latest`），避免二次握手；本端主动会话由 `e2e.Manager.Lookup` 提供。
 - 会话失效恢复（2026-12-09）：对端进程重启会丢失全部会话，而本端缓存会话被持续使用时不会因空闲淘汰，只有 30 分钟 rekey 才刷新——期间发往对端的密封包全部因“未知 sessionIndex”被丢弃（required 模式即黑洞）。修复：`openE2E` 遇到未知 sessionIndex 时丢弃该 peer 的 Manager/Store 缓存并重新发起握手（每 peer 10s 节流，`e2e.rehandshake` 计数）。会话是双向的，接收侧重新握手即可同时修复两个方向：对端 Store 收到新会话后，其封包路径优先使用最新接受的会话而非旧缓存。
 - `frame.FlowHash` 识别 `proto=253`，直接使用 E2E 头里的 FlowID 做 lane/DRR，保证加密后仍按流公平调度。
 - `e2eInnerBudget = InnerBudgetForPath - 36`（E2E 头 20 + tag 16），MSS/分片据此收缩。
 - 分支 2 在 E2E 开启时也置 `NeedIPIP=true, EgressEIP=owner EIP`，与分支 3 统一。
 
-灰度步骤：
+灰度步骤（已完成，留作回滚参考）：
 
-1. 两台 canary 设置 `PHAETHON_E2E=1` 重启，验证互访、TCP/UDP/ICMP、MTU、吞吐与公平性；
-2. 外层节点开启并验证，再逐层内推；
-3. 稳定后逐步切 `PHAETHON_E2E_REQUIRED=1`；
-4. 回退：去掉环境变量重启即可回到 proto=4；
-5. 下线 IPIP：全网 required 且稳定运行一段时间后，再删除 proto=4 路径。
+1. canary 节点设 `e2e-mode: optional` 并重启，验证互访、TCP/UDP/ICMP、MTU、吞吐与公平性；
+2. 外层节点先切，逐层内推；每层验证连通性后再进下一层；
+3. 稳定后逐层切 `required`；
+4. 回退：设 `e2e-mode: optional`（热生效）恢复明文回退；完全关闭 E2E 设 `off` 并重启；
+5. 下线 IPIP：全网 required 且稳定运行后，先删除数据面明文回退；`proto=4` 仍须保留为 E2E 握手的引导通道（握手无法自加密，删除后无法建立会话）。若要彻底删除，需先把引导迁移到 versioned 明文引导帧（例如复用 `proto=253` 的 bootstrap 类型、仅放行 26909），双栈灰度并全网升级验证后再删。
 
 ## 10. 测试计划
 

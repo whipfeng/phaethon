@@ -503,6 +503,12 @@ type MeshManager struct {
 	e2eSealFallback atomic.Uint64
 	e2eSealDrop     atomic.Uint64
 	e2eOpenFail     atomic.Uint64
+	e2eRehandshake  atomic.Uint64
+
+	// Recovery handshakes triggered by unknown session indexes are throttled
+	// per peer (see recoverUnknownSession).
+	e2eRehandMu   sync.Mutex
+	e2eRehandLast map[string]time.Time
 
 	e2eFragID  atomic.Uint32
 	e2eReasmMu sync.Mutex
@@ -1637,6 +1643,7 @@ func (m *MeshManager) GetStatus() map[string]interface{} {
 			"sealFallback": m.e2eSealFallback.Load(),
 			"sealDrop":     m.e2eSealDrop.Load(),
 			"openFail":     m.e2eOpenFail.Load(),
+			"rehandshake":  m.e2eRehandshake.Load(),
 		},
 	}
 }

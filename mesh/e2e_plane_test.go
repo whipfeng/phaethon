@@ -1,7 +1,10 @@
 package mesh
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
+	"net"
 	"testing"
 
 	"phaethon/e2e"
@@ -64,5 +67,33 @@ func TestFlowIDFromIP(t *testing.T) {
 	}
 	if flowIDFromIP([]byte{0x45}) != 0 {
 		t.Fatal("short packet must yield 0")
+	}
+}
+
+// An unknown session index means the peer restarted and lost its keys. The
+// receiver drops its dead cached sessions for that peer and re-initiates the
+// handshake (bidirectional sessions make one side's handshake repair both
+// directions). Spoofed indexes must not cause unbounded handshake churn.
+func TestRecoverUnknownSessionDropsAndThrottles(t *testing.T) {
+	m := &MeshManager{}
+	m.e2eStore = e2e.NewStore()
+	m.e2eStore.Put(&e2e.Session{PeerNodeID: "peerX", SessionIndex: 1})
+	m.e2eMgr = e2e.NewManager(e2e.ManagerConfig{
+		Dial: func(context.Context, string) (net.Conn, error) {
+			return nil, errors.New("no dial in test")
+		},
+	})
+
+	m.recoverUnknownSession("peerX", 42)
+	if _, ok := m.e2eStore.Latest("peerX"); ok {
+		t.Fatal("cached store sessions not dropped")
+	}
+	if got := m.e2eRehandshake.Load(); got != 1 {
+		t.Fatalf("rehandshake counter = %d, want 1", got)
+	}
+
+	m.recoverUnknownSession("peerX", 43)
+	if got := m.e2eRehandshake.Load(); got != 1 {
+		t.Fatalf("throttle failed: counter = %d, want 1", got)
 	}
 }

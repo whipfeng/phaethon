@@ -172,6 +172,7 @@ P2P frame：逐跳加密、链路认证、FlowID→lane/DRR
 
 - 握手控制端口 `e2e.ControlPort=26909`，走普通 TCP over IPIP；该 TCP 流（源或目的端口为 26909）**豁免 E2E 封装**，否则会递归依赖尚未建立的会话。
 - 返回流量优先复用对端主动建立的会话（`e2e.Store.Latest`），避免二次握手；本端主动会话由 `e2e.Manager.Lookup` 提供。
+- 会话失效恢复（2026-12-09）：对端进程重启会丢失全部会话，而本端缓存会话被持续使用时不会因空闲淘汰，只有 30 分钟 rekey 才刷新——期间发往对端的密封包全部因“未知 sessionIndex”被丢弃（required 模式即黑洞）。修复：`openE2E` 遇到未知 sessionIndex 时丢弃该 peer 的 Manager/Store 缓存并重新发起握手（每 peer 10s 节流，`e2e.rehandshake` 计数）。会话是双向的，接收侧重新握手即可同时修复两个方向：对端 Store 收到新会话后，其封包路径优先使用最新接受的会话而非旧缓存。
 - `frame.FlowHash` 识别 `proto=253`，直接使用 E2E 头里的 FlowID 做 lane/DRR，保证加密后仍按流公平调度。
 - `e2eInnerBudget = InnerBudgetForPath - 36`（E2E 头 20 + tag 16），MSS/分片据此收缩。
 - 分支 2 在 E2E 开启时也置 `NeedIPIP=true, EgressEIP=owner EIP`，与分支 3 统一。

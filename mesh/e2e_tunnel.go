@@ -112,20 +112,24 @@ func (n *Netstack) WriteE2EOuter(egressEIP tcpip.Address, parts []stack.E2ESeale
 	}
 	defer route.Release()
 	for _, part := range parts {
-		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-			ReserveHeaderBytes: header.IPv4MinimumSize,
-			Payload:            buffer.MakeWithData(part.Payload),
-		})
-		pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
-		h := header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize))
+		// WriteHeaderIncludedPacket parses the IP header from Data(), so the
+		// full outer IPv4 header and the sealed payload travel together.
+		full := make([]byte, header.IPv4MinimumSize+len(part.Payload))
+		h := header.IPv4(full)
 		h.Encode(&header.IPv4Fields{
-			TotalLength: uint16(header.IPv4MinimumSize + len(part.Payload)),
+			TotalLength: uint16(len(full)),
 			TTL:         64,
 			Protocol:    part.Proto,
 			SrcAddr:     localEIP,
 			DstAddr:     egressEIP,
 		})
 		h.SetChecksum(^h.CalculateChecksum())
+		copy(full[header.IPv4MinimumSize:], part.Payload)
+
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			Payload: buffer.MakeWithData(full),
+		})
+		pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
 		pkt.IsMeshOuter = true
 		werr := route.WriteHeaderIncludedPacket(pkt)
 		pkt.DecRef()

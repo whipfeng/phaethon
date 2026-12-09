@@ -81,8 +81,9 @@ func quantizeLinkCost(c float64) uint32 {
 }
 
 // costAdvertiseDeadband is the minimum relative move of the quantized cost
-// required before the origin re-advertises it (matches routeHysteresis so a
-// single cost update alone can never flip a hysteresis-damped route).
+// required before the origin re-advertises it. This source-side deadband is the
+// sole flap damper: routing itself is pure SPF over the flooded values, so all
+// nodes compute on the identical graph and no next-hop hysteresis is applied.
 const costAdvertiseDeadband = 0.15
 
 // AdvertisedCost quantizes the measured link cost and applies the 15%

@@ -1,5 +1,7 @@
 package frame
 
+import "encoding/binary"
+
 // InnerPacket returns the inner IPv4 packet of a one-level IPIP (protocol 4)
 // datagram so classifiers see the real flow instead of the shared outer
 // header. Anything else — non-IPv4 or non-IPIP outer, fragmented outer
@@ -31,6 +33,18 @@ func InnerPacket(pkt []byte) []byte {
 // and reorder the datagram. IPIP is keyed by its inner packet. Non-IPv4 or
 // truncated payloads return 0 regardless of salt.
 func FlowHash(salt uint32, payload []byte) uint32 {
+	// Sealed packets hide the inner 5-tuple; use the visible E2E FlowID so
+	// per-flow lane affinity survives encryption. All hops see the same label.
+	if id, ok := e2eFlowID(payload); ok {
+		h := salt
+		h += id
+		h += h << 10
+		h ^= h >> 6
+		h += h << 3
+		h ^= h >> 11
+		h += h << 15
+		return h
+	}
 	payload = InnerPacket(payload)
 	if len(payload) < 20 || payload[0]>>4 != 4 {
 		return 0
@@ -74,6 +88,34 @@ func FlowHash(salt uint32, payload []byte) uint32 {
 	h ^= h >> 11
 	h += h << 15
 	return h
+}
+
+// e2eFlowID extracts the visible FlowID from a sealed packet:
+//
+//	[outer IPv4, proto=253][E2E header: version|flags|hdrLen|keyPhase|session|flowID|pn]
+//
+// Only non-fragmented, valid v1 headers are accepted; anything else falls back
+// to the legacy classifier (which will hash the shared outer header).
+func e2eFlowID(pkt []byte) (uint32, bool) {
+	const e2eProto = 253
+	if len(pkt) < 20 || pkt[0]>>4 != 4 || pkt[9] != e2eProto {
+		return 0, false
+	}
+	if pkt[6]&0x20 != 0 || (uint16(pkt[6]&0x1F)<<8|uint16(pkt[7])) != 0 {
+		return 0, false // non-first fragment: no E2E header
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl+12 {
+		return 0, false
+	}
+	if pkt[ihl] != 1 { // E2E version
+		return 0, false
+	}
+	hdrLen := int(pkt[ihl+2])
+	if hdrLen < 20 || ihl+hdrLen > len(pkt) {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(pkt[ihl+8 : ihl+12]), true
 }
 
 // FlowKey is FlowHash with a zero salt: the 32-bit key pinning a flow to one

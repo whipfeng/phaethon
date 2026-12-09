@@ -1,0 +1,202 @@
+# 端到端数据面加密（E2E）设计
+
+**状态**：草稿（待评审）
+**目标版本**：v0.8.8+
+**关联**：`docs/plans/mesh-node-identity-pki-design.md`、`docs/runbooks/new-node-onboarding.md`
+
+## 1. 背景与威胁模型
+
+当前数据面只有逐跳加密（外层 carrier + 内层链路 mTLS）。被攻破的中转节点可以：
+
+- 读取/篡改未做应用层 E2E 的明文；
+- 把本应交给 egress 的流量截流，冒充出口；
+- 诚实转发控制面通告、数据面作弊（P2 出口真实性缺失）。
+
+E2E 要根除：
+
+| 性质 | 目标 |
+|---|---|
+| P1 内容机密性 | 中转看不到、改不了原始 IP 包 |
+| P2 出口真实性 | 源能确认终点就是目标 nodeID，中转不能顶替 |
+| P3 完整性/重放 | 中转不能注入、重排、重放 |
+| P4 可用性 | **不保证**，中转仍可丢弃/延迟 |
+
+不解决：被攻破的 ingress/egress 仍是端点，能看到该端点终端的明文。
+
+## 2. 分层
+
+```
+原始 IP 包（TCP/UDP/ICMP 统一）
+        │  AEAD（每包）
+        ▼
+E2E 信封：version | sessionID | FlowID | seq | keyPhase | flags
+        │
+        ▼
+交付 IP 头：proto=E2E，src=ingress EIP，dst=owner EIP
+        │
+        ▼
+P2P frame：逐跳加密、链路认证、FlowID→lane/DRR
+```
+
+- E2E = 安全信封；交付头 = 路由；P2P frame = 逐跳传输与调度。
+- 两者正交：E2E 不绑定 IPIP，也不依赖某条链路。
+
+## 3. 线路格式
+
+### 3.1 交付头
+
+- 新 IP protocol：`253`（RFC 3692 实验/测试号段；只在 phaethon 内部使用，外层 IP 头装在 P2P frame 里过 carrier，不暴露给中间网络）。
+- `src = ingress EIP`，`dst = owner EIP`；TTL 由各跳递减。
+- 载荷 = E2E 信封。旧路径继续用 `proto=4`（IPIP）作为 legacy 回退。
+
+### 3.2 E2E 头（基础 20B + 可选片段/扩展）
+
+固定热路径 20B，后面按 flag 追加分片头和 TLV 扩展；`hdrLen` 覆盖整个头。
+
+| 偏移 | 字段 | 长度 | 说明 |
+|---|---|---|---|
+| 0 | version | 1 | 当前 1 |
+| 1 | flags | 1 | bit0=分片，bit1=控制，bit2=有扩展 |
+| 2 | hdrLen | 1 | 整个头长度（含分片/扩展），上限 255 |
+| 3 | keyPhase | 1 | rekey 代次 |
+| 4 | sessionIndex | 4 | 线上会话索引（64 位仅本地日志用） |
+| 8 | flowID | 4 | 跨跳稳定，供 lane/DRR |
+| 12 | packetNumber | 8 | 单调递增，用于 nonce/重放 |
+| 20 | fragment header（可选） | 12 | groupID u32 / fragIndex u16 / fragCount u16 / fragOffset u32 |
+| 32 | extensions（可选） | 变长 | TLV：type u8（bit7=critical）/ len u8 / value |
+
+扩展规则：
+
+- 未知非 critical 扩展：跳过/保留，不影响解密；
+- 未知 critical 扩展：直接拒绝（`ErrUnknownExt`）；
+- AAD = `[0:hdrLen]` 整个头，扩展字段不可被中转篡改；
+- 兼容性变更走 version，兼容性新增走扩展。
+
+**能力协商放在握手，不放在每包头**：AEAD 算法、FlowID 方案、分片上限、E2E 版本等，
+在确认包里协商；MTU 属于路径/会话属性，不是每包字段。
+
+随后是 `AEAD(原始完整 IP 包)`，tag 16B。
+
+- AAD = E2E 头（不含交付头的 TTL/checksum）。
+- nonce = 4B 固定 + 8B packetNumber（每方向独立密钥）。
+- 算法：AES-256-GCM（有 AES-NI）或 ChaCha20-Poly1305；按平台能力选择，默认 AES-GCM。
+
+### 3.3 被加密的明文
+
+- **一个完整的原始 IP 包**（分支 2/3 都是）。内层 TTL/目的 IP/端口都在密文内。
+- MTU 不足时做 **E2E 层分片**：原始包切块、每块带 fragment 头后单独 AEAD，在 egress 重组后再转发；不建议先 IP 分片再加密。
+- 中转永远不解析内层。
+
+## 4. 会话与密钥
+
+1. ingress 选中 owner 后，在 mesh 控制通道上发起 **TLS 1.3 双向证书**握手：
+   - 客户端证书 = ingress 节点证书；服务端证书 = owner 节点证书；
+   - 校验 CN == 期望 owner nodeID，指纹在 roster 内（复用 `mesh.PeerAuthorized`）。
+2. 在已认证的 TLS 通道内交换 `Capabilities`：
+   - `version`、AEAD 算法偏好列表、能力位（分片/FlowID/控制）、最大 E2E 载荷；
+   - 取交集：版本必须相同，AEAD 取本地偏好中双方都支持的第一个，flags 取 AND，MaxPayload 取非零最小值。
+3. 用 TLS exporter 导出双向密钥：
+   - `phaethon-e2e c2s v1` / `phaethon-e2e s2c v1`，32B；
+   - 64 位会话 ID 仅本地使用，线上传 32 位 `sessionIndex`（按 ingress EIP 作用域唯一）；
+   - 缓存键 `(localNode, ownerNode, sessionID)`。
+4. rekey：包号接近上限或定时触发新握手；`keyPhase` 递增，旧密钥短暂并存后淘汰。
+5. 重放：每会话滑动窗口（≥1024），拒绝重复/过旧包号。
+6. 空闲淘汰：无流量 N 分钟回收；owner 切换时旧会话立即失效。
+7. 握手后确认：双方各发一个密封控制包（client 先发），载荷绑定协商结果；
+   TLS 1.3 中被动侧可能在 initiator 完成握手后才拒绝，确认包让 initiator 也能感知失败，
+   并防止能力降级。
+
+## 5. FlowID 与调度
+
+- 入方向由 ingress 在加密前生成 32 位 FlowID：规范化五元组哈希（双向一致）或随机按流分配；同一流生命周期内稳定。
+- 每跳用 `hash(FlowID)` 选 lane/队列；现有 per-flow DRR / `LaneFairQ` 保持不变。
+- **禁止**把所有流合并成一条有序流/单队列：否则大象流会饿死小流，并引入队头阻塞。
+- rekey 不改变 FlowID；owner 切换可沿用 FlowID，但会话重建、TCP 流会断。
+
+## 6. 分支统一
+
+`route_selector` 的 4 个分支收敛为：
+
+| 分支 | 处理 |
+|---|---|
+| 1 本机 subnet | 本地栈，不变 |
+| 2 mesh 网段 | 选定 owner，E2E 交付头到 owner EIP |
+| 3 非 mesh 宣告路由 | 选定 owner，E2E 交付头到 owner EIP |
+| 4 无路由/未知 | 丢弃或本地代理，不变 |
+
+- `NeedIPIP` 语义改为 `NeedEnvelope`：分支 2/3 都需要交付头。
+- owner 选择沿用现有 sticky/`SelectMeshOwner`；E2E 会话绑 owner，不绑下一跳。
+- 链路/下一跳变化不影响 E2E；owner 变化按会话重建。
+- 过渡期保留 `proto=4` IPIP：对端不支持 E2E 时回退；全网升级稳定后下线。
+
+## 7. MTU / 分片 / PMTUD
+
+- 开销：交付 IP 头 20B + E2E 基础头 20B + tag 16B = 56B；分片时再 +12B（含 groupID）；
+  扩展区按实际长度另算。
+- 预算公式：
+  ```
+  E2EPayload = min(PathMTU) - 56            // 不分片、无扩展
+  E2EPayload = min(PathMTU) - 68            // 分片
+  TCP MSS    = E2EPayload - 40              // IPv4 + TCP
+  ```
+- `innerBudget/path-mtu` 必须计入该开销；基线 1280 需重新实测；未声明路径取保守值。
+- **源头钳制**：TCP 用上面的 MSS；UDP/ICMP 超预算则走 E2E 分片。
+- **E2E 分片**：加密前切块，每块带 groupID/index/count/offset 后独立 AEAD；
+  egress 重组（乱序缓存、超时、最大分片数/内存上限、重复拒绝），再转发完整原始 IP 包。
+  - **v1 集成现状**：canary 阶段沿用现有“加密前由 gvisor 按收缩后的 innerBudget
+    做内层 IP 分片、egress 由内层 IP 栈重组”的路径；`e2e.SplitPayload` /
+    `e2e.Reassembler` 已实现并有单测，作为 required  rollout 前替换内层
+    IP 分片的下一阶段工作。
+- **中转不解析内层**：不再“解 IPIP 读内层做 MTU 重封装”。超预算优先 drop + ICMP PTB/控制面反馈；
+  兜底才对外层交付 IP 包做标准分片（DF=0），egress 先重组外层再解密。
+- ICMP：中转对密封包无法生成引用内层的错误；由 egress 负责向源侧回 ICMP，文档记录该边界。
+
+## 8. 安全边界
+
+- 中转可见：`ingress EIP / owner EIP / sessionID / FlowID / 包号 / 长度/时序`。
+- 交付头未做 AEAD：改 dst 到别的节点会因无密钥解不开而丢弃（可用性），不会冒充成功。
+- owner 必须校验自己确实是目标（session 查找 + 内层目的），避免被诱导解错包。
+
+## 9. 灰度与回退
+
+当前实现（v1）使用进程环境变量控制，默认关闭：
+
+- `PHAETHON_E2E=1`：启用 seal/open 和 `proto=253` 隧道处理；
+- `PHAETHON_E2E_REQUIRED=1`：握手失败时丢弃（fail-closed），否则回退 `proto=4`；
+- 等价的部署目录标记文件（不改服务环境）：`e2e.enable`（optional）、`e2e.required`（required）；
+- 未启用/旧节点：握手失败 → 自动回退 IPIP，因此可先只给 canary 两台开启。
+
+实现要点：
+
+- 握手控制端口 `e2e.ControlPort=26909`，走普通 TCP over IPIP；该 TCP 流（源或目的端口为 26909）**豁免 E2E 封装**，否则会递归依赖尚未建立的会话。
+- 返回流量优先复用对端主动建立的会话（`e2e.Store.Latest`），避免二次握手；本端主动会话由 `e2e.Manager.Lookup` 提供。
+- `frame.FlowHash` 识别 `proto=253`，直接使用 E2E 头里的 FlowID 做 lane/DRR，保证加密后仍按流公平调度。
+- `e2eInnerBudget = InnerBudgetForPath - 36`（E2E 头 20 + tag 16），MSS/分片据此收缩。
+- 分支 2 在 E2E 开启时也置 `NeedIPIP=true, EgressEIP=owner EIP`，与分支 3 统一。
+
+灰度步骤：
+
+1. 两台 canary 设置 `PHAETHON_E2E=1` 重启，验证互访、TCP/UDP/ICMP、MTU、吞吐与公平性；
+2. 外层节点开启并验证，再逐层内推；
+3. 稳定后逐步切 `PHAETHON_E2E_REQUIRED=1`；
+4. 回退：去掉环境变量重启即可回到 proto=4；
+5. 下线 IPIP：全网 required 且稳定运行一段时间后，再删除 proto=4 路径。
+
+## 10. 测试计划
+
+- 单测：头部编解码、AEAD 篡改、重放窗口、E2E 分片/重组、FlowID 稳定性。
+- 集成：
+  - 2/3 节点多跳；中转抓包确认只看到外层字段；
+  - 错误 owner/错误证书/roster 不匹配 → 解密失败；
+  - TCP/UDP/ICMP、满 MTU、分片；
+  - owner 切换、链路切换、rekey；
+  - 混合版本（E2E + legacy）。
+- 性能：吞吐/延迟/CPU 对比；大象流与小流公平性 A/B。
+
+## 11. 待定项
+
+- FlowID 生成：规范化哈希 vs 随机按流；是否需要每会话盐。
+- 加密算法选择策略（AES-GCM vs ChaCha20）。
+- 分片上限与重组策略。
+- 交付头是否需要对不可变字段做 AAD。
+- 控制通道复用手势 vs 独立握手流。

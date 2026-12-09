@@ -20,6 +20,7 @@ import (
 
 	"phaethon/config"
 	"phaethon/db"
+	"phaethon/e2e"
 	"phaethon/identity"
 	"phaethon/util"
 
@@ -488,6 +489,20 @@ type MeshManager struct {
 
 	// OnPeerRegistered is called when a new peer is registered (for package sync)
 	OnPeerRegistered func(nodeID string)
+
+	// E2E data plane (docs/plans/e2e-data-plane-design.md). Gated by
+	// PHAETHON_E2E=1 so legacy proto-4 IPIP remains the default until the
+	// canary validates.
+	e2eEnabled  bool
+	e2eRequired bool
+	e2eMgr      *e2e.Manager
+	e2eStore    *e2e.Store
+
+	e2eSealed       atomic.Uint64
+	e2eOpened       atomic.Uint64
+	e2eSealFallback atomic.Uint64
+	e2eSealDrop     atomic.Uint64
+	e2eOpenFail     atomic.Uint64
 }
 
 // nodeInfo stores information about a discovered node (from its LSA).
@@ -1610,6 +1625,15 @@ func (m *MeshManager) GetStatus() map[string]interface{} {
 		"transitFastPath":    m.transitFastPath.Load(),
 		"transitMTUBypass":   m.transitMTUBypass.Load(),
 		"transitIpipReframe": m.transitIpipReframe.Load(),
+		"e2e": map[string]interface{}{
+			"enabled":      m.e2eEnabled,
+			"required":     m.e2eRequired,
+			"sealed":       m.e2eSealed.Load(),
+			"opened":       m.e2eOpened.Load(),
+			"sealFallback": m.e2eSealFallback.Load(),
+			"sealDrop":     m.e2eSealDrop.Load(),
+			"openFail":     m.e2eOpenFail.Load(),
+		},
 	}
 }
 

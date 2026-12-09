@@ -32,6 +32,9 @@ type SelectRouteResult struct {
 	// (0 = unconstrained). Branch 2/3 turn it into the decision's inner
 	// budget; a direct route uses its single link's declaration.
 	LegMTU uint16
+	// InnerMTU overrides the derived inner budget (E2E subtracts its own
+	// header/tag overhead). Zero keeps the legacy InnerBudgetForPath result.
+	InnerMTU uint32
 }
 
 // SelectRouteFunc decides how to route a non-local destination.
@@ -155,6 +158,10 @@ func NewRouteSelector(cfg *RouteSelectorConfig) stack.RouteSelector {
 					if r.NeedIPIP && r.EgressEIP != nil {
 						egressEIP = tcpip.AddrFrom4Slice(r.EgressEIP)
 					}
+					inner := InnerBudgetForPath(r.LegMTU)
+					if r.InnerMTU != 0 {
+						inner = r.InnerMTU
+					}
 					decision := stack.RouteDecision{
 						EgressNIC: r.LinkNIC,
 						NeedIPIP:  r.NeedIPIP,
@@ -167,7 +174,7 @@ func NewRouteSelector(cfg *RouteSelectorConfig) stack.RouteSelector {
 						MeshEgress: true,
 						// Per-path inner budget from the declared leg MTUs.
 						// 0 (undeclared path) leaves fork's global 1400 intact.
-						InnerMTU: InnerBudgetForPath(r.LegMTU),
+						InnerMTU: inner,
 						// 环路-4: never cache forwarding decisions. NextHopLink is
 						// dynamic in both branches (Dijkstra best path), and the
 						// cache has no TTL — a cached stale NIC outlives route

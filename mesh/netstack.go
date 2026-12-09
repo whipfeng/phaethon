@@ -499,6 +499,26 @@ func (n *Netstack) selectRouteFunc(meshMgr *MeshManager) SelectRouteFunc {
 					continue
 				}
 				util.LogModuleDebug("route", "[SELECT-ROUTE] dst=%s branch=mesh prefix=%s target=%s nextHop=%s linkNIC=%d pathMTU=%d", dst, route.Prefix, targetNodeID, nextHopID, linkNIC.nicID, pathMTU)
+				if meshMgr.E2EEnabled() {
+					// Unified envelope: branch 2 also rides the E2E delivery
+					// header to the owner, indistinguishable from branch 3.
+					// EXCEPTION: the delivery header's own route to the owner
+					// EIP must stay direct. Re-encapsulating it would recurse
+					// (outer dst -> branch 2 -> IPIP -> outer dst ...).
+					if eip := meshMgr.GetEIPForNode(targetNodeID); eip != nil {
+						if dst.Equal(eip) {
+							return SelectRouteResult{LinkNIC: linkNIC.nicID, TargetNodeID: targetNodeID, LegMTU: pathMTU}, true
+						}
+						return SelectRouteResult{
+							LinkNIC:      linkNIC.nicID,
+							EgressEIP:    eip,
+							NeedIPIP:     true,
+							TargetNodeID: targetNodeID,
+							LegMTU:       pathMTU,
+							InnerMTU:     e2eInnerBudget(pathMTU),
+						}, true
+					}
+				}
 				return SelectRouteResult{LinkNIC: linkNIC.nicID, TargetNodeID: targetNodeID, LegMTU: pathMTU}, true
 			}
 
@@ -530,13 +550,17 @@ func (n *Netstack) selectRouteFunc(meshMgr *MeshManager) SelectRouteFunc {
 				continue
 			}
 			util.LogModuleDebug("route", "[SELECT-ROUTE] dst=%s branch=ipip prefix=%s target=%s nextHop=%s linkNIC=%d egressEIP=%s pathMTU=%d", dst, route.Prefix, targetNodeID, nextHopID, linkNIC.nicID, targetEIP, pathMTU)
-			return SelectRouteResult{
+			res := SelectRouteResult{
 				LinkNIC:      linkNIC.nicID,
 				EgressEIP:    targetEIP,
 				NeedIPIP:     true,
 				TargetNodeID: targetNodeID,
 				LegMTU:       pathMTU,
-			}, true
+			}
+			if meshMgr.E2EEnabled() {
+				res.InnerMTU = e2eInnerBudget(pathMTU)
+			}
+			return res, true
 		}
 		util.LogModuleDebug("route", "[SELECT-ROUTE] dst=%s no_match", dst)
 		return SelectRouteResult{}, false

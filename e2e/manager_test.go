@@ -1,0 +1,179 @@
+package e2e
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestManagerCachesAndSingleFlights(t *testing.T) {
+	caKey, ca := newCA(t)
+	certA := issueCert(t, caKey, ca, "nodeA")
+	certB := issueCert(t, caKey, ca, "nodeB")
+	pool := x509Pool(ca)
+
+	var dials atomic.Int32
+	serverCfg := HandshakeConfig{Certificate: certB, RootCAs: pool, ExpectedPeer: "nodeA"}
+	dial := func(ctx context.Context, peer string) (net.Conn, error) {
+		dials.Add(1)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = Accept(c, serverCfg)
+		}()
+		c, err := net.Dial("tcp", ln.Addr().String())
+		_ = ln.Close()
+		return c, err
+	}
+
+	clientCfg := HandshakeConfig{Certificate: certA, RootCAs: pool, ExpectedPeer: "nodeB"}
+	mgr := NewManager(ManagerConfig{
+		Dial:          dial,
+		ConfigForPeer: func(string) (HandshakeConfig, error) { return clientCfg, nil },
+	})
+
+	s1, err := mgr.Get(context.Background(), "nodeB")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if s1.PeerNodeID != "nodeB" {
+		t.Fatalf("peer: %q", s1.PeerNodeID)
+	}
+	if _, err := mgr.Get(context.Background(), "nodeB"); err != nil {
+		t.Fatalf("get cached: %v", err)
+	}
+	if got, ok := mgr.Peek("nodeB"); !ok || got != s1 {
+		t.Fatal("Peek did not return the cached session")
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("dials=%d want 1", dials.Load())
+	}
+
+	// Concurrent callers must share the cached session, not dial again.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := mgr.Get(context.Background(), "nodeB"); err != nil {
+				t.Errorf("concurrent get: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if dials.Load() != 1 {
+		t.Fatalf("dials after concurrent=%d want 1", dials.Load())
+	}
+	if got, ok := mgr.Lookup("nodeB", s1.SessionIndex); !ok || got != s1 {
+		t.Fatal("Lookup did not return the cached client session")
+	}
+	if _, ok := mgr.Lookup("nodeB", s1.SessionIndex+1); ok {
+		t.Fatal("Lookup matched a wrong session index")
+	}
+
+	mgr.Close("nodeB")
+	if _, err := mgr.Get(context.Background(), "nodeB"); err != nil {
+		t.Fatalf("get after close: %v", err)
+	}
+	if dials.Load() != 2 {
+		t.Fatalf("dials after close=%d want 2", dials.Load())
+	}
+}
+
+func TestManagerEnsureBackoff(t *testing.T) {
+	var dials atomic.Int32
+	now := time.Unix(1000, 0)
+	mgr := NewManager(ManagerConfig{
+		Dial: func(context.Context, string) (net.Conn, error) {
+			dials.Add(1)
+			return nil, errors.New("refused")
+		},
+		ConfigForPeer: func(string) (HandshakeConfig, error) { return HandshakeConfig{}, nil },
+		Now:           func() time.Time { return now },
+	})
+
+	mgr.Ensure("nodeB")
+	deadline := time.Now().Add(2 * time.Second)
+	for dials.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("ensure dials=%d want 1", dials.Load())
+	}
+
+	// Backoff: a second Ensure while the failure is fresh must not dial.
+	mgr.Ensure("nodeB")
+	time.Sleep(50 * time.Millisecond)
+	if dials.Load() != 1 {
+		t.Fatalf("backoff dials=%d want 1", dials.Load())
+	}
+
+	now = now.Add(ensureBackoff + time.Second)
+	mgr.Ensure("nodeB")
+	deadline = time.Now().Add(2 * time.Second)
+	for dials.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if dials.Load() != 2 {
+		t.Fatalf("post-backoff dials=%d want 2", dials.Load())
+	}
+}
+
+func TestManagerIdleSweep(t *testing.T) {
+	caKey, ca := newCA(t)
+	certA := issueCert(t, caKey, ca, "nodeA")
+	certB := issueCert(t, caKey, ca, "nodeB")
+	pool := x509Pool(ca)
+
+	var dials atomic.Int32
+	serverCfg := HandshakeConfig{Certificate: certB, RootCAs: pool, ExpectedPeer: "nodeA"}
+	dial := func(ctx context.Context, peer string) (net.Conn, error) {
+		dials.Add(1)
+		ln, _ := net.Listen("tcp", "127.0.0.1:0")
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = Accept(c, serverCfg)
+		}()
+		c, err := net.Dial("tcp", ln.Addr().String())
+		_ = ln.Close()
+		return c, err
+	}
+
+	now := time.Unix(1000, 0)
+	clientCfg := HandshakeConfig{Certificate: certA, RootCAs: pool, ExpectedPeer: "nodeB"}
+	mgr := NewManager(ManagerConfig{
+		Dial:          dial,
+		ConfigForPeer: func(string) (HandshakeConfig, error) { return clientCfg, nil },
+		IdleTimeout:   time.Minute,
+		Now:           func() time.Time { return now },
+	})
+
+	if _, err := mgr.Get(context.Background(), "nodeB"); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	now = now.Add(30 * time.Second)
+	if _, err := mgr.Get(context.Background(), "nodeB"); err != nil {
+		t.Fatalf("get refresh: %v", err)
+	}
+	now = now.Add(2 * time.Minute)
+	mgr.Sweep()
+	if _, err := mgr.Get(context.Background(), "nodeB"); err != nil {
+		t.Fatalf("get after sweep: %v", err)
+	}
+	if dials.Load() != 2 {
+		t.Fatalf("dials=%d want 2", dials.Load())
+	}
+}

@@ -24,15 +24,38 @@ const (
 )
 
 // E2EEnabled reports whether the E2E data plane is active on this node.
-func (m *MeshManager) E2EEnabled() bool { return m != nil && m.e2eEnabled }
+func (m *MeshManager) E2EEnabled() bool { return m != nil && m.e2eEnabled.Load() }
 
 // E2ERequired makes seal/open failures drop instead of falling back to IPIP.
-func (m *MeshManager) E2ERequired() bool { return m.e2eRequired }
+func (m *MeshManager) E2ERequired() bool { return m != nil && m.e2eRequired.Load() }
+
+// E2EMode reports the effective runtime mode: off | optional | required.
+func (m *MeshManager) E2EMode() string {
+	if !m.E2EEnabled() {
+		return "off"
+	}
+	if m.E2ERequired() {
+		return "required"
+	}
+	return "optional"
+}
+
+// SetE2ERequired hot-switches required↔optional on an already-enabled plane.
+// Enabling or disabling the plane itself still requires a restart because the
+// session manager and netstack hooks are created once at startup.
+func (m *MeshManager) SetE2ERequired(required bool) {
+	if m == nil || !m.E2EEnabled() {
+		return
+	}
+	if old := m.e2eRequired.Swap(required); old != required {
+		util.LogModuleInfo("e2e", "[E2E] required hot-switched %v -> %v", old, required)
+	}
+}
 
 // EnableE2E wires the session manager and the netstack hooks. The caller
-// decides whether to invoke it (env or deploy-dir marker).
+// resolves MeshConfig.e2e-mode at startup (off skips this call entirely).
 func (m *MeshManager) EnableE2E(required bool) error {
-	if m.e2eEnabled {
+	if m.e2eEnabled.Load() {
 		return nil
 	}
 	id := identity.Current()
@@ -67,8 +90,8 @@ func (m *MeshManager) EnableE2E(required bool) error {
 			util.LogModuleWarn("e2e", "[E2E] handshake/rekey to %s failed: %v", peer, err)
 		},
 	})
-	m.e2eEnabled = true
-	m.e2eRequired = required
+	m.e2eRequired.Store(required)
+	m.e2eEnabled.Store(true)
 	m.netstack.EnableE2E(m.sealE2E, m.openE2E)
 	m.netstack.SetIPIPLegacyPolicy(m.allowLegacyIPIP)
 	go m.e2eMaintenance()
@@ -206,6 +229,14 @@ func (m *MeshManager) sealE2E(egressEIP tcpip.Address, inner []byte, maxPayload 
 	}
 	peer := m.NodeIDForEIP(net.IP(egressEIP.AsSlice()))
 	if peer == "" {
+		// Required mode is fail-closed: an EIP that cannot be mapped to a node
+		// has no session either, and plaintext IPIP would only expose the inner
+		// packet to transit before the peer's required policy drops it.
+		if m.E2ERequired() {
+			m.e2eSealDrop.Add(1)
+			util.LogModuleDebug("e2e", "[E2E] egress EIP %s has no known node, dropping (required)", egressEIP)
+			return nil, false, true
+		}
 		m.e2eSealFallback.Add(1)
 		return nil, false, false
 	}

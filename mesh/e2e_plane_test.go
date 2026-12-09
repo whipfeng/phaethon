@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"phaethon/e2e"
+
+	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
 func tcpPacket(dstPort uint16, proto byte) []byte {
@@ -67,6 +69,77 @@ func TestFlowIDFromIP(t *testing.T) {
 	}
 	if flowIDFromIP([]byte{0x45}) != 0 {
 		t.Fatal("short packet must yield 0")
+	}
+}
+
+// Required mode must not fall back to plaintext IPIP when the egress EIP cannot
+// be mapped to a node: the peer's required policy would drop the packet anyway,
+// so the fallback only leaks the inner packet to transit. Optional mode keeps
+// the legacy fallback for rolling upgrades, and the control handshake always
+// uses the plaintext bootstrap path (it is what creates the session).
+func TestSealE2EUnknownPeerFailClosed(t *testing.T) {
+	newManager := func(required bool) *MeshManager {
+		m := &MeshManager{}
+		m.e2eEnabled.Store(true)
+		m.e2eRequired.Store(required)
+		m.e2eMgr = e2e.NewManager(e2e.ManagerConfig{
+			Dial: func(context.Context, string) (net.Conn, error) {
+				return nil, errors.New("no dial in test")
+			},
+		})
+		return m
+	}
+	eip := tcpip.AddrFrom4Slice(net.IPv4(100, 79, 0, 4).To4())
+
+	required := newManager(true)
+	parts, sealed, drop := required.sealE2E(eip, tcpPacket(443, 6), 0)
+	if !drop || sealed || parts != nil {
+		t.Fatalf("required unknown peer: parts=%v sealed=%v drop=%v, want drop", parts, sealed, drop)
+	}
+	if got := required.e2eSealDrop.Load(); got != 1 {
+		t.Fatalf("drop counter=%d want 1", got)
+	}
+	if got := required.e2eSealFallback.Load(); got != 0 {
+		t.Fatalf("fallback counter=%d want 0", got)
+	}
+
+	_, sealed, drop = required.sealE2E(eip, tcpPacket(e2e.ControlPort, 6), 0)
+	if drop || sealed {
+		t.Fatalf("control packet: sealed=%v drop=%v, want plaintext bootstrap", sealed, drop)
+	}
+	if got := required.e2eSealFallback.Load(); got != 1 {
+		t.Fatalf("control fallback counter=%d want 1", got)
+	}
+
+	optional := newManager(false)
+	_, sealed, drop = optional.sealE2E(eip, tcpPacket(443, 6), 0)
+	if drop || sealed {
+		t.Fatalf("optional unknown peer: sealed=%v drop=%v, want legacy fallback", sealed, drop)
+	}
+	if got := optional.e2eSealFallback.Load(); got != 1 {
+		t.Fatalf("optional fallback counter=%d want 1", got)
+	}
+}
+
+func TestSetE2ERequiredHotSwap(t *testing.T) {
+	off := &MeshManager{}
+	if off.E2EMode() != "off" {
+		t.Fatalf("disabled mode=%q want off", off.E2EMode())
+	}
+
+	m := &MeshManager{}
+	m.e2eEnabled.Store(true)
+	m.e2eRequired.Store(true)
+	if !m.E2ERequired() || m.E2EMode() != "required" {
+		t.Fatalf("initial mode=%q required=%v", m.E2EMode(), m.E2ERequired())
+	}
+	m.SetE2ERequired(false)
+	if m.E2ERequired() || m.E2EMode() != "optional" {
+		t.Fatalf("after swap mode=%q required=%v", m.E2EMode(), m.E2ERequired())
+	}
+	m.SetE2ERequired(false)
+	if m.E2EMode() != "optional" {
+		t.Fatalf("idempotent swap mode=%q", m.E2EMode())
 	}
 }
 

@@ -490,11 +490,11 @@ type MeshManager struct {
 	// OnPeerRegistered is called when a new peer is registered (for package sync)
 	OnPeerRegistered func(nodeID string)
 
-	// E2E data plane (docs/plans/e2e-data-plane-design.md). Gated by
-	// PHAETHON_E2E=1 so legacy proto-4 IPIP remains the default until the
-	// canary validates.
-	e2eEnabled  bool
-	e2eRequired bool
+	// E2E data plane (docs/plans/e2e-data-plane-design.md). Mode is owned by
+	// MeshConfig.e2e-mode in the database; required is atomic so the admin API
+	// can hot-switch required↔optional without restarting the node.
+	e2eEnabled  atomic.Bool
+	e2eRequired atomic.Bool
 	e2eMgr      *e2e.Manager
 	e2eStore    *e2e.Store
 
@@ -1636,8 +1636,9 @@ func (m *MeshManager) GetStatus() map[string]interface{} {
 		"transitMTUBypass":   m.transitMTUBypass.Load(),
 		"transitIpipReframe": m.transitIpipReframe.Load(),
 		"e2e": map[string]interface{}{
-			"enabled":      m.e2eEnabled,
-			"required":     m.e2eRequired,
+			"enabled":      m.E2EEnabled(),
+			"mode":         m.E2EMode(),
+			"required":     m.E2ERequired(),
 			"sealed":       m.e2eSealed.Load(),
 			"opened":       m.e2eOpened.Load(),
 			"sealFallback": m.e2eSealFallback.Load(),

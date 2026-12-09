@@ -1,6 +1,9 @@
 package e2e
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestStoreLatestAndRemove(t *testing.T) {
 	s := NewStore()
@@ -18,16 +21,47 @@ func TestStoreLatestAndRemove(t *testing.T) {
 		t.Fatal("latest nodeA should be the most recent")
 	}
 	s.Remove("nodeA", 2)
+	if got, ok := s.Latest("nodeA"); !ok || got != a {
+		t.Fatal("latest should fall back to the remaining session")
+	}
+	s.Remove("nodeA", 1)
 	if _, ok := s.Latest("nodeA"); ok {
-		t.Fatal("latest should be cleared when it was removed")
+		t.Fatal("latest should be cleared when no session remains")
 	}
-	if got, ok := s.Latest("nodeA"); ok && got == b {
+	if _, ok := s.Lookup("nodeA", 1); ok {
 		t.Fatal("removed session still returned")
-	}
-	if _, ok := s.Lookup("nodeA", 1); !ok {
-		t.Fatal("older session should remain")
 	}
 	if _, ok := s.Latest("nodeB"); !ok {
 		t.Fatal("nodeB latest missing")
+	}
+}
+
+func TestStoreSweep(t *testing.T) {
+	s := NewStore()
+	now := time.Unix(1000, 0)
+	s.now = func() time.Time { return now }
+
+	a := &Session{PeerNodeID: "nodeA", SessionIndex: 1}
+	b := &Session{PeerNodeID: "nodeA", SessionIndex: 2}
+	s.Put(a)
+	now = now.Add(90 * time.Second)
+	s.Put(b)
+
+	now = now.Add(30 * time.Second) // a is 120s old, b is 30s old
+	s.Sweep(time.Minute)
+	if _, ok := s.Lookup("nodeA", 1); ok {
+		t.Fatal("expired session kept")
+	}
+	if got, ok := s.Latest("nodeA"); !ok || got != b {
+		t.Fatal("latest did not fall back to the fresh session")
+	}
+
+	now = now.Add(2 * time.Minute)
+	s.Sweep(time.Minute)
+	if _, ok := s.Latest("nodeA"); ok {
+		t.Fatal("expired latest kept")
+	}
+	if s.Len() != 0 {
+		t.Fatalf("store len=%d want 0", s.Len())
 	}
 }

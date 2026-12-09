@@ -99,9 +99,11 @@ P2P frame：逐跳加密、链路认证、FlowID→lane/DRR
    - `phaethon-e2e c2s v1` / `phaethon-e2e s2c v1`，32B；
    - 64 位会话 ID 仅本地使用，线上传 32 位 `sessionIndex`（按 ingress EIP 作用域唯一）；
    - 缓存键 `(localNode, ownerNode, sessionID)`。
-4. rekey：包号接近上限或定时触发新握手；`keyPhase` 递增，旧密钥短暂并存后淘汰。
+4. rekey：每 30 分钟或包号接近上限触发新握手；旧 sessionIndex 保留 2 分钟
+   供在途包使用，随后淘汰。
 5. 重放：每会话滑动窗口（≥1024），拒绝重复/过旧包号。
-6. 空闲淘汰：无流量 N 分钟回收；owner 切换时旧会话立即失效。
+6. 空闲淘汰：Manager 10 分钟无流量回收；owner 切换时旧会话立即失效；
+   服务端 Store 会话 10 分钟老化。
 7. 握手后确认：双方各发一个密封控制包（client 先发），载荷绑定协商结果；
    TLS 1.3 中被动侧可能在 initiator 完成握手后才拒绝，确认包让 initiator 也能感知失败，
    并防止能力降级。
@@ -143,10 +145,9 @@ P2P frame：逐跳加密、链路认证、FlowID→lane/DRR
 - **源头钳制**：TCP 用上面的 MSS；UDP/ICMP 超预算则走 E2E 分片。
 - **E2E 分片**：加密前切块，每块带 groupID/index/count/offset 后独立 AEAD；
   egress 重组（乱序缓存、超时、最大分片数/内存上限、重复拒绝），再转发完整原始 IP 包。
-  - **v1 集成现状**：canary 阶段沿用现有“加密前由 gvisor 按收缩后的 innerBudget
-    做内层 IP 分片、egress 由内层 IP 栈重组”的路径；`e2e.SplitPayload` /
-    `e2e.Reassembler` 已实现并有单测，作为 required  rollout 前替换内层
-    IP 分片的下一阶段工作。
+  - **当前实现**：E2E 启用时由 seal hook 按 `route.MTU()` 做分片，seal 返回多个
+    片段包，egress 在注入前重组；未启用 E2E 的 legacy IPIP 才走内层 IP 分片。
+  - 重组上限：每 peer 64 组 / 256KB，5s 超时；分片组 ID 由入口单调分配。
 - **中转不解析内层**：不再“解 IPIP 读内层做 MTU 重封装”。超预算优先 drop + ICMP PTB/控制面反馈；
   兜底才对外层交付 IP 包做标准分片（DF=0），egress 先重组外层再解密。
 - ICMP：中转对密封包无法生成引用内层的错误；由 egress 负责向源侧回 ICMP，文档记录该边界。

@@ -129,6 +129,77 @@ func TestManagerEnsureBackoff(t *testing.T) {
 	}
 }
 
+func TestManagerRekeyAndRetired(t *testing.T) {
+	caKey, ca := newCA(t)
+	certA := issueCert(t, caKey, ca, "nodeA")
+	certB := issueCert(t, caKey, ca, "nodeB")
+	pool := x509Pool(ca)
+
+	var dials atomic.Int32
+	serverCfg := HandshakeConfig{Certificate: certB, RootCAs: pool, ExpectedPeer: "nodeA"}
+	dial := func(ctx context.Context, peer string) (net.Conn, error) {
+		dials.Add(1)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = Accept(c, serverCfg)
+		}()
+		c, err := net.Dial("tcp", ln.Addr().String())
+		_ = ln.Close()
+		return c, err
+	}
+
+	now := time.Unix(1000, 0)
+	clientCfg := HandshakeConfig{Certificate: certA, RootCAs: pool, ExpectedPeer: "nodeB"}
+	mgr := NewManager(ManagerConfig{
+		Dial:          dial,
+		ConfigForPeer: func(string) (HandshakeConfig, error) { return clientCfg, nil },
+		RekeyInterval: time.Minute,
+		RetiredTTL:    time.Minute,
+		Now:           func() time.Time { return now },
+	})
+
+	s1, err := mgr.Get(context.Background(), "nodeB")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	old := s1.SessionIndex
+
+	now = now.Add(2 * time.Minute)
+	mgr.Sweep()
+
+	deadline := time.Now().Add(3 * time.Second)
+	var s2 *Session
+	for time.Now().Before(deadline) {
+		if cur, ok := mgr.Peek("nodeB"); ok && cur.SessionIndex != old {
+			s2 = cur
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if s2 == nil {
+		t.Fatal("session was not rekeyed")
+	}
+	if _, ok := mgr.Lookup("nodeB", old); !ok {
+		t.Fatal("previous session index not kept for in-flight packets")
+	}
+	if dials.Load() < 2 {
+		t.Fatalf("dials=%d want >=2", dials.Load())
+	}
+
+	now = now.Add(2 * time.Minute)
+	mgr.Sweep()
+	if _, ok := mgr.Lookup("nodeB", old); ok {
+		t.Fatal("retired session did not expire")
+	}
+}
+
 func TestManagerIdleSweep(t *testing.T) {
 	caKey, ca := newCA(t)
 	certA := issueCert(t, caKey, ca, "nodeA")

@@ -503,6 +503,10 @@ type MeshManager struct {
 	e2eSealFallback atomic.Uint64
 	e2eSealDrop     atomic.Uint64
 	e2eOpenFail     atomic.Uint64
+
+	e2eFragID  atomic.Uint32
+	e2eReasmMu sync.Mutex
+	e2eReasm   map[string]*e2e.Reassembler
 }
 
 // nodeInfo stores information about a discovered node (from its LSA).

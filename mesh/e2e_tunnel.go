@@ -54,9 +54,12 @@ func (p *e2eTunnelProtocol) Decapsulate(pkt *stack.PacketBuffer) *stack.PacketBu
 		return nil
 	}
 	inner, ok := p.open(outer.SourceAddress(), sealed)
-	if !ok || len(inner) < header.IPv4MinimumSize {
+	if !ok {
 		util.LogModuleWarn("e2e", "[E2E-TUNNEL] open failed from %s len=%d", outer.SourceAddress(), len(sealed))
 		return nil
+	}
+	if len(inner) < header.IPv4MinimumSize {
+		return nil // partial E2E fragment: wait for reassembly
 	}
 	innerPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload:           buffer.MakeWithData(inner),

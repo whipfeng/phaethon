@@ -17,6 +17,12 @@ var (
 	ErrNoConfig = errors.New("e2e: manager has no handshake config")
 )
 
+const (
+	ensureBackoff     = 5 * time.Second
+	defaultRekeyEvery = 30 * time.Minute
+	defaultRetiredTTL = 2 * time.Minute
+)
+
 // ManagerConfig wires the session manager to the mesh.
 type ManagerConfig struct {
 	// Dial opens a stream to peer.
@@ -26,6 +32,14 @@ type ManagerConfig struct {
 	ConfigForPeer func(peer string) (HandshakeConfig, error)
 	// IdleTimeout closes sessions unused for this long. 0 disables eviction.
 	IdleTimeout time.Duration
+	// RekeyInterval re-handshakes live sessions older than this. 0 uses the
+	// default (30m); a negative value disables rekey.
+	RekeyInterval time.Duration
+	// RetiredTTL keeps the previous session index open for in-flight packets.
+	// 0 uses the default (2m).
+	RetiredTTL time.Duration
+	// OnError reports background handshake/rekey failures.
+	OnError func(peer string, err error)
 	// Now is injectable for tests; defaults to time.Now.
 	Now func() time.Time
 }
@@ -34,17 +48,25 @@ type managedSession struct {
 	sess     *Session
 	ready    chan struct{}
 	err      error
+	created  time.Time
 	lastUsed time.Time
 }
 
-// Manager caches one E2E session per peer and single-flights handshakes.
-const ensureBackoff = 5 * time.Second
+type retiredSession struct {
+	sess    *Session
+	expires time.Time
+}
 
+// Manager caches one E2E session per peer, single-flights handshakes, rekeys
+// long-lived sessions and keeps the previous index briefly for in-flight
+// packets.
 type Manager struct {
 	cfg ManagerConfig
 
 	mu       sync.Mutex
 	sessions map[string]*managedSession
+	retired  map[string][]retiredSession
+	rekeying map[string]bool
 	backoff  map[string]time.Time
 	closed   bool
 }
@@ -53,9 +75,17 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.RekeyInterval == 0 {
+		cfg.RekeyInterval = defaultRekeyEvery
+	}
+	if cfg.RetiredTTL == 0 {
+		cfg.RetiredTTL = defaultRetiredTTL
+	}
 	return &Manager{
 		cfg:      cfg,
 		sessions: make(map[string]*managedSession),
+		retired:  make(map[string][]retiredSession),
+		rekeying: make(map[string]bool),
 		backoff:  make(map[string]time.Time),
 	}
 }
@@ -113,7 +143,8 @@ func (m *Manager) Get(ctx context.Context, peer string) (*Session, error) {
 	if err != nil {
 		delete(m.sessions, peer)
 	} else {
-		e.lastUsed = m.cfg.Now()
+		e.created = m.cfg.Now()
+		e.lastUsed = e.created
 	}
 	m.mu.Unlock()
 	return sess, err
@@ -134,33 +165,15 @@ func (m *Manager) dialAndHandshake(ctx context.Context, peer string) (*Session, 
 		return nil, err
 	}
 	sess, err := Dial(conn, cfg)
+	_ = conn.Close()
 	if err != nil {
-		_ = conn.Close()
 		return nil, err
 	}
-	// The control connection only carries the handshake; session keys are
-	// independent of it.
-	_ = conn.Close()
 	return sess, nil
 }
 
 func (m *Manager) expired(e *managedSession, now time.Time) bool {
 	return m.cfg.IdleTimeout > 0 && e.ready == nil && now.Sub(e.lastUsed) > m.cfg.IdleTimeout
-}
-
-// Sweep drops sessions idle longer than IdleTimeout.
-func (m *Manager) Sweep() {
-	if m.cfg.IdleTimeout <= 0 {
-		return
-	}
-	now := m.cfg.Now()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for peer, e := range m.sessions {
-		if m.expired(e, now) {
-			delete(m.sessions, peer)
-		}
-	}
 }
 
 // Peek returns a ready cached session without dialing.
@@ -203,23 +216,125 @@ func (m *Manager) Ensure(peer string) {
 			delete(m.backoff, peer)
 		}
 		m.mu.Unlock()
+		if err != nil && m.cfg.OnError != nil {
+			m.cfg.OnError(peer, err)
+		}
 	}()
 }
 
-// Lookup returns a cached client-side session by (peer, index). It is used by
-// the data plane to open return traffic.
+// Lookup returns a cached session by (peer, index), including the previous
+// index kept for in-flight packets.
 func (m *Manager) Lookup(nodeID string, index uint32) (*Session, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e, ok := m.sessions[nodeID]
-	if !ok || e.ready != nil || e.sess == nil {
-		return nil, false
+	now := m.cfg.Now()
+	if e, ok := m.sessions[nodeID]; ok && e.ready == nil && e.sess != nil && e.sess.SessionIndex == index {
+		e.lastUsed = now
+		return e.sess, true
 	}
-	if e.sess.SessionIndex != index {
-		return nil, false
+	list := m.retired[nodeID]
+	for i := len(list) - 1; i >= 0; i-- {
+		if now.After(list[i].expires) {
+			continue
+		}
+		if list[i].sess.SessionIndex == index {
+			return list[i].sess, true
+		}
 	}
-	e.lastUsed = m.cfg.Now()
-	return e.sess, true
+	return nil, false
+}
+
+// RekeyStale launches rekeys for sessions older than RekeyInterval.
+func (m *Manager) RekeyStale(now time.Time) {
+	if m.cfg.RekeyInterval < 0 {
+		return
+	}
+	var peers []string
+	m.mu.Lock()
+	for peer, e := range m.sessions {
+		if e.ready != nil || e.sess == nil || m.rekeying[peer] {
+			continue
+		}
+		if now.Sub(e.created) >= m.cfg.RekeyInterval {
+			m.rekeying[peer] = true
+			peers = append(peers, peer)
+		}
+	}
+	m.mu.Unlock()
+	for _, peer := range peers {
+		go m.rekey(peer)
+	}
+}
+
+func (m *Manager) rekey(peer string) {
+	cfg, err := m.cfg.ConfigForPeer(peer)
+	if err != nil {
+		m.finishRekey(peer, nil, err)
+		return
+	}
+	conn, err := m.cfg.Dial(context.Background(), peer)
+	if err != nil {
+		m.finishRekey(peer, nil, err)
+		return
+	}
+	sess, err := Dial(conn, cfg)
+	_ = conn.Close()
+	m.finishRekey(peer, sess, err)
+}
+
+func (m *Manager) finishRekey(peer string, sess *Session, err error) {
+	m.mu.Lock()
+	delete(m.rekeying, peer)
+	if err != nil {
+		m.mu.Unlock()
+		if m.cfg.OnError != nil {
+			m.cfg.OnError(peer, err)
+		}
+		return
+	}
+	e, ok := m.sessions[peer]
+	if !ok || e.ready != nil {
+		m.mu.Unlock()
+		return
+	}
+	now := m.cfg.Now()
+	if e.sess != nil {
+		m.retired[peer] = append(m.retired[peer], retiredSession{
+			sess:    e.sess,
+			expires: now.Add(m.cfg.RetiredTTL),
+		})
+	}
+	e.sess = sess
+	e.created = now
+	e.lastUsed = now
+	m.mu.Unlock()
+}
+
+// Sweep evicts idle sessions and expired retired indexes, then rekeys stale
+// sessions.
+func (m *Manager) Sweep() {
+	now := m.cfg.Now()
+	m.mu.Lock()
+	for peer, e := range m.sessions {
+		if m.expired(e, now) {
+			delete(m.sessions, peer)
+		}
+	}
+	for peer, list := range m.retired {
+		keep := list[:0]
+		for _, r := range list {
+			if now.Before(r.expires) {
+				keep = append(keep, r)
+			}
+		}
+		if len(keep) == 0 {
+			delete(m.retired, peer)
+		} else {
+			m.retired[peer] = keep
+		}
+	}
+	m.mu.Unlock()
+	m.RekeyStale(now)
 }
 
 // Close drops a cached session (the transport is owned by the caller).
@@ -234,5 +349,6 @@ func (m *Manager) CloseAll() {
 	m.mu.Lock()
 	m.closed = true
 	m.sessions = make(map[string]*managedSession)
+	m.retired = make(map[string][]retiredSession)
 	m.mu.Unlock()
 }

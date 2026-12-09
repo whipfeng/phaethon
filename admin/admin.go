@@ -2189,6 +2189,7 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 		// Track identity fields for restart notification
 		oldNodeID := meshCfg.NodeID
 		oldSubnet := meshCfg.Subnet
+		e2eModeUpdated := false
 
 		// Merge updates: only update fields that are present and non-empty (kebab-case)
 		if nodeID, ok := updates["node-id"].(string); ok && nodeID != "" {
@@ -2212,6 +2213,15 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			meshCfg.P2PIdentityMode = mode
+		}
+		if mode, ok := updates["e2e-mode"].(string); ok && mode != "" {
+			mode = strings.ToLower(strings.TrimSpace(mode))
+			if mode != config.E2EModeOff && mode != config.E2EModeOptional && mode != config.E2EModeRequired {
+				httpError(w, "e2e-mode 仅支持 off|optional|required", http.StatusBadRequest)
+				return
+			}
+			meshCfg.E2EMode = mode
+			e2eModeUpdated = true
 		}
 		if subnet, ok := updates["subnet"].(string); ok && subnet != "" {
 			meshCfg.Subnet = subnet
@@ -2298,6 +2308,27 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 		}
 		config.SetP2PIdentityOptionalDefault(meshCfg.GetP2PIdentityOptionalDefault())
 
+		// E2E 模式：required↔optional 热切；off↔on 需要重启（会话管理器和
+		// netstack hook 只在启动时创建/销毁）。
+		e2eRestartReason := ""
+		if e2eModeUpdated && mesh.GlobalMeshManager != nil {
+			newMode := meshCfg.GetE2EMode()
+			running := mesh.GlobalMeshManager.E2EEnabled()
+			switch {
+			case newMode == config.E2EModeOff:
+				if running {
+					e2eRestartReason = "e2e-mode=off takes effect after restart"
+				}
+			case !running:
+				e2eRestartReason = fmt.Sprintf("e2e-mode=%s enable takes effect after restart", newMode)
+			default:
+				mesh.GlobalMeshManager.SetE2ERequired(newMode == config.E2EModeRequired)
+			}
+		}
+		if e2eRestartReason != "" {
+			needRestart = true
+		}
+
 		if identityChanged {
 			util.LogModuleInfo("admin", "identity changed (node-id %s->%s, subnet %s->%s), node will restart",
 				oldNodeID, meshCfg.NodeID, oldSubnet, meshCfg.Subnet)
@@ -2307,13 +2338,23 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 			// Response first, then restart: jsonResponse writes synchronously, so
 			// by the time it returns the client has the restart_required hint.
 			reason := "node-id/subnet change takes effect after restart"
+			restartMsg := fmt.Sprintf("identity change (node-id %s->%s, subnet %s->%s)",
+				oldNodeID, meshCfg.NodeID, oldSubnet, meshCfg.Subnet)
+			switch {
+			case identityChanged && e2eRestartReason != "":
+				reason = "identity and e2e-mode changes take effect after restart"
+				restartMsg = fmt.Sprintf("identity change (node-id %s->%s, subnet %s->%s) + %s",
+					oldNodeID, meshCfg.NodeID, oldSubnet, meshCfg.Subnet, e2eRestartReason)
+			case e2eRestartReason != "" && !identityChanged:
+				reason = e2eRestartReason
+				restartMsg = e2eRestartReason
+			}
 			jsonResponse(w, map[string]string{
 				"status":           "ok",
 				"restart_required": reason,
 			})
 			if s.RequestRestart != nil {
-				s.RequestRestart(fmt.Sprintf("identity change (node-id %s->%s, subnet %s->%s)",
-					oldNodeID, meshCfg.NodeID, oldSubnet, meshCfg.Subnet))
+				s.RequestRestart(restartMsg)
 			}
 		} else {
 			jsonResponse(w, map[string]string{"status": "ok"})

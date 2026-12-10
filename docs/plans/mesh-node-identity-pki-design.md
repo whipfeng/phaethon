@@ -243,6 +243,10 @@ sig = Sign(typeSigner(type), type ‖ nodeID ‖ version/epoch ‖ seq ‖ Hash(
 - `subnet` 必须与节点拓扑 LSA 精确一致，且在 entries 内唯一（地址归属无歧义）；
 - `prefixes` 精确匹配 origin 宣告的前缀；`domains` 为后缀授权（声明值等于或属于授权后缀）；
 - 空 `prefixes`/`domains` 表示“该类不允许宣告”，不是“不限制”；
+- **mesh 地址归属硬不变量**：宣告的 prefix 落在 mesh `network` 内时，不得与
+  另一节点的授权 subnet 相等、包含或被包含；违反的 prefix 在路由计算期丢弃并告警，
+  声明 subnet 与他人的 subnet 重叠时整条 LSA 在入库期拒绝。`allowAny` 不放宽
+  这条规则。外部前缀（`0.0.0.0/0`、`10.0.0.0/8` 等）属于 egress 路由，不受限；
 - `allowAny: true` 显式允许该节点宣告任意 prefix/domain（`subnet` 仍精确匹配），
   与显式 `prefixes/domains` 互斥；规范字节只在 `allowAny=true` 时追加标记，
   不含该字段的旧策略在 v53 及更早节点上仍可验签。使用 `allowAny` 需要接收方

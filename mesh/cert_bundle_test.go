@@ -52,7 +52,7 @@ func TestCertBundleEnablesMultiHopVerify(t *testing.T) {
 	t.Cleanup(func() { identity.SetCurrent(nil) })
 
 	claim := GossipClaimedSubnet{NodeID: "A", Version: 7, Subnet: "203.0.113.0/16", Hop: 1}
-	if err := SignTopologyLSA(idA.Certificate.PrivateKey, &claim); err != nil {
+	if err := SignTopologyLSAV3(idA.Certificate.PrivateKey, &claim); err != nil {
 		t.Fatalf("sign: %v", err)
 	}
 	aCertDER := idA.Certificate.Certificate[0]
@@ -108,7 +108,7 @@ func TestCertBundleAbsentFallsBackToUntrusted(t *testing.T) {
 	t.Cleanup(func() { identity.SetCurrent(nil) })
 
 	claim := GossipClaimedSubnet{NodeID: "A", Version: 7, Subnet: "203.0.113.0/16", Hop: 1}
-	if err := SignTopologyLSA(idA.Certificate.PrivateKey, &claim); err != nil {
+	if err := SignTopologyLSAV3(idA.Certificate.PrivateKey, &claim); err != nil {
 		t.Fatalf("sign: %v", err)
 	}
 

@@ -160,13 +160,8 @@ type GossipClaimedSubnet struct {
 	Neighbors []GossipNeighbor `json:"neighbors,omitempty"` // origin's direct neighbors
 	Routes    []string         `json:"routes,omitempty"`    // non-mesh prefixes owned by origin
 	Domains   []string         `json:"domains,omitempty"`   // domain suffixes owned by origin
-	// Sig 是 origin 对本 LSA 的签名（设计 §7）；旧节点不产出，接收方按
-	// 能力协商处理（optional 接受+标记，required 拒绝）。
-	Sig []byte `json:"sig,omitempty"`
-	// SigV2 覆盖全部选路内容（含 Cost/MTU）；旧节点忽略此字段。
-	SigV2 []byte `json:"sigV2,omitempty"`
-	// SignedV3 是 v3 签名父字段（规范化 JSON blob），SigV3 覆盖它；旧节点
-	// 忽略两者并回退 SigV2。转发者必须原样保留 SignedV3。
+	// SignedV3 是 v3 签名父字段（规范化 JSON blob），SigV3 覆盖它。
+	// 转发者必须原样保留 SignedV3；接收方只接受通过 v3 验签的 LSA。
 	SignedV3 json.RawMessage `json:"signedV3,omitempty"`
 	SigV3    []byte          `json:"sigV3,omitempty"`
 }
@@ -348,18 +343,11 @@ type NodeLSA struct {
 	// Policy 是 type=LSATypePolicy 的负载：CA/授权方签发的 nodeID→可宣告集合。
 	Policy *PolicyLSA
 
-	// Sig 是 type=LSATypeTopology 的原始作者签名（设计 §7）：origin 节点私钥
-	// 对 CanonicalTopologyLSA 的 ECDSA 签名；转发者原样搬运。
-	Sig []byte
-	// SigV2 是覆盖全部选路内容的新格式签名；旧节点忽略，新 relay 原样保留。
-	SigV2 []byte
 	// SignedV3/SigV3 是 v3 签名父字段及其签名；V3Verified 表示本副本已通过
-	// v3 端到端验签。relay 原样保留两者（旧 relay 会丢弃，回退 v2）。
+	// v3 端到端验签。relay 原样保留两者。
 	SignedV3   json.RawMessage
 	SigV3      []byte
 	V3Verified bool
-	// V2Verified 表示本副本已通过 origin 的 v2 端到端验签。
-	V2Verified bool
 
 	// Unverified 标记（设计 §10 步二）：optional 混跑期接受的无签名/无法验签
 	// LSA。required 模式（S9）将拒绝此类 LSA；观测口径见 UnverifiedOrigins。
@@ -627,46 +615,27 @@ func (t *Topology) revalidateLSAsForOriginLocked(origin string, cert *x509.Certi
 		if typ == 0 {
 			typ = LSATypeTopology
 		}
-		if typ != LSATypeTopology || l.Origin != origin || l.V2Verified || l.V3Verified {
+		if typ != LSATypeTopology || l.Origin != origin || l.V3Verified {
 			continue
 		}
-		if len(l.SigV3) > 0 && len(l.SignedV3) > 0 {
-			claim := GossipClaimedSubnet{
-				NodeID: l.Origin, Version: l.Version, Subnet: l.Subnet,
-				Neighbors: l.Neighbors, Routes: l.Routes, Domains: l.Domains,
-				SignedV3: l.SignedV3, SigV3: l.SigV3,
-			}
-			if _, err := VerifyTopologyLSAV3(&claim, cert); err == nil {
-				l.V3Verified = true
-				l.Unverified = false
-				continue
-			}
+		if len(l.SigV3) == 0 || len(l.SignedV3) == 0 {
+			continue // 无 v3 签名：optional 保留 unverified，required 由开关清理
 		}
-		if len(l.SigV2) > 0 {
-			claim := GossipClaimedSubnet{
-				NodeID: l.Origin, Version: l.Version, Subnet: l.Subnet,
-				Neighbors: l.Neighbors, Routes: l.Routes, Domains: l.Domains, SigV2: l.SigV2,
-			}
-			if err := VerifyTopologyLSAV2(&claim, cert); err == nil {
-				l.V2Verified = true
-				l.Unverified = false
-				continue
-			}
-			if l.Version > t.lsaFloor[key] {
-				t.lsaFloor[key] = l.Version
-			}
-			delete(t.lsaTable, key)
+		claim := GossipClaimedSubnet{
+			NodeID: l.Origin, Version: l.Version, Subnet: l.Subnet,
+			Neighbors: l.Neighbors, Routes: l.Routes, Domains: l.Domains,
+			SignedV3: l.SignedV3, SigV3: l.SigV3,
+		}
+		if _, err := VerifyTopologyLSAV3(&claim, cert); err == nil {
+			l.V3Verified = true
+			l.Unverified = false
 			continue
 		}
-		if len(l.Sig) > 0 {
-			claim := GossipClaimedSubnet{
-				NodeID: l.Origin, Version: l.Version, Subnet: l.Subnet,
-				Neighbors: l.Neighbors, Routes: l.Routes, Domains: l.Domains, Sig: l.Sig,
-			}
-			if err := VerifyTopologyLSA(&claim, cert); err == nil {
-				l.Unverified = false
-			}
+		// v3 在场但验签失败：不能保留为 unverified，清出并设 floor。
+		if l.Version > t.lsaFloor[key] {
+			t.lsaFloor[key] = l.Version
 		}
+		delete(t.lsaTable, key)
 	}
 }
 
@@ -924,7 +893,7 @@ func (t *Topology) SetIdentityRequired(required bool) {
 			if typ == 0 {
 				typ = LSATypeTopology
 			}
-			if typ != LSATypeTopology || l.V2Verified || l.V3Verified {
+			if typ != LSATypeTopology || l.V3Verified {
 				continue
 			}
 			if l.Version > t.lsaFloor[key] {
@@ -938,13 +907,11 @@ func (t *Topology) SetIdentityRequired(required bool) {
 }
 
 // SignatureCoverage summarizes stored topology LSAs by verification level.
-// v3 is the signed-parent verified count; v2Only is v2-verified but not v3;
-// v1Only is v1-verified; unverified is neither. v3Percent is the go/no-go
-// signal for requiring v3 and removing v2.
+// v56 起只接受 v3：v2Only/v1Only 恒为 0，保留字段仅为兼容既有 admin 展示。
 func (t *Topology) SignatureCoverage() map[string]interface{} {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	v3, v2Only, v1Only, unverified := 0, 0, 0, 0
+	v3, unverified := 0, 0
 	for key, l := range t.lsaTable {
 		typ := key.typ
 		if typ == 0 {
@@ -953,18 +920,14 @@ func (t *Topology) SignatureCoverage() map[string]interface{} {
 		if typ != LSATypeTopology || l == nil {
 			continue
 		}
-		switch {
-		case l.V3Verified:
+		if l.V3Verified {
 			v3++
-		case l.V2Verified:
-			v2Only++
-		case !l.Unverified:
-			v1Only++
-		default:
+		} else {
 			unverified++
 		}
 	}
-	total := v3 + v2Only + v1Only + unverified
+	v2Only, v1Only := 0, 0
+	total := v3 + unverified
 	pct := 0
 	if total > 0 {
 		pct = v3 * 100 / total
@@ -1539,9 +1502,8 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 		if cs.NodeID == t.selfID {
 			continue
 		}
-		// 双签名迁移：v1 保持旧节点兼容；v2 覆盖 Cost/MTU 等全部选路内容。
-		// optional 接受旧格式并标记；required 只接受通过 origin v2 验签的 LSA。
-		verifiedV1, verifiedV2, verifiedV3 := false, false, false
+		// v56 起只接受 v3 签名父字段；v1/v2 兼容回退已移除。
+		verifiedV3 := false
 		var v3Body *signedTopologyV3
 		originCert := t.certTable[cs.NodeID]
 		if originCert != nil {
@@ -1554,82 +1516,36 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 				originCert = nil
 			}
 		}
-		if originCert != nil && identity.Current() != nil {
-			check := func(tag string, sig []byte, verify func() error) (bool, error) {
-				key := fmt.Sprintf("%s|%s|%d|%x|%x", tag, cs.NodeID, cs.Version, sha256.Sum256(originCert.Raw), sha256.Sum256(sig))
-				if okRes, cached := t.sigCache[key]; cached {
-					if !okRes {
-						return false, fmt.Errorf("cached invalid %s signature", tag)
-					}
-					return true, nil
-				}
-				if err := verify(); err != nil {
-					if len(t.sigCache) > 4096 {
-						t.sigCache = make(map[string]bool)
-					}
-					t.sigCache[key] = false
-					return false, err
-				}
-				if len(t.sigCache) > 4096 {
-					t.sigCache = make(map[string]bool)
-				}
-				t.sigCache[key] = true
-				return true, nil
+		if originCert != nil && identity.Current() != nil &&
+			(len(cs.SigV3) > 0 || len(cs.SignedV3) > 0) {
+			body, err := VerifyTopologyLSAV3(&cs, originCert)
+			if err != nil {
+				util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
+				continue
 			}
-			if len(cs.SigV3) > 0 {
-				body, err := VerifyTopologyLSAV3(&cs, originCert)
-				if err == nil {
-					verifiedV3 = true
-					v3Body = body
-				} else {
-					util.LogModuleWarn("mesh", "LSA from %s v3 验签失败，回退 v2: %v", cs.NodeID, err)
-				}
-			}
-			if !verifiedV3 {
-				if len(cs.Sig) > 0 {
-					ok, err := check("v1", cs.Sig, func() error { return VerifyTopologyLSA(&cs, originCert) })
-					if err != nil {
-						util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
-						continue
-					}
-					verifiedV1 = ok
-				}
-				if len(cs.SigV2) > 0 {
-					ok, err := check("v2", cs.SigV2, func() error { return VerifyTopologyLSAV2(&cs, originCert) })
-					if err != nil {
-						util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
-						continue
-					}
-					verifiedV2 = ok
-				}
-			}
+			verifiedV3 = true
+			v3Body = body
 		}
-		verified := verifiedV1 || verifiedV2 || verifiedV3
-		if t.identityRequired && !verifiedV2 && !verifiedV3 {
-			util.LogModuleWarn("mesh", "LSA from %s rejected: 缺少有效 v2/v3 origin 签名（required 模式）", cs.NodeID)
+		if t.identityRequired && !verifiedV3 {
+			util.LogModuleWarn("mesh", "LSA from %s rejected: 缺少有效 v3 origin 签名（required 模式）", cs.NodeID)
 			continue
 		}
 		bothCapable := sender.SupportsIdentity() && identity.Current() != nil
-		if !verified && !t.unverifiedWarned[cs.NodeID] {
+		if !verifiedV3 && !t.unverifiedWarned[cs.NodeID] {
 			if bothCapable {
-				util.LogModuleWarn("mesh", "LSA from %s accepted UNVERIFIED（bothCapable 混跑期；required 待 v2 全覆盖）", cs.NodeID)
+				util.LogModuleWarn("mesh", "LSA from %s accepted UNVERIFIED（optional；v3 签名缺失）", cs.NodeID)
 			} else {
 				util.LogModuleWarn("mesh", "LSA from %s accepted UNVERIFIED（optional 混跑期）", cs.NodeID)
 			}
 			t.unverifiedWarned[cs.NodeID] = true
 		}
-		// v3 uses the signed parent blob as the authoritative content; v2/v1 use
-		// the wire fields (v2 covers them). VerifyTopologyLSAV3 already checked
-		// that the wire fields match the blob.
+		// v3 uses the signed parent blob as the authoritative content.
 		if v3Body != nil {
 			cs.Subnet = v3Body.Subnet
 			cs.Version = v3Body.Version
 			cs.Neighbors = v3Body.Neighbors
 			routes = append([]string(nil), v3Body.Routes...)
 			domains = append([]string(nil), v3Body.Domains...)
-		} else if verified {
-			routes = append([]string(nil), cs.Routes...)
-			domains = append([]string(nil), cs.Domains...)
 		}
 		// 授权面硬校验：策略在场时 subnet 必须精确匹配；required 下无条目直接
 		// 拒绝。prefix/domain 的逐条过滤在 recomputeRoutes 做（保持 LSA 原样）。
@@ -1657,13 +1573,10 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 			Neighbors:  cs.Neighbors,
 			Routes:     routes,
 			Domains:    domains,
-			Sig:        cs.Sig,
-			SigV2:      cs.SigV2,
 			SignedV3:   cs.SignedV3,
 			SigV3:      cs.SigV3,
-			V2Verified: verifiedV2,
 			V3Verified: verifiedV3,
-			Unverified: !verified,
+			Unverified: !verifiedV3,
 			via:        senderID,
 		}
 		ok, changed := t.upsertLSALocked(adv)

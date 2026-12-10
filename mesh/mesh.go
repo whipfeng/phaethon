@@ -517,6 +517,14 @@ type MeshManager struct {
 	e2eKeepaliveMu   sync.Mutex
 	e2eKeepaliveLast time.Time
 
+	// Recent small packets per peer, replayed with the new session after a
+	// recovery handshake (peer restarted and lost its keys).
+	e2eRecentMu   sync.Mutex
+	e2eRecent     map[string][]recentE2EPacket
+	e2eReplayed   atomic.Uint64
+	e2eRecoverMu  sync.Mutex
+	e2eRecovering map[string]time.Time
+
 	// Recovery handshakes triggered by unknown session indexes are throttled
 	// per peer (see recoverUnknownSession).
 	e2eRehandMu   sync.Mutex
@@ -1661,6 +1669,7 @@ func (m *MeshManager) GetStatus() map[string]interface{} {
 			"queueFlushed": m.e2eQueueFlushed.Load(),
 			"queueDropped": m.e2eQueueDropped.Load(),
 			"keepalive":    m.e2eKeepalives.Load(),
+			"replayed":     m.e2eReplayed.Load(),
 		},
 	}
 }
@@ -3348,11 +3357,20 @@ func (m *MeshManager) buildOwnLSA(allPeers []*PeerInfo, advertise, domainSuffixe
 			neighborMap[nodeID] = &GossipNeighbor{NodeID: nodeID, Links: []GossipLink{}}
 		}
 		localSeq := peer.Sender.GetLocalSeq()
+		// Flood the effective leg budget, not just the operator declaration:
+		// LinkNIC.LegMTU() = min(declared, DPLPMTUD-confirmed). A far leg whose
+		// probe-confirmed MTU is lower than the global 1400 must narrow the
+		// ingress pathMTU too, otherwise the source MSS over-sends and the leg
+		// gate fragments/drops the outer packet.
+		legMTU := peer.Sender.GetLegMTU()
+		if nic := peer.Sender.GetLinkNIC(); nic != nil {
+			legMTU = nic.LegMTU()
+		}
 		link := GossipLink{
 			LocalSeq:     localSeq,
 			RemoteSeq:    peer.Sender.GetRemoteSeq(),
 			FriendlyName: peer.Sender.GetFriendlyName(), // empty for passive peers
-			LegMTU:       peer.Sender.GetLegMTU(),       // 声明值：老节点兼容消费保留
+			LegMTU:       legMTU,
 		}
 		// Cost 是 origin 本地量化后的 Dijkstra 链路成本（OSPF metric 语义，
 		// 15% 迟滞防抖），也是新格式节点的唯一选路质量输入。原始 SRTT/loss

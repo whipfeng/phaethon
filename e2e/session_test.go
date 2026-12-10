@@ -194,6 +194,28 @@ func TestSessionHandshakeSealOpen(t *testing.T) {
 	}
 }
 
+func TestHandshakeRecoverFlag(t *testing.T) {
+	caKey, ca := newCA(t)
+	certA := issueCert(t, caKey, ca, "nodeA")
+	certB := issueCert(t, caKey, ca, "nodeB")
+	pool := x509.NewCertPool()
+	pool.AddCert(ca)
+
+	p := runPair(t,
+		HandshakeConfig{Certificate: certA, RootCAs: pool, ExpectedPeer: "nodeB", Recover: true},
+		HandshakeConfig{Certificate: certB, RootCAs: pool, ExpectedPeer: "nodeA"},
+	)
+	if p.cerr != nil || p.serr != nil {
+		t.Fatalf("handshake failed: client=%v server=%v", p.cerr, p.serr)
+	}
+	if !p.server.PeerRecovered {
+		t.Fatal("passive side must see the initiator's recovery request")
+	}
+	if p.client.PeerRecovered {
+		t.Fatal("initiator must not see its own recovery request as a peer request")
+	}
+}
+
 func TestSessionRejectsExpectedPeerMismatch(t *testing.T) {
 	caKey, ca := newCA(t)
 	certA := issueCert(t, caKey, ca, "nodeA")

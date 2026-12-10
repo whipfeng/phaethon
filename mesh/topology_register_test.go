@@ -6,10 +6,13 @@ import "testing"
 // can model several links to the same node (different proxies) and a reconnect
 // of one of them (same proxy, new seq).
 type linkTestSender struct {
-	nodeID   string
-	proxy    string
-	localSeq uint16
-	remoteQ  uint16
+	nodeID    string
+	proxy     string
+	localSeq  uint16
+	remoteQ   uint16
+	legMTU    uint16
+	confirmed uint16
+	linkNIC   *LinkNIC
 }
 
 func (s *linkTestSender) Send([]byte) error         { return nil }
@@ -20,20 +23,20 @@ func (s *linkTestSender) LaneAckFields() (bool, bool, bool, []GossipLaneRx, int)
 }
 
 // MeshCapable mirrors the per-link gossip contract; tests do not use the MESH leg.
-func (s *linkTestSender) MeshCapable() bool { return false }
-func (s *linkTestSender) GetNodeID() string       { return s.nodeID }
-func (s *linkTestSender) GetProxyName() string    { return s.proxy }
+func (s *linkTestSender) MeshCapable() bool          { return false }
+func (s *linkTestSender) GetNodeID() string          { return s.nodeID }
+func (s *linkTestSender) GetProxyName() string       { return s.proxy }
 func (s *linkTestSender) SendGossipPull(data []byte) {}
 func (s *linkTestSender) SendLinkSignal(data []byte) {}
 
-func (s *linkTestSender) SupportsIdentity() bool { return false }
-func (s *linkTestSender) GetLocalSeq() uint16     { return s.localSeq }
-func (s *linkTestSender) GetRemoteSeq() uint16    { return s.remoteQ }
-func (s *linkTestSender) GetFriendlyName() string { return s.proxy }
-func (s *linkTestSender) HasProxy() bool          { return s.proxy != "" }
-func (s *linkTestSender) GetLegMTU() uint16       { return 0 }
-func (s *linkTestSender) GetConfirmedPMTU() uint16 { return 0 }
-func (s *linkTestSender) GetLinkNIC() *LinkNIC    { return nil }
+func (s *linkTestSender) SupportsIdentity() bool   { return false }
+func (s *linkTestSender) GetLocalSeq() uint16      { return s.localSeq }
+func (s *linkTestSender) GetRemoteSeq() uint16     { return s.remoteQ }
+func (s *linkTestSender) GetFriendlyName() string  { return s.proxy }
+func (s *linkTestSender) HasProxy() bool           { return s.proxy != "" }
+func (s *linkTestSender) GetLegMTU() uint16        { return s.legMTU }
+func (s *linkTestSender) GetConfirmedPMTU() uint16 { return s.confirmed }
+func (s *linkTestSender) GetLinkNIC() *LinkNIC     { return s.linkNIC }
 
 // TestRegisterPeerKeepsMultipleLinksToSameNode reproduces the desk-a case: two
 // configured proxies to the same peer (desk-proxy and desk-proxy_WS) must both stay

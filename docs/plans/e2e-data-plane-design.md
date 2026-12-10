@@ -177,6 +177,7 @@ E2E 模式是 `MeshConfig` 的正式配置项（内嵌 DB，`GET/PUT /api/config
 - `e2eInnerBudget = InnerBudgetForPath - 36`（E2E 头 20 + tag 16），MSS/分片据此收缩。
 - 分支 2 在 E2E 开启时也置 `NeedIPIP=true, EgressEIP=owner EIP`，与分支 3 统一。
 - 冷启动（2026-12-09）：required 下无会话时不再直接丢首包；`sealE2E` 按 peer 有界排队（16 包/2s），`flushE2EQueue` 在握手完成后经 `Netstack.WriteE2EOuter` 补发。`e2eMaintenance` 每分钟对 route-table peer 做 `Ensure` + 密封空帧保活；路由表更新后 10s 节流预热，避免空闲淘汰和对端重启后的冷启动。计数见 `/api/mesh` 的 `queued/queueFlushed/queueDropped/keepalive`。对端重启导致的陈旧会话仍由接收侧 `recoverUnknownSession` 修复，保活/预热把这个窗口提前。
+- 陈旧会话首包补齐（2026-12-10）：`recoverUnknownSession` 在发起恢复握手时置 `Recover` 请求；发送侧在 `ServeE2EConn` 接受握手后，把该 peer 最近 2s 内 ≤512B 的小包（DNS 查询/TCP SYN）按新会话重放一次（`e2e.replayed`），消除“对端重启后第一包必丢”。正常 rekey 不带 `Recover`，不会重放。
 
 灰度步骤（已完成，留作回滚参考）：
 

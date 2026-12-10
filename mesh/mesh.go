@@ -3023,8 +3023,6 @@ func (m *MeshManager) handleDigestSync(sender PeerSender, digests []LSADigest) {
 				Neighbors: l.Neighbors,
 				Routes:    l.Routes,
 				Domains:   l.Domains,
-				Sig:       l.Sig,
-				SigV2:     l.SigV2,
 				SignedV3:  l.SignedV3,
 				SigV3:     l.SigV3,
 			})
@@ -3299,8 +3297,6 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 					Neighbors: l.Neighbors,
 					Routes:    l.Routes,
 					Domains:   l.Domains,
-					Sig:       l.Sig,
-					SigV2:     l.SigV2,
 					SignedV3:  l.SignedV3,
 					SigV3:     l.SigV3,
 				})
@@ -3446,14 +3442,8 @@ func (m *MeshManager) floodLSDB() {
 	// 内容驱动版本（gossip v2 G1）：内容未变复用版本号（同版本重发刷新对端
 	// LastSeen），不写库；内容变化才 bump。
 	m.resolveOwnLSAVersion(&ownLSA)
-	// LSA 原始作者签名（设计 §7）：identity/ 在场才签；无身份 = optional 混跑。
+	// LSA 原始作者签名（设计 §7）：identity/ 在场才签；v56 起只签 v3。
 	if id := identity.Current(); id != nil {
-		if err := SignTopologyLSA(id.Certificate.PrivateKey, &ownLSA); err != nil {
-			util.LogModuleWarn("mesh", "sign own LSA: %v", err)
-		}
-		if err := SignTopologyLSAV2(id.Certificate.PrivateKey, &ownLSA); err != nil {
-			util.LogModuleWarn("mesh", "sign own LSA v2: %v", err)
-		}
 		if err := SignTopologyLSAV3(id.Certificate.PrivateKey, &ownLSA); err != nil {
 			util.LogModuleWarn("mesh", "sign own LSA v3: %v", err)
 		}
@@ -3500,8 +3490,6 @@ func (m *MeshManager) floodLSDB() {
 				Neighbors: l.Neighbors,
 				Routes:    l.Routes,
 				Domains:   l.Domains,
-				Sig:       l.Sig,
-				SigV2:     l.SigV2,
 				SignedV3:  l.SignedV3,
 				SigV3:     l.SigV3,
 			})
@@ -4151,14 +4139,8 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 	own := m.buildOwnLSA(allPeers, advertise, domainSuffixes)
 	// bootstrap 全量同步同样走内容驱动版本（内容未变复用版本号）。
 	m.resolveOwnLSAVersion(&own)
-	// LSA 原始作者签名 + 证书自举（设计 §7）：identity/ 在场才签。
+	// LSA 原始作者签名 + 证书自举（设计 §7）：v56 起只签 v3。
 	if id := identity.Current(); id != nil {
-		if err := SignTopologyLSA(id.Certificate.PrivateKey, &own); err != nil {
-			util.LogModuleWarn("mesh", "sign own LSA (bootstrap): %v", err)
-		}
-		if err := SignTopologyLSAV2(id.Certificate.PrivateKey, &own); err != nil {
-			util.LogModuleWarn("mesh", "sign own LSA v2 (bootstrap): %v", err)
-		}
 		if err := SignTopologyLSAV3(id.Certificate.PrivateKey, &own); err != nil {
 			util.LogModuleWarn("mesh", "sign own LSA v3 (bootstrap): %v", err)
 		}
@@ -4189,8 +4171,6 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 			Neighbors: l.Neighbors,
 			Routes:    l.Routes,
 			Domains:   l.Domains,
-			Sig:       l.Sig,
-			SigV2:     l.SigV2,
 			SignedV3:  l.SignedV3,
 			SigV3:     l.SigV3,
 		})

@@ -141,9 +141,9 @@ BIND/PORT=2 成功后、frame transport 前增加 **P2P inner TLS**：
 ### 6.2 信任模式边界
 
 - 链路 mTLS 解决“直连邻居是谁”，不证明多跳 LSA 作者。
-- 不可信中转场景必须同时使用 **origin v2 签名**；二者互不替代。
+- 不可信中转场景必须使用 **origin v3 签名**；链路 mTLS 与 origin 签名互不替代。
 - 严格 `domain`（信任合法中转）与 `origin-signed`（不信任中转）不在同一
-  洪泛域混跑；迁移期只允许显式、可退出的 v1/unsigned untrusted 兼容。
+  洪泛域混跑；v56 起只接受 v3，v1/v2 兼容与 unsigned 迁移路径已删除。
 - 应用数据端到端加密由应用负责，mesh 不重复实现数据面加密。
 
 ## 7. 统一 gossip 状态同步底座（2026-12-07 会话补拍板）
@@ -338,13 +338,15 @@ gossip/握手新增身份能力位（延续意愿位先例）。三步：
 - 新增 `signedV3`（`format=lsatop3`）父字段 + `sigV3`：签名覆盖整个 `signedV3`
   blob，wire 的 `hop/sig/sigV2/展示字段` 不在父字段内。新节点同时签 v2/v3；
   旧节点验 v2，新节点优先验 v3、回退 v2。
-- 旧 relay 不认识 `signedV3` 会丢弃，新 relay 原样保留；因此过渡期 required
-  接受 v2 或 v3。等全网都升级到双签版本、确认 v3 能端到端到达后，下一版
-  required 只认 v3 并删除 v2。
+- 旧 relay 不认识 `signedV3` 会丢弃，新 relay 原样保留；过渡期 required
+  接受 v2 或 v3。全网升级到 v55、确认 v3 端到端到达后，**v56 已完成 v3-only**：
+  `sig/sigV2` 字段与 v1/v2 验签/回退代码全部删除，required 只认 v3。
 - 字段新增规则：进 `signedV3` 的字段属于签名 schema；新增选路字段必须 bump
   format/双签迁移；纯展示/中继字段放父字段外，避免改变签名体。
-- 新节点验签顺序：**v3 优先**；仅当 v3 缺失或验签失败（旧 origin、旧 relay 丢字段）时回退 v2，不再同时验 v2。`SetIdentityRequired`/证书晚到重验签同样识别 `V3Verified`。
-- `/api/mesh` 新增 `signatureCoverage`（`v3/v2Only/v1Only/unverified/total/v3Percent`）。`v3Percent=100` 且稳定一个刷新周期后，下一版 required 只认 v3 并删除 v2。
+- v56 起验签顺序：**只认 v3**；v3 在场但验签失败直接拒绝，不再回退 v1/v2。
+  `SetIdentityRequired`/证书晚到重验签同样只处理 `V3Verified`。
+- `/api/mesh` 的 `signatureCoverage` 保留原字段（`v3/v2Only/v1Only/unverified/total/v3Percent`）
+  以兼容既有展示；v56 起 `v2Only/v1Only` 恒为 0，`v3Percent` 是健康度指标。
 
 ## 11. CN=all 万能证书边界（D5 补充）
 

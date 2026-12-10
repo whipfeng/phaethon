@@ -17,19 +17,19 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
-	"crypto/sha256"
 	"errors"
 
-	"phaethon/identity"
 	"flag"
 	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
+	"phaethon/identity"
 	"regexp"
 	"time"
 )
@@ -73,7 +73,8 @@ func main() {
 	node := fs.String("node", "", "节点 nodeID")
 	out := fs.String("out", "", "identity 三文件输出目录（issue 用，缺省 dist/identity/<nodeID>）")
 	renew := fs.Bool("renew", false, "允许为已有 active 证书的 nodeID 重签（旧条目自动失效）")
-	epoch := fs.Uint64("epoch", defaultRosterEpoch(), "名单 epoch（roster 用，必须大于全网当前值）")
+	epoch := fs.Uint64("epoch", defaultRosterEpoch(), "名单/策略 epoch（必须大于全网当前值）")
+	in := fs.String("in", filepath.Join("scripts", ".ca", "policy-src.json"), "策略源文件（policy 用：entries 列表，无签名）")
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		usage()
 		os.Exit(2)
@@ -101,6 +102,8 @@ func main() {
 		err = cmdList(*caDir)
 	case "roster":
 		err = cmdRoster(*caDir, *epoch, *out)
+	case "policy":
+		err = cmdPolicy(*caDir, *in, *out, *epoch)
 	default:
 		usage()
 		os.Exit(2)
@@ -111,7 +114,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "用法: ca-issue <init|issue|revoke|list|roster> [--ca-dir DIR] [--node ID] [--out DIR|FILE] [--renew] [--epoch N]")
+	fmt.Fprintln(os.Stderr, "用法: ca-issue <init|issue|revoke|list|roster|policy> [--ca-dir DIR] [--node ID] [--out DIR|FILE] [--in FILE] [--renew] [--epoch N]")
 }
 
 func fatal(format string, args ...interface{}) {
@@ -315,6 +318,50 @@ func cmdRoster(caDir string, epoch uint64, outPath string) error {
 		return nil
 	}
 	return os.WriteFile(outPath, append(data, '\n'), 0644)
+}
+
+// cmdPolicy 读取 operator 维护的授权源（PolicyLSA 的 entries，无签名），
+// 规范化后由 CA 签名并输出。源文件不入网；产物经 admin API 全网下发。
+func cmdPolicy(caDir, inPath, outPath string, epoch uint64) error {
+	if epoch == 0 {
+		return fmt.Errorf("策略 epoch 必须为正")
+	}
+	caKey, _, err := loadCA(caDir)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(inPath)
+	if err != nil {
+		return fmt.Errorf("读取策略源 %s: %w（示例：{\"entries\":[{\"nodeId\":\"qg\",\"subnet\":\"100.0.0.0/16\",\"prefixes\":[\"10.0.0.0/8\"],\"domains\":[\"svc.phn\"]}]}）", inPath, err)
+	}
+	var policy identity.PolicyLSA
+	if err := json.Unmarshal(data, &policy); err != nil {
+		return fmt.Errorf("解析策略源: %w", err)
+	}
+	policy.Epoch = epoch
+	policy.IssuedAt = time.Now().UTC().Format(time.RFC3339)
+	if policy.Signer == "" {
+		policy.Signer = "mesh-ca"
+	}
+	if err := identity.NormalizePolicy(&policy); err != nil {
+		return err
+	}
+	if err := identity.SignPolicy(caKey, &policy); err != nil {
+		return err
+	}
+	out, err := json.MarshalIndent(policy, "", "  ")
+	if err != nil {
+		return err
+	}
+	if outPath == "" {
+		fmt.Println(string(out))
+		return nil
+	}
+	if err := os.WriteFile(outPath, append(out, '\n'), 0644); err != nil {
+		return err
+	}
+	fmt.Printf("已签发策略 epoch=%d entries=%d → %s\n", policy.Epoch, len(policy.Entries), outPath)
+	return nil
 }
 
 func cmdList(caDir string) error {

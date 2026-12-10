@@ -721,6 +721,23 @@ func (m *MeshManager) SetIdentityRequired(required bool) {
 	}
 }
 
+// SetPolicyRequired 设置授权策略的 required 模式：策略缺失或无条目时拒绝
+// 拓扑 LSA。optional 下仍是“有策略就执行、无条目不放行路由”。热生效。
+func (m *MeshManager) SetPolicyRequired(required bool) {
+	m.topology.SetPolicyRequired(required)
+	util.LogModuleInfo("mesh", "policy mode: %s", map[bool]string{true: "required", false: "optional"}[required])
+	if m.topology.ReconcileLSAsWithPolicy() {
+		db.BumpRuntimeVersion("mesh")
+	}
+	select {
+	case m.criticalCh <- meshEvent{kind: recomputeRoute}:
+	default:
+	}
+	if required {
+		m.TriggerGossip()
+	}
+}
+
 // checkSubnetConflict checks if our subnet conflicts with any claimed subnet.
 // If our nodeId is numerically smaller, we need to re-select.
 // Returns true if we re-selected.
@@ -1631,6 +1648,16 @@ func (m *MeshManager) HandleTopologyGossip(sender PeerSender, info GossipInfo) {
 	}
 }
 
+// policyStatus 暴露授权面观测值（epoch / 条目数 / required），供 /api/mesh。
+func (m *MeshManager) policyStatus() map[string]interface{} {
+	st := map[string]interface{}{"required": m.topology.PolicyRequired()}
+	if pl := m.topology.GetPolicy(); pl != nil && pl.Policy != nil {
+		st["epoch"] = pl.Policy.Epoch
+		st["entries"] = len(pl.Policy.Entries)
+	}
+	return st
+}
+
 func (m *MeshManager) GetStatus() map[string]interface{} {
 	rt := m.getRouteTable()
 	routeCount := len(rt.routes)
@@ -1650,6 +1677,7 @@ func (m *MeshManager) GetStatus() map[string]interface{} {
 		"domainSuffixes":     domainSuffixes,
 		"advertise":          advertise,
 		"signatureCoverage":  m.topology.SignatureCoverage(),
+		"policy":             m.policyStatus(),
 		"routeCount":         routeCount,
 		"uturnCount":         atomic.LoadUint64(&m.uturnCount),
 		"uturnDropCount":     atomic.LoadUint64(&m.uturnDropCount),
@@ -2321,7 +2349,20 @@ func (m *MeshManager) recomputeRoutes() {
 		if lsa.Origin == "" || lsa.Origin == m.nodeID {
 			continue
 		}
+		// 授权面：策略在场时，无条目或 subnet 不符的节点不产生任何路由
+		// （拓扑可见性仍保留，便于发现“已连上但未授权”的节点）。
+		policy, hasPolicy := m.topology.PolicyFor(lsa.Origin)
+		if hasPolicy && (policy == nil || !policy.AllowsSubnet(lsa.Subnet)) {
+			m.topology.policyWarnOnce(lsa.Origin, "subnet",
+				"node %s 未被授权宣告 subnet %q，忽略其路由", lsa.Origin, lsa.Subnet)
+			continue
+		}
 		for _, r := range lsa.Routes {
+			if hasPolicy && !policy.AllowsPrefix(r) {
+				m.topology.policyWarnOnce(lsa.Origin, "prefix",
+					"dropping unauthorized prefix %s from %s", r, lsa.Origin)
+				continue
+			}
 			ipNet, canon, ok := canonicalCIDR(r)
 			if !ok {
 				continue
@@ -2481,7 +2522,16 @@ func (m *MeshManager) recomputeRoutes() {
 		if lsa.Origin == "" || lsa.Origin == m.nodeID {
 			continue
 		}
+		policy, hasPolicy := m.topology.PolicyFor(lsa.Origin)
+		if hasPolicy && (policy == nil || !policy.AllowsSubnet(lsa.Subnet)) {
+			continue
+		}
 		for _, suffix := range lsa.Domains {
+			if hasPolicy && !policy.AllowsDomain(suffix) {
+				m.topology.policyWarnOnce(lsa.Origin, "domain",
+					"dropping unauthorized domain suffix %s from %s", suffix, lsa.Origin)
+				continue
+			}
 			domainTrie.Insert(suffix, lsa.Origin, RouteSourceDynamic)
 		}
 	}
@@ -2494,6 +2544,10 @@ func (m *MeshManager) recomputeRoutes() {
 	bestNodes[m.nodeID] = nodeClaim{ownSubnet}
 	for _, lsa := range lsas {
 		if lsa.Origin == "" || lsa.Origin == m.nodeID || lsa.Subnet == "" {
+			continue
+		}
+		policy, hasPolicy := m.topology.PolicyFor(lsa.Origin)
+		if hasPolicy && (policy == nil || !policy.AllowsSubnet(lsa.Subnet)) {
 			continue
 		}
 		_, ipNet, err := net.ParseCIDR(lsa.Subnet)
@@ -2795,6 +2849,7 @@ func (m *MeshManager) criticalWorker() {
 				// 名单必须先于 LSA/证书处理：同一帧同时携带 roster+cert+LSA 时，
 				// 证书准入和 required 校验都要使用本帧的新 roster。
 				m.handleRosters(ev.sender, info.Rosters)
+				m.handlePolicies(ev.sender, info.Policies)
 				m.respondCertRequests(ev.sender, info.CertRequests)
 				if accepted, _ := m.topology.UpdateGossip(ev.sender, info); accepted {
 					m.updateTopologySnapshot()
@@ -2891,6 +2946,10 @@ func (m *MeshManager) handleDigestSync(sender PeerSender, digests []LSADigest) {
 			if l.Roster != nil {
 				info.Rosters = append(info.Rosters, *l.Roster)
 			}
+		case LSATypePolicy:
+			if l.Policy != nil {
+				info.Policies = append(info.Policies, *l.Policy)
+			}
 		default: // LSATypeTopology / 0
 			info.ClaimedSubnets = append(info.ClaimedSubnets, GossipClaimedSubnet{
 				Subnet:    l.Subnet,
@@ -2912,7 +2971,7 @@ func (m *MeshManager) handleDigestSync(sender PeerSender, digests []LSADigest) {
 	} else if len(pushOrigins) > 0 {
 		info.Certs = m.topology.CertBundle(pushOrigins)
 	}
-	if info.ClaimedSubnets != nil || info.Rosters != nil {
+	if info.ClaimedSubnets != nil || info.Rosters != nil || info.Policies != nil {
 		if data, err := json.Marshal(info); err == nil {
 			sender.SendGossip(data)
 		}
@@ -2969,6 +3028,109 @@ func (m *MeshManager) handleRosters(sender PeerSender, rosters []RosterLSA) {
 		}
 		db.BumpRuntimeVersion("mesh")
 	}
+}
+
+// handlePolicies 验证并吸收对端洪泛来的授权策略 LSA（设计 §8.1）：
+//   - 已部署身份：CA 签名必须有效，否则丢弃并告警；
+//   - 未部署（optional 混跑）：接受但告警（untrusted）；
+//   - epoch 单调由 LSDB floor 保证（旧策略不可复活）。
+func (m *MeshManager) handlePolicies(sender PeerSender, policies []PolicyLSA) {
+	if sender == nil || len(policies) == 0 {
+		return
+	}
+	id := identity.Current()
+	caCert := (*x509.Certificate)(nil)
+	if id != nil {
+		caCert, _ = identity.CACertFromPEM(id.CACertPEM)
+	}
+	changed := false
+	for i := range policies {
+		p := policies[i]
+		if id == nil {
+			util.LogModuleWarn("mesh", "policy epoch %d accepted UNVERIFIED (identity/ 未部署, optional 混跑期)", p.Epoch)
+		} else if err := identity.VerifyPolicy(&p, caCert); err != nil {
+			util.LogModuleWarn("mesh", "policy epoch %d from %s rejected: %v", p.Epoch, sender.GetNodeID(), err)
+			continue
+		}
+		if err := identity.NormalizePolicy(&p); err != nil {
+			util.LogModuleWarn("mesh", "policy epoch %d from %s rejected: %v", p.Epoch, sender.GetNodeID(), err)
+			continue
+		}
+		if len(p.Entries) == 0 {
+			continue
+		}
+		m.topology.mu.Lock()
+		accepted, _ := m.topology.upsertLSALocked(&NodeLSA{
+			Type:    LSATypePolicy,
+			Origin:  PolicyOrigin,
+			Version: p.Epoch,
+			Policy:  &p,
+		})
+		m.topology.mu.Unlock()
+		if accepted {
+			changed = true
+			util.LogModuleInfo("mesh", "[MESH] authorization policy updated: epoch=%d entries=%d (via %s)",
+				p.Epoch, len(p.Entries), sender.GetNodeID())
+		}
+	}
+	if changed {
+		m.topology.ReconcileLSAsWithPolicy()
+		m.recomputeRoutes()
+		db.BumpRuntimeVersion("mesh")
+	}
+}
+
+// PublishPolicy 注入一份 CA/授权方签发的策略（admin API 调用，部署机下发入口）。
+// 必须本节点已部署身份（否则无法验签）；验签通过且 epoch 更新才入 LSDB，
+// 并触发立即洪泛。
+func (m *MeshManager) PublishPolicy(p *PolicyLSA) error {
+	id := identity.Current()
+	if id == nil {
+		return fmt.Errorf("identity/ 未部署，无法验证策略签名（先部署节点身份）")
+	}
+	caCert, err := identity.CACertFromPEM(id.CACertPEM)
+	if err != nil {
+		return fmt.Errorf("解析本地 CA 证书: %w", err)
+	}
+	if err := identity.VerifyPolicy(p, caCert); err != nil {
+		return fmt.Errorf("策略签名无效: %w", err)
+	}
+	if err := identity.NormalizePolicy(p); err != nil {
+		return fmt.Errorf("策略内容无效: %w", err)
+	}
+	if p.Epoch == 0 {
+		return fmt.Errorf("策略 epoch 必须为正")
+	}
+	if cur := m.topology.GetPolicy(); cur != nil && p.Epoch <= cur.Version {
+		return fmt.Errorf("策略 epoch %d 不大于当前 %d（拒绝旧策略/重放）", p.Epoch, cur.Version)
+	}
+	m.topology.mu.Lock()
+	accepted, _ := m.topology.upsertLSALocked(&NodeLSA{
+		Type:    LSATypePolicy,
+		Origin:  PolicyOrigin,
+		Version: p.Epoch,
+		Policy:  p,
+	})
+	m.topology.mu.Unlock()
+	if !accepted {
+		return fmt.Errorf("策略未被 LSDB 接受（epoch %d 不高于现有版本）", p.Epoch)
+	}
+	util.LogModuleInfo("mesh", "[MESH] authorization policy published: epoch=%d entries=%d", p.Epoch, len(p.Entries))
+	m.topology.ReconcileLSAsWithPolicy()
+	m.recomputeRoutes()
+	db.BumpRuntimeVersion("mesh")
+	m.TriggerGossip()
+	return nil
+}
+
+// CurrentPolicy 返回当前生效策略（只读副本）；无策略时返回 nil。
+func (m *MeshManager) CurrentPolicy() *PolicyLSA {
+	pl := m.topology.GetPolicy()
+	if pl == nil || pl.Policy == nil {
+		return nil
+	}
+	out := *pl.Policy
+	return &out
 }
 
 // PublishRoster 注入一份 CA 签发的名单（admin API 调用，部署机下发入口）。
@@ -3056,6 +3218,13 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 			if rl := m.topology.GetRoster(); rl != nil && rl.Roster != nil {
 				info.Rosters = append(info.Rosters, *rl.Roster)
 			}
+		case LSATypePolicy:
+			if w.Origin != PolicyOrigin {
+				continue
+			}
+			if pl := m.topology.GetPolicy(); pl != nil && pl.Policy != nil {
+				info.Policies = append(info.Policies, *pl.Policy)
+			}
 		default: // LSATypeTopology
 			if l := m.topology.GetLSA(w.Origin); l != nil {
 				info.ClaimedSubnets = append(info.ClaimedSubnets, GossipClaimedSubnet{
@@ -3079,7 +3248,7 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 	} else if len(pullOrigins) > 0 {
 		info.Certs = m.topology.CertBundle(pullOrigins)
 	}
-	if info.ClaimedSubnets == nil && info.Rosters == nil {
+	if info.ClaimedSubnets == nil && info.Rosters == nil && info.Policies == nil {
 		return
 	}
 	if data, err := json.Marshal(info); err == nil {
@@ -3296,6 +3465,10 @@ func (m *MeshManager) floodLSDB() {
 		// 名单 LSA（CA 签名白名单）随每次 gossip 洪泛：体量小、变更低频。
 		if rl := m.topology.GetRoster(); rl != nil && rl.Roster != nil {
 			info.Rosters = []RosterLSA{*rl.Roster}
+		}
+		// 授权策略与名单同属慢变信任面，随同一帧洪泛。
+		if pl := m.topology.GetPolicy(); pl != nil && pl.Policy != nil {
+			info.Policies = []PolicyLSA{*pl.Policy}
 		}
 		// UDP 腿协商字段必须经每条 gossip 路径注入（设计 §3 R1）：缺省即"停止宣告"，
 		// 会把对端 FSM 协商状态周期性强拆。
@@ -3978,6 +4151,12 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 	}
 	// Bootstrap 只带目录摘要；新对端按需拉取，旧对端由后续兼容洪泛补齐。
 	info.CertDigests = m.topology.CertDigests()
+	if rl := m.topology.GetRoster(); rl != nil && rl.Roster != nil {
+		info.Rosters = []RosterLSA{*rl.Roster}
+	}
+	if pl := m.topology.GetPolicy(); pl != nil && pl.Policy != nil {
+		info.Policies = []PolicyLSA{*pl.Policy}
+	}
 	return info
 }
 

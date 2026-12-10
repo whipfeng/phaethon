@@ -78,6 +78,72 @@ func rosterAPIissueNode(t *testing.T, caKey crypto.PrivateKey, caCert *x509.Cert
 	return certPEM, keyPEM
 }
 
+// TestIdentityPolicyAPI：授权策略注入端到端——验签入 LSDB，GET 可回读；
+// 坏签名/旧 epoch 被拒（设计 §8.1 部署机下发入口）。
+func TestIdentityPolicyAPI(t *testing.T) {
+	if err := db.Init(filepath.Join(t.TempDir(), "policy-api-test.db")); err != nil {
+		t.Fatalf("db init: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	caKey, caCert := rosterAPIgenCA(t)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caCert.Raw})
+	nodeCert, nodeKey := rosterAPIissueNode(t, caKey, caCert, "self")
+	id, err := identity.Parse(nodeCert, nodeKey, caPEM)
+	if err != nil {
+		t.Fatalf("identity.Parse: %v", err)
+	}
+	identity.SetCurrent(id)
+	t.Cleanup(func() { identity.SetCurrent(nil) })
+
+	s := NewAdminServer(nil)
+	_, meshSubnet, _ := net.ParseCIDR("100.0.0.0/16")
+	mgr := mesh.NewMeshManager("self", mesh.DeriveVIPFromSubnet(meshSubnet), nil, meshSubnet, "100.0.0.0/16", nil, nil, meshSubnet, 24)
+	s.consoleMesh = mgr
+	handler := s.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.handleIdentityPolicy(w, r)
+	}))
+
+	policy := identity.PolicyLSA{
+		Epoch:    1,
+		Signer:   "mesh-ca",
+		Entries:  []identity.PolicyEntry{{NodeID: "nodeX", Subnet: "198.51.100.0/24", Prefixes: []string{"203.0.113.0/24"}}},
+		IssuedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := identity.SignPolicy(caKey, &policy); err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+
+	body, _ := json.Marshal(policy)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/identity/policy", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST policy: status %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/identity/policy", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET policy: status %d", rec.Code)
+	}
+	var out struct {
+		Policy *identity.PolicyLSA `json:"policy"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Policy == nil || out.Policy.Epoch != 1 {
+		t.Fatalf("GET policy = %s", rec.Body.String())
+	}
+
+	bad := policy
+	bad.Epoch = 2
+	bad.Entries = append(bad.Entries, identity.PolicyEntry{NodeID: "attacker", Subnet: "192.0.2.0/24"})
+	body, _ = json.Marshal(bad)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/identity/policy", bytes.NewReader(body)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST forged policy: status %d, want 400", rec.Code)
+	}
+}
+
 // TestIdentityRosterAPI：名单注入端到端——ca-issue 语义的 JSON 进，验签入
 // LSDB，GET 可回读；坏签名/旧 epoch 被拒（设计 §8 部署机下发入口）。
 func TestIdentityRosterAPI(t *testing.T) {

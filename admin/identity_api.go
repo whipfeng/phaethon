@@ -12,6 +12,44 @@ import (
 	"phaethon/util"
 )
 
+// handleIdentityPolicy GET/POST /api/identity/policy。
+// GET 返回当前生效授权策略；POST 注入 CA/授权方签发策略（验签 + epoch 单调 + 立即洪泛）。
+func (s *AdminServer) handleIdentityPolicy(w http.ResponseWriter, r *http.Request) {
+	if s.consoleMesh == nil {
+		httpError(w, "mesh 未启用，无法处理授权策略", http.StatusServiceUnavailable)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		cur := s.consoleMesh.CurrentPolicy()
+		if cur == nil {
+			jsonResponse(w, map[string]interface{}{"policy": nil})
+			return
+		}
+		jsonResponse(w, map[string]interface{}{"policy": cur})
+	case http.MethodPost:
+		body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		if err != nil {
+			httpError(w, "读取请求体失败", http.StatusBadRequest)
+			return
+		}
+		var policy identity.PolicyLSA
+		if err := json.Unmarshal(body, &policy); err != nil {
+			httpError(w, "策略 JSON 解析失败: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := s.consoleMesh.PublishPolicy(&policy); err != nil {
+			util.LogModuleWarn("admin", "policy publish rejected: %v", err)
+			httpError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		util.LogModuleInfo("admin", "policy published: epoch=%d entries=%d", policy.Epoch, len(policy.Entries))
+		jsonResponse(w, map[string]string{"status": "ok"})
+	default:
+		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
 // handleIdentityRoster GET/POST /api/identity/roster。
 // GET 返回当前生效名单；POST 注入 CA 签发名单（验签 + epoch 单调 + 立即洪泛）。
 func (s *AdminServer) handleIdentityRoster(w http.ResponseWriter, r *http.Request) {

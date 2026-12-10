@@ -52,6 +52,8 @@ go run ./tools/ca-issue roster --ca-dir scripts/.ca --epoch $(date +%s) --out sc
 - `subnet` 必填且全网唯一；`prefixes` 精确匹配；`domains` 为后缀授权。
 - 同一 prefix/domain 可以同时授权给多个 nodeID（多 owner），无需全局唯一。
 - 空数组表示“该类不允许宣告”，不是“不限制”。
+- 显式允许任意路由：`{"nodeId":"<nodeID>","subnet":"...","allowAny":true}`
+  （与 `prefixes/domains` 互斥；需要接收方 ≥ v54，发布前先完成全网升级）。
 
 签发与发布：
 

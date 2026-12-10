@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 )
@@ -158,6 +159,57 @@ func TestPolicyAllows(t *testing.T) {
 	}
 	if (*PolicyEntry)(nil).AllowsSubnet("192.0.2.0/24") {
 		t.Fatal("nil entry must deny")
+	}
+}
+
+// TestPolicyAllowAny：显式允许任意 prefix/domain，subnet 仍精确；签名往返。
+func TestPolicyAllowAny(t *testing.T) {
+	caKey, caCert := rosterTestCA(t)
+	p := policyWith(PolicyEntry{NodeID: "qg", Subnet: "192.0.2.0/24", AllowAny: true})
+	if err := NormalizePolicy(p); err != nil {
+		t.Fatalf("normalize allowAny: %v", err)
+	}
+	e := p.Entries[0]
+	if !e.AllowsPrefix("203.0.113.0/24") || !e.AllowsPrefix("0.0.0.0/0") {
+		t.Fatal("allowAny must permit any prefix")
+	}
+	if !e.AllowsDomain("anything.example") || !e.AllowsDomain("a.b.c") {
+		t.Fatal("allowAny must permit any domain")
+	}
+	if !e.AllowsSubnet("192.0.2.9/24") || e.AllowsSubnet("198.51.100.0/24") {
+		t.Fatal("allowAny must not bypass subnet ownership")
+	}
+	if err := SignPolicy(caKey, p); err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	if err := VerifyPolicy(p, caCert); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+
+	// allowAny 必须改变 canonical 字节，否则无法与显式空 grants 区分。
+	plain := policyWith(PolicyEntry{NodeID: "qg", Subnet: "192.0.2.0/24"})
+	if bytes.Equal(CanonicalPolicyBytes(p), CanonicalPolicyBytes(plain)) {
+		t.Fatal("allowAny must affect canonical bytes")
+	}
+	if !bytes.Contains(CanonicalPolicyBytes(p), []byte("\x1fany\n")) {
+		t.Fatalf("allowAny marker missing: %q", CanonicalPolicyBytes(p))
+	}
+
+	// 与显式 grants 混用 → 拒绝。
+	bad := policyWith(PolicyEntry{NodeID: "qg", Subnet: "192.0.2.0/24", AllowAny: true, Prefixes: []string{"203.0.113.0/24"}})
+	if err := NormalizePolicy(bad); err == nil {
+		t.Fatal("allowAny + explicit grants must be rejected")
+	}
+}
+
+// TestCanonicalPolicyLegacyFormatUnchanged：不含 allowAny 的策略规范字节
+// 必须与旧版本完全一致，保证 v53 及更早节点仍能验证旧 policy。
+func TestCanonicalPolicyLegacyFormatUnchanged(t *testing.T) {
+	p := &PolicyLSA{Epoch: 1, Entries: []PolicyEntry{{NodeID: "a", Subnet: "192.0.2.0/24"}}}
+	want := []byte{0, 0, 0, 0, 0, 0, 0, 1, '\n'}
+	want = append(want, []byte("a\x1f192.0.2.0/24\x1f\x1f\n")...)
+	if got := CanonicalPolicyBytes(p); !bytes.Equal(got, want) {
+		t.Fatalf("legacy canonical changed:\n got %q\nwant %q", got, want)
 	}
 }
 

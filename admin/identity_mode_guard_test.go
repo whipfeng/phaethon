@@ -73,6 +73,27 @@ func TestMeshConfigNodeIDGuard(t *testing.T) {
 		t.Fatalf("PUT bogus identity-mode: status %d, want 400", rec.Code)
 	}
 
+	// PUT 非法 policy-mode → 400；合法 required → 持久化。
+	body, _ = json.Marshal(map[string]interface{}{
+		"policy-mode": "bogus",
+	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/config/mesh", bytes.NewReader(body)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT bogus policy-mode: status %d, want 400", rec.Code)
+	}
+	body, _ = json.Marshal(map[string]interface{}{
+		"policy-mode": "required",
+	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/config/mesh", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT policy-mode: status %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	if persisted, err := db.GetMeshConfig(); err != nil || persisted == nil || persisted.PolicyMode != config.PolicyModeRequired {
+		t.Fatalf("persisted policy-mode = %+v, err=%v", persisted, err)
+	}
+
 	// PUT 非法 e2e-mode → 400。
 	body, _ = json.Marshal(map[string]interface{}{
 		"e2e-mode": "bogus",

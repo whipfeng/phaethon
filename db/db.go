@@ -44,6 +44,7 @@ var (
 	BucketAuditLog      = []byte("audit-log")            // 审计日志
 	BucketNodeCertCache = []byte("mesh-node-cert-cache") // 已验证节点证书缓存（仅公开 DER）
 	BucketMeshRoster    = []byte("mesh-roster-cache")    // 最近一次 CA 签名 roster
+	BucketMeshPolicy    = []byte("mesh-policy-cache")    // 最近一次 CA 签名授权策略
 
 	// 版本号管理
 	BucketVersions = []byte("versions") // 统一版本号存储
@@ -101,7 +102,7 @@ func Init(dbPath string) error {
 				return fmt.Errorf("创建 bucket %s 失败: %w", string(bucket), err)
 			}
 		}
-		for _, bucket := range [][]byte{BucketFakeIP, BucketPackages, BucketSubscriptionNodes, BucketRuntimeState, BucketVersions, BucketSSH, BucketSSHKeys, BucketBatchJobs, BucketPeerTokens, BucketNodeTasks, BucketNodeTaskIdem, BucketNodeCertCache, BucketMeshRoster} {
+		for _, bucket := range [][]byte{BucketFakeIP, BucketPackages, BucketSubscriptionNodes, BucketRuntimeState, BucketVersions, BucketSSH, BucketSSHKeys, BucketBatchJobs, BucketPeerTokens, BucketNodeTasks, BucketNodeTaskIdem, BucketNodeCertCache, BucketMeshRoster, BucketMeshPolicy} {
 			if _, err := tx.CreateBucketIfNotExists(bucket); err != nil {
 				return fmt.Errorf("创建 bucket %s 失败: %w", string(bucket), err)
 			}

@@ -1,11 +1,13 @@
 package mesh
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -292,6 +294,10 @@ type GossipInfo struct {
 	// 与拓扑载荷分字段编码；旧节点忽略未知字段。
 	Rosters []RosterLSA `json:"rosters,omitempty"`
 
+	// Policies 是 type=LSATypePolicy 的授权策略 LSA 负载（CA/授权方签名，
+	// 设计 §8.1）。与 roster 同属慢变信任面，旧节点忽略未知字段。
+	Policies []PolicyLSA `json:"policies,omitempty"`
+
 	// Cert 是发送方的节点证书（DER）：随 gossip 分发，接收方经 CA 链验证 +
 	// CN/名单核对后入证书缓存，供 LSA 验签使用（设计 §7 证书自举）。
 	Cert []byte `json:"cert,omitempty"`
@@ -339,6 +345,8 @@ type NodeLSA struct {
 
 	// Roster 是 type=LSATypeRoster 的负载：CA 签发的 nodeID→指纹名单。
 	Roster *RosterLSA
+	// Policy 是 type=LSATypePolicy 的负载：CA/授权方签发的 nodeID→可宣告集合。
+	Policy *PolicyLSA
 
 	// Sig 是 type=LSATypeTopology 的原始作者签名（设计 §7）：origin 节点私钥
 	// 对 CanonicalTopologyLSA 的 ECDSA 签名；转发者原样搬运。
@@ -366,10 +374,15 @@ type NodeLSA struct {
 const (
 	LSATypeTopology uint8 = 0x01 // 拓扑通告：origin 节点私钥签名（S6），TTL 老化
 	LSATypeRoster   uint8 = 0x02 // CA 名单：离线 CA 签名，无 TTL（显式吊销 + epoch）
+	LSATypePolicy   uint8 = 0x03 // 授权策略：CA/授权方签名，无 TTL（epoch 单调）
 )
 
 // RosterOrigin 名单 LSA 的固定 origin：全网唯一信任锚（离线 CA）。
 const RosterOrigin = "mesh-ca"
+
+// PolicyOrigin 策略 LSA 的固定 origin。当前与名单共用离线 CA 信任锚；
+// 将来若引入在线授权方，只需换 signer/origin，不影响 LSA 管线。
+const PolicyOrigin = "mesh-ca"
 
 // lsaKey 是 LSDB 的存储键：(类型, origin)。同一 origin 的拓扑与名单互不覆盖。
 type lsaKey struct {
@@ -396,6 +409,8 @@ func lsaAges(typ uint8) bool {
 type (
 	RosterEntry = identity.RosterEntry
 	RosterLSA   = identity.RosterLSA
+	PolicyEntry = identity.PolicyEntry
+	PolicyLSA   = identity.PolicyLSA
 )
 
 // Topology tracks mesh peers and the flooded link-state database.
@@ -421,6 +436,11 @@ type Topology struct {
 	// identityRequired：required 模式（设计 §10 步三）——无签名/无法验签的
 	// 拓扑 LSA 一律拒绝，不再有 optional 的"接受+标记"通道。
 	identityRequired bool
+	// policyRequired：required 时，策略文档缺失或节点无授权条目 → 拓扑 LSA
+	// 拒绝。optional 时仍按“有策略就执行、无条目则不放行任何路由”收敛。
+	policyRequired bool
+	// policyWarned 记录已告警过的策略丢弃来源/类型，避免 15s 周期刷屏。
+	policyWarned map[string]bool
 	// sigCache 验签结果缓存（gossip v2 G4）：键 = origin|version|签名指纹——
 	// 同一 LSA 每 15s/60s 被重复收到，避免逐次 ECDSA 验签。签名变 → 键变。
 	sigCache map[string]bool
@@ -437,35 +457,102 @@ func NewTopology(selfID string) *Topology {
 		lsaFloor:         make(map[lsaKey]uint64),
 		certTable:        make(map[string]*x509.Certificate),
 		unverifiedWarned: make(map[string]bool),
+		policyWarned:     make(map[string]bool),
 		sigCache:         make(map[string]bool),
 		certParseCache:   make(map[string]*x509.Certificate),
 		certRequested:    make(map[string]certRequestState),
 		selfID:           selfID,
 	}
 	t.loadPersistedRosterLocked()
+	t.loadPersistedPolicyLocked()
 	t.loadPersistedCertsLocked()
 	return t
 }
 
+// loadPersistedRosterLocked 从 DB 与 identity/roster.json 两个来源恢复名单，
+// 取 epoch 更高的有效副本。后者是新节点首启（DB 为空）时 fail-closed 入网
+// 所需的引导文件；已有 DB 的节点不依赖它。
 func (t *Topology) loadPersistedRosterLocked() {
-	if !db.IsInitialized() || identity.Current() == nil {
-		return
-	}
-	raw, err := db.GetMeshRoster()
-	if err != nil || len(raw) == 0 {
-		return
-	}
-	var r RosterLSA
-	if err := json.Unmarshal(raw, &r); err != nil {
-		return
-	}
 	id := identity.Current()
+	if id == nil {
+		return
+	}
 	caCert, err := identity.CACertFromPEM(id.CACertPEM)
-	if err != nil || identity.VerifyRoster(&r, caCert) != nil || r.Epoch == 0 {
+	if err != nil {
+		return
+	}
+	var best *RosterLSA
+	if db.IsInitialized() {
+		if raw, err := db.GetMeshRoster(); err == nil && len(raw) > 0 {
+			var r RosterLSA
+			if json.Unmarshal(raw, &r) == nil && r.Epoch > 0 &&
+				identity.VerifyRoster(&r, caCert) == nil && len(r.Entries) > 0 {
+				best = &r
+			}
+		}
+	}
+	if id.Dir != "" {
+		if r, err := identity.LoadRosterFile(id.Dir, caCert); err == nil {
+			if best == nil || r.Epoch > best.Epoch {
+				best = r
+			}
+		} else if !os.IsNotExist(err) {
+			util.LogModuleWarn("mesh", "identity/roster.json ignored: %v", err)
+		}
+	}
+	if best == nil {
 		return
 	}
 	t.lsaTable[lsaKey{typ: LSATypeRoster, origin: RosterOrigin}] = &NodeLSA{
-		Type: LSATypeRoster, Origin: RosterOrigin, Version: r.Epoch, Roster: &r,
+		Type: LSATypeRoster, Origin: RosterOrigin, Version: best.Epoch, Roster: best,
+	}
+	if db.IsInitialized() {
+		if raw, err := json.Marshal(best); err == nil {
+			_ = db.PutMeshRoster(raw)
+		}
+	}
+}
+
+// loadPersistedPolicyLocked 同 roster：DB 与 identity/policy.json 取更高 epoch。
+func (t *Topology) loadPersistedPolicyLocked() {
+	id := identity.Current()
+	if id == nil {
+		return
+	}
+	caCert, err := identity.CACertFromPEM(id.CACertPEM)
+	if err != nil {
+		return
+	}
+	var best *PolicyLSA
+	if db.IsInitialized() {
+		if raw, err := db.GetMeshPolicy(); err == nil && len(raw) > 0 {
+			var p PolicyLSA
+			if json.Unmarshal(raw, &p) == nil && p.Epoch > 0 &&
+				identity.VerifyPolicy(&p, caCert) == nil &&
+				identity.NormalizePolicy(&p) == nil && len(p.Entries) > 0 {
+				best = &p
+			}
+		}
+	}
+	if id.Dir != "" {
+		if p, err := identity.LoadPolicyFile(id.Dir, caCert); err == nil {
+			if best == nil || p.Epoch > best.Epoch {
+				best = p
+			}
+		} else if !os.IsNotExist(err) {
+			util.LogModuleWarn("mesh", "identity/policy.json ignored: %v", err)
+		}
+	}
+	if best == nil {
+		return
+	}
+	t.lsaTable[lsaKey{typ: LSATypePolicy, origin: PolicyOrigin}] = &NodeLSA{
+		Type: LSATypePolicy, Origin: PolicyOrigin, Version: best.Epoch, Policy: best,
+	}
+	if db.IsInitialized() {
+		if raw, err := json.Marshal(best); err == nil {
+			_ = db.PutMeshPolicy(raw)
+		}
 	}
 }
 
@@ -948,6 +1035,107 @@ func (t *Topology) GetRoster() *NodeLSA {
 	return t.lsaTable[lsaKey{typ: LSATypeRoster, origin: RosterOrigin}]
 }
 
+// GetPolicy returns the current authorization-policy LSA, or nil when unknown.
+func (t *Topology) GetPolicy() *NodeLSA {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.lsaTable[lsaKey{typ: LSATypePolicy, origin: PolicyOrigin}]
+}
+
+// PolicyFor returns the authorization entry for nodeID plus whether a policy
+// document exists at all. The entry is a deep copy so callers can filter
+// outside the topology lock. (nil, true) means the policy exists but this node
+// has no authorization entry: deny-by-default for advertised routes/domains.
+func (t *Topology) PolicyFor(nodeID string) (*PolicyEntry, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	pl := t.lsaTable[lsaKey{typ: LSATypePolicy, origin: PolicyOrigin}]
+	if pl == nil || pl.Policy == nil {
+		return nil, false
+	}
+	return pl.Policy.EntryFor(nodeID).Clone(), true
+}
+
+// SetPolicyRequired toggles fail-closed policy enforcement.
+func (t *Topology) SetPolicyRequired(required bool) {
+	t.mu.Lock()
+	t.policyRequired = required
+	t.mu.Unlock()
+}
+
+// PolicyRequired reports whether policy enforcement is fail-closed.
+func (t *Topology) PolicyRequired() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.policyRequired
+}
+
+// policyWarnOnce logs once per (origin, kind) so a persistently unauthorized
+// advertisement does not flood the 15s refresh cycle.
+func (t *Topology) policyWarnOnce(origin, kind, format string, args ...interface{}) {
+	key := origin + "|" + kind
+	t.mu.Lock()
+	if t.policyWarned[key] {
+		t.mu.Unlock()
+		return
+	}
+	t.policyWarned[key] = true
+	t.mu.Unlock()
+	util.LogModuleWarn("mesh", format, args...)
+}
+
+// ReconcileLSAsWithPolicy 在策略更新或切换到 required 后清理不再被授权的
+// 拓扑 LSA（subnet 不符；required 下无条目）。prefix/domain 的裁剪由路由
+// 计算期完成，这里只处理“整条 LSA 不应再被信任”的情况。
+func (t *Topology) ReconcileLSAsWithPolicy() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	changed := false
+	for key, l := range t.lsaTable {
+		typ := key.typ
+		if typ == 0 {
+			typ = LSATypeTopology
+		}
+		if typ != LSATypeTopology || l == nil {
+			continue
+		}
+		if err := t.checkPolicyLocked(l.Origin, l.Subnet); err != nil {
+			if l.Version > t.lsaFloor[key] {
+				t.lsaFloor[key] = l.Version
+			}
+			delete(t.lsaTable, key)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// checkPolicyLocked 是入库期的硬校验：策略文档在场时，节点必须有授权条目
+// （required），且声明的 subnet 必须与授权精确一致。prefix/domain 的逐条
+// 过滤发生在路由计算期——保持 LSA 原样，避免破坏 v3 的 wire/blob 相等约束。
+func (t *Topology) checkPolicyLocked(nodeID, subnet string) error {
+	pl := t.lsaTable[lsaKey{typ: LSATypePolicy, origin: PolicyOrigin}]
+	if pl == nil || pl.Policy == nil {
+		if t.policyRequired {
+			return fmt.Errorf("策略缺失（policy-mode=required），拒绝 %s 的拓扑 LSA", nodeID)
+		}
+		return nil
+	}
+	entry := pl.Policy.EntryFor(nodeID)
+	if entry == nil {
+		if t.policyRequired {
+			return fmt.Errorf("节点 %s 不在授权策略（epoch %d）", nodeID, pl.Policy.Epoch)
+		}
+		// optional：保留拓扑可见性，但路由计算期不会放行任何 prefix/domain。
+		return nil
+	}
+	if !entry.AllowsSubnet(subnet) {
+		return fmt.Errorf("节点 %s 宣告 subnet %q 与授权 %q 不符（policy epoch %d）",
+			nodeID, subnet, entry.Subnet, pl.Policy.Epoch)
+	}
+	return nil
+}
+
 // SubnetForNode returns the subnet an origin advertised, or nil when unknown.
 func (t *Topology) SubnetForNode(nodeID string) *net.IPNet {
 	if nodeID == "" {
@@ -991,6 +1179,11 @@ func (t *Topology) upsertLSALocked(adv *NodeLSA) (accepted, contentChanged bool)
 			_ = db.PutMeshRoster(raw)
 		}
 	}
+	if adv.Type == LSATypePolicy && adv.Policy != nil && db.IsInitialized() {
+		if raw, err := json.Marshal(adv.Policy); err == nil {
+			_ = db.PutMeshPolicy(raw)
+		}
+	}
 	return true, changed
 }
 
@@ -1014,6 +1207,11 @@ func lsaContentEqual(a, b *NodeLSA) bool {
 		if !compareGossipNeighbors(a.Neighbors[i], b.Neighbors[i]) {
 			return false
 		}
+	}
+	if a.Type == LSATypePolicy || b.Type == LSATypePolicy {
+		aj, _ := json.Marshal(a.Policy)
+		bj, _ := json.Marshal(b.Policy)
+		return bytes.Equal(aj, bj)
 	}
 	return true
 }
@@ -1364,6 +1562,16 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 		} else if verified {
 			routes = append([]string(nil), cs.Routes...)
 			domains = append([]string(nil), cs.Domains...)
+		}
+		// 授权面硬校验：策略在场时 subnet 必须精确匹配；required 下无条目直接
+		// 拒绝。prefix/domain 的逐条过滤在 recomputeRoutes 做（保持 LSA 原样）。
+		if err := t.checkPolicyLocked(cs.NodeID, cs.Subnet); err != nil {
+			key := cs.NodeID + "|lsa"
+			if !t.policyWarned[key] {
+				t.policyWarned[key] = true
+				util.LogModuleWarn("mesh", "LSA from %s rejected by policy: %v", cs.NodeID, err)
+			}
+			continue
 		}
 		adv := &NodeLSA{
 			Type:       LSATypeTopology,

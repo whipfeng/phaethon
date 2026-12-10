@@ -1584,6 +1584,7 @@ func (s *AdminServer) registerRoutes(mux *http.ServeMux) {
 
 	// 节点身份名单注入（CA 签发白名单的部署机下发入口，设计 §8）。
 	mux.HandleFunc("/api/identity/roster", s.handleIdentityRoster)
+	mux.HandleFunc("/api/identity/policy", s.handleIdentityPolicy)
 
 	// Debug endpoints: pprof profiles and on-demand stall dump. These sit on the
 	// same mux, so the existing auth middleware applies. They are additionally
@@ -2207,6 +2208,13 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 			}
 			meshCfg.IdentityMode = mode
 		}
+		if mode, ok := updates["policy-mode"].(string); ok && mode != "" {
+			if mode != config.PolicyModeOptional && mode != config.PolicyModeRequired {
+				httpError(w, "policy-mode 仅支持 optional|required", http.StatusBadRequest)
+				return
+			}
+			meshCfg.PolicyMode = mode
+		}
 		if mode, ok := updates["p2p-identity-mode"].(string); ok && mode != "" {
 			if mode != config.IdentityModeOptional && mode != config.IdentityModeRequired {
 				httpError(w, "p2p-identity-mode 仅支持 optional|required", http.StatusBadRequest)
@@ -2305,6 +2313,7 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 		// 身份模式热生效（设计 §10）：required↔optional 切换立即作用于 LSA 门控。
 		if mesh.GlobalMeshManager != nil {
 			mesh.GlobalMeshManager.SetIdentityRequired(meshCfg.GetIdentityMode() == config.IdentityModeRequired)
+			mesh.GlobalMeshManager.SetPolicyRequired(meshCfg.GetPolicyMode() == config.PolicyModeRequired)
 		}
 		config.SetP2PIdentityOptionalDefault(meshCfg.GetP2PIdentityOptionalDefault())
 

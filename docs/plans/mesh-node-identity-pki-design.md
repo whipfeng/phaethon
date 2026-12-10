@@ -214,6 +214,64 @@ sig = Sign(typeSigner(type), type ‖ nodeID ‖ version/epoch ‖ seq ‖ Hash(
 - 吊销 = 从名单删除；怀疑失陷 → 部署机一条 API → gossip 收敛 → 全网拒收；
 - 恢复 = 新密钥重签 + 加回名单，nodeID 身份不变。
 
+### 8.1 授权策略（node policy，2026-12-10）
+
+三平面分工，避免把授权塞进证书或名单：
+
+| 平面 | 回答的问题 | 载体 | 变更频率 |
+|---|---|---|---|
+| 证书 | 你是谁 | `identity/node.crt`（CN=nodeID） | 年 |
+| roster | 你能不能入网 | `RosterLSA`（nodeID→指纹） | 入网/吊销 |
+| policy | 入网后能宣告什么 | `PolicyLSA`（nodeID→subnet/prefixes/domains） | 授权变更 |
+
+**数据结构**（`identity/policy.go`）：
+
+```json
+{
+  "epoch": 1710000000,
+  "signer": "mesh-ca",
+  "entries": [
+    {"nodeId": "qg", "subnet": "192.0.2.0/24",
+     "prefixes": ["10.0.0.0/8"], "domains": ["svc.phn"]}
+  ],
+  "issuedAt": "...", "caSig": "..."
+}
+```
+
+**语义**：
+
+- `subnet` 必须与节点拓扑 LSA 精确一致，且在 entries 内唯一（地址归属无歧义）；
+- `prefixes` 精确匹配 origin 宣告的前缀；`domains` 为后缀授权（声明值等于或属于授权后缀）；
+- 空 `prefixes`/`domains` 表示“该类不允许宣告”，不是“不限制”；
+- **多 owner 合法**：同一 prefix/domain 可出现在多个 entries；不做全局唯一性检查，
+  多归属由 CA 显式逐节点授权，最小权限；
+- `LSA ⊆ policy` 子集校验；不在 policy 的 prefix/domain 在路由计算期丢弃并告警。
+
+**分发与校验**：
+
+- 与 roster 同一套管线：CA 签名、epoch 单调、DB 持久化、gossip 洪泛/摘要对账/pull、
+  admin `GET|POST /api/identity/policy`；
+- 入库硬校验：策略在场时 subnet 不符 → 拒绝 LSA；`policy-mode=required` 时
+  策略缺失或节点无条目 → 拒绝 LSA；
+- prefix/domain 过滤放在路由计算期（不修改 LSA 原文），保持 v3 的 wire/blob
+  相等约束，多跳转发仍可原样验签；
+- `policy-mode=optional`（缺省）：有策略就执行；无条目节点保留拓扑可见性但不放行路由；
+- `policy-mode=required`：fail-closed，热生效。
+
+**入网顺序**（与 roster 相同，名单/策略先行）：
+
+1. CA 签发新 epoch roster（含新节点）；
+2. CA 签发新 epoch policy（含新节点条目）；
+3. 先把 roster + policy 推给现有集群（admin API），等 epoch 收敛；
+4. 再给新节点放置 onboarding bundle：`identity/{node.key,node.crt,ca.crt}`（必备）
+   + `identity/{roster.json,policy.json}`（DB 为空的首启必需）；
+5. 最后启动新节点。
+
+启动期信任面恢复顺序：DB 持久化副本优先，其次 `identity/roster.json|policy.json`；
+两者都取 epoch 更高的有效副本。这样 required 模式的新节点首启就有本地白名单，
+不会出现“拒绝所有对端 → 无法建立会话 → 拿不到 gossip roster”的死锁。
+已有 DB 的节点不依赖引导文件。
+
 ## 9. 控制面通道加固（D6）
 
 - `consoleTransport` 删除明文回退与 schemeCache，只走 TLS；

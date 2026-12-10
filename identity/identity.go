@@ -38,6 +38,9 @@ type Identity struct {
 	CertPEM   []byte
 	KeyPEM    []byte
 	CACertPEM []byte
+	// Dir 是加载时的 identity/ 目录；用于同目录下的 roster.json/policy.json
+	// 引导文件（首启且 DB 为空时 fail-closed 入网所需）。Parse 构造时为空。
+	Dir string
 
 	// Certificate 可直接用作 admin TLS 服务端证书（serverAuth）与
 	// 节点间 mTLS 客户端证书（clientAuth）。
@@ -81,7 +84,12 @@ func Load(dir string) (*Identity, error) {
 		}
 		return nil, fmt.Errorf("%w: read ca.crt: %v", ErrInvalid, err)
 	}
-	return Parse(certPEM, keyPEM, caPEM)
+	id, err := Parse(certPEM, keyPEM, caPEM)
+	if err != nil {
+		return nil, err
+	}
+	id.Dir = dir
+	return id, nil
 }
 
 // Parse 校验三段 PEM 并组装 Identity（ca-issue/测试/导入校验共用）。

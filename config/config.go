@@ -1664,6 +1664,7 @@ type MeshConfig struct {
 	// 回落与首次向导保留；身份部署后运行时忽略残留值并告警，改名走换证流程。
 	NodeID               string                   `yaml:"node-id,omitempty" json:"node-id,omitempty"`
 	IdentityMode         string                   `yaml:"identity-mode,omitempty" json:"identity-mode,omitempty"`                   // optional（缺省）| required
+	PolicyMode           string                   `yaml:"policy-mode,omitempty" json:"policy-mode,omitempty"`                       // 授权策略：optional（缺省）| required
 	P2PIdentityMode      string                   `yaml:"p2p-identity-mode,omitempty" json:"p2p-identity-mode,omitempty"`           // 链路 mTLS 节点级基线：optional（迁移期缺省）| required
 	E2EMode              string                   `yaml:"e2e-mode,omitempty" json:"e2e-mode,omitempty"`                             // E2E 数据面：off（缺省）| optional | required
 	GossipInterval       int                      `yaml:"gossip-interval,omitempty" json:"gossip-interval,omitempty"`               // LSDB 兜底全量周期秒（缺省 60）；LSA TTL=3×
@@ -1693,6 +1694,21 @@ func (m *MeshConfig) GetIdentityMode() string {
 		return IdentityModeRequired
 	}
 	return IdentityModeOptional
+}
+
+// 授权策略模式（设计 §8.1 三平面）：optional 下“有策略就执行、无条目不放行
+// 路由”；required 下策略缺失/无条目直接拒绝拓扑 LSA。
+const (
+	PolicyModeOptional = IdentityModeOptional
+	PolicyModeRequired = IdentityModeRequired
+)
+
+// GetPolicyMode 归一化授权策略模式；未知值按 optional 处理。
+func (m *MeshConfig) GetPolicyMode() string {
+	if m != nil && strings.EqualFold(m.PolicyMode, PolicyModeRequired) {
+		return PolicyModeRequired
+	}
+	return PolicyModeOptional
 }
 
 // GetP2PIdentityMode 归一化 P2P 链路认证的节点级基线。

@@ -268,6 +268,8 @@ gossip/握手新增身份能力位（延续意愿位先例）。三步：
   required 只认 v3 并删除 v2。
 - 字段新增规则：进 `signedV3` 的字段属于签名 schema；新增选路字段必须 bump
   format/双签迁移；纯展示/中继字段放父字段外，避免改变签名体。
+- 新节点验签顺序：**v3 优先**；仅当 v3 缺失或验签失败（旧 origin、旧 relay 丢字段）时回退 v2，不再同时验 v2。`SetIdentityRequired`/证书晚到重验签同样识别 `V3Verified`。
+- `/api/mesh` 新增 `signatureCoverage`（`v3/v2Only/v1Only/unverified/total/v3Percent`）。`v3Percent=100` 且稳定一个刷新周期后，下一版 required 只认 v3 并删除 v2。
 
 ## 11. CN=all 万能证书边界（D5 补充）
 

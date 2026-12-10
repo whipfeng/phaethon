@@ -1649,6 +1649,7 @@ func (m *MeshManager) GetStatus() map[string]interface{} {
 		"subnet":             m.subnetStr,
 		"domainSuffixes":     domainSuffixes,
 		"advertise":          advertise,
+		"signatureCoverage":  m.topology.SignatureCoverage(),
 		"routeCount":         routeCount,
 		"uturnCount":         atomic.LoadUint64(&m.uturnCount),
 		"uturnDropCount":     atomic.LoadUint64(&m.uturnDropCount),

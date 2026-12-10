@@ -53,6 +53,9 @@ type HandshakeConfig struct {
 	// NewAEAD overrides the cipher factory (mainly for tests). nil uses the
 	// built-in AES-GCM / ChaCha20-Poly1305 implementations.
 	NewAEAD func(alg uint8, key []byte) (cipher.AEAD, error)
+	// Recover asks the passive side to replay its recent small packets after
+	// this handshake (set by the side that detected an unknown session).
+	Recover bool
 }
 
 // Session is an authenticated, per-direction AEAD channel between two nodes.
@@ -63,6 +66,9 @@ type Session struct {
 	PeerFingerprint string
 	AEADAlg         uint8
 	Caps            Negotiated
+	// PeerRecovered is set when the peer asked us to replay our recent small
+	// packets after this handshake (it detected an unknown session).
+	PeerRecovered bool
 
 	sendAEAD cipher.AEAD
 	recvAEAD cipher.AEAD
@@ -73,14 +79,17 @@ type Session struct {
 }
 
 func (c *HandshakeConfig) localCapabilities() Capabilities {
+	var caps Capabilities
 	if c.Caps != nil {
-		return c.Caps.normalize()
+		caps = c.Caps.normalize()
+	} else {
+		caps = DefaultCapabilities()
+		if len(c.AEADs) > 0 {
+			caps.AEADs = c.AEADs
+		}
 	}
-	d := DefaultCapabilities()
-	if len(c.AEADs) > 0 {
-		d.AEADs = c.AEADs
-	}
-	return d.normalize()
+	caps.Recover = c.Recover
+	return caps
 }
 
 func newAEADFor(alg uint8, key []byte) (cipher.AEAD, error) {
@@ -239,6 +248,7 @@ func handshake(conn net.Conn, cfg HandshakeConfig, client bool) (*Session, error
 		PeerFingerprint: fp,
 		AEADAlg:         neg.AEAD,
 		Caps:            neg,
+		PeerRecovered:   peerCaps.Recover,
 		sendAEAD:        sendAEAD,
 		recvAEAD:        recvAEAD,
 	}

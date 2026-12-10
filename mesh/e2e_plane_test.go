@@ -189,6 +189,40 @@ func TestSealE2EQueuesWithoutSession(t *testing.T) {
 	}
 }
 
+func TestRecoverFlagOneShot(t *testing.T) {
+	m := &MeshManager{}
+	m.markRecovering("peerX")
+	if !m.takeRecovering("peerX") {
+		t.Fatal("first take must see the recovery flag")
+	}
+	if m.takeRecovering("peerX") {
+		t.Fatal("recovery flag must be consumed once")
+	}
+}
+
+func TestRecordRecentBounds(t *testing.T) {
+	m := &MeshManager{}
+	eip := tcpip.AddrFrom4Slice(net.IPv4(100, 79, 0, 4).To4())
+	small := make([]byte, 60)
+	for i := 0; i < e2eRecentMax+4; i++ {
+		m.recordRecent("peerX", eip, small, 0, 1)
+	}
+	m.e2eRecentMu.Lock()
+	n := len(m.e2eRecent["peerX"])
+	m.e2eRecentMu.Unlock()
+	if n != e2eRecentMax {
+		t.Fatalf("recent ring len=%d want %d", n, e2eRecentMax)
+	}
+
+	m.recordRecent("peerX", eip, make([]byte, e2eRecentMaxBytes+1), 0, 1)
+	m.e2eRecentMu.Lock()
+	n = len(m.e2eRecent["peerX"])
+	m.e2eRecentMu.Unlock()
+	if n != e2eRecentMax {
+		t.Fatalf("oversize packet must not enter the ring: len=%d", n)
+	}
+}
+
 // An unknown session index means the peer restarted and lost its keys. The
 // receiver drops its dead cached sessions for that peer and re-initiates the
 // handshake (bidirectional sessions make one side's handshake repair both

@@ -35,6 +35,24 @@ type queuedE2EPacket struct {
 	at         time.Time
 }
 
+// Recent small packets kept for replay after a recovery handshake. The first
+// packet after a peer restart (DNS query, TCP SYN) is usually small; replaying
+// it under the new session avoids the one-packet cold-start loss without
+// re-sending bulk data.
+const (
+	e2eRecentMax      = 8
+	e2eRecentTTL      = 2 * time.Second
+	e2eRecentMaxBytes = 512
+)
+
+type recentE2EPacket struct {
+	egressEIP    tcpip.Address
+	inner        []byte
+	maxPayload   uint32
+	sessionIndex uint32
+	at           time.Time
+}
+
 // E2EEnabled reports whether the E2E data plane is active on this node.
 func (m *MeshManager) E2EEnabled() bool { return m != nil && m.e2eEnabled.Load() }
 
@@ -90,6 +108,7 @@ func (m *MeshManager) EnableE2E(required bool) error {
 				Certificate:  cur.Certificate,
 				RootCAs:      cur.CACertPool,
 				ExpectedPeer: peer,
+				Recover:      m.takeRecovering(peer),
 				VerifyPeer: func(cn, fp string) bool {
 					return m.AuthorizePeerIdentity(cn, fp)
 				},
@@ -187,6 +206,9 @@ func (m *MeshManager) ServeE2EConn(conn net.Conn, srcAddr string, srcPort int, d
 		return
 	}
 	m.e2eStore.Put(sess)
+	if sess.PeerRecovered {
+		m.replayRecent(sess.PeerNodeID, sess)
+	}
 	_ = conn.Close()
 	util.LogModuleInfo("e2e", "[E2E] session accepted peer=%s index=%d", sess.PeerNodeID, sess.SessionIndex)
 }
@@ -281,7 +303,11 @@ func (m *MeshManager) sealE2E(egressEIP tcpip.Address, inner []byte, maxPayload 
 		m.e2eSealFallback.Add(1)
 		return nil, false, false
 	}
-	return m.sealWithSession(sess, inner, maxPayload)
+	parts, sealed, drop := m.sealWithSession(sess, inner, maxPayload)
+	if sealed && !drop {
+		m.recordRecent(peer, egressEIP, inner, maxPayload, sess.SessionIndex)
+	}
+	return parts, sealed, drop
 }
 
 // sealWithSession seals one inner packet with an established session. It is
@@ -395,9 +421,80 @@ func (m *MeshManager) flushE2EQueue(peer string) {
 				util.LogModuleWarn("e2e", "[E2E] flush to %s failed: %v", peer, err)
 			} else {
 				m.e2eQueueFlushed.Add(1)
+				m.recordRecent(peer, p.egressEIP, p.inner, p.maxPayload, sess.SessionIndex)
 			}
 		}
 	}
+}
+
+func (m *MeshManager) recordRecent(peer string, egressEIP tcpip.Address, inner []byte, maxPayload uint32, sessionIndex uint32) {
+	if len(inner) == 0 || len(inner) > e2eRecentMaxBytes {
+		return
+	}
+	cp := append([]byte(nil), inner...)
+	m.e2eRecentMu.Lock()
+	if m.e2eRecent == nil {
+		m.e2eRecent = make(map[string][]recentE2EPacket)
+	}
+	q := append(m.e2eRecent[peer], recentE2EPacket{
+		egressEIP:    egressEIP,
+		inner:        cp,
+		maxPayload:   maxPayload,
+		sessionIndex: sessionIndex,
+		at:           time.Now(),
+	})
+	if len(q) > e2eRecentMax {
+		q = q[len(q)-e2eRecentMax:]
+	}
+	m.e2eRecent[peer] = q
+	m.e2eRecentMu.Unlock()
+}
+
+// replayRecent re-sends the peer's recent small packets after a recovery
+// handshake. The initiator's packets were sealed with the session the peer
+// lost, so they were dropped; re-sealing them under the new session closes the
+// one-packet cold-start window. Only <=512B packets are kept to avoid
+// duplicating bulk data on a normal restart.
+func (m *MeshManager) replayRecent(peer string, sess *e2e.Session) {
+	m.e2eRecentMu.Lock()
+	list := m.e2eRecent[peer]
+	delete(m.e2eRecent, peer)
+	m.e2eRecentMu.Unlock()
+	if len(list) == 0 || m.netstack == nil {
+		return
+	}
+	for _, p := range list {
+		if p.sessionIndex == sess.SessionIndex || time.Since(p.at) > e2eRecentTTL {
+			continue
+		}
+		parts, sealed, drop := m.sealWithSession(sess, p.inner, p.maxPayload)
+		if drop || !sealed || len(parts) == 0 {
+			continue
+		}
+		if err := m.netstack.WriteE2EOuter(p.egressEIP, parts); err == nil {
+			m.e2eReplayed.Add(1)
+		}
+	}
+}
+
+func (m *MeshManager) markRecovering(peer string) {
+	m.e2eRecoverMu.Lock()
+	if m.e2eRecovering == nil {
+		m.e2eRecovering = make(map[string]time.Time)
+	}
+	m.e2eRecovering[peer] = time.Now()
+	m.e2eRecoverMu.Unlock()
+}
+
+func (m *MeshManager) takeRecovering(peer string) bool {
+	m.e2eRecoverMu.Lock()
+	defer m.e2eRecoverMu.Unlock()
+	at, ok := m.e2eRecovering[peer]
+	if !ok {
+		return false
+	}
+	delete(m.e2eRecovering, peer)
+	return time.Since(at) < 10*time.Second
 }
 
 // keepalivePeers keeps established sessions warm and detects peer restarts:
@@ -550,6 +647,7 @@ func (m *MeshManager) recoverUnknownSession(peer string, index uint32) {
 	}
 	m.e2eMgr.Close(peer)
 	util.LogModuleInfo("e2e", "[E2E] unknown session %d from %s; dropped cached sessions, re-handshaking", index, peer)
+	m.markRecovering(peer)
 	m.e2eMgr.Ensure(peer)
 }
 

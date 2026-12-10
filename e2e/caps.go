@@ -33,6 +33,12 @@ type Capabilities struct {
 	AEADs      []uint8 `json:"aeads"`
 	Flags      uint32  `json:"flags"`
 	MaxPayload uint32  `json:"max,omitempty"` // 0 = no local limit
+	// Recover asks the passive side to replay its recent small packets after
+	// this handshake. The initiator sets it after receiving a sealed packet with
+	// an unknown session (the peer restarted and lost its keys), so packets it
+	// sent just before the handshake are not lost. Not negotiated: it is a
+	// one-shot request carried inside the authenticated TLS channel.
+	Recover bool `json:"rec,omitempty"`
 }
 
 // Negotiated is the agreed subset used by both sides.

@@ -1,6 +1,8 @@
 package mesh
 
 import (
+	"bytes"
+	"encoding/json"
 	"testing"
 
 	"phaethon/identity"
@@ -12,6 +14,8 @@ func cloneClaim(c GossipClaimedSubnet) GossipClaimedSubnet {
 	out.Domains = append([]string(nil), c.Domains...)
 	out.Sig = append([]byte(nil), c.Sig...)
 	out.SigV2 = append([]byte(nil), c.SigV2...)
+	out.SignedV3 = append(json.RawMessage(nil), c.SignedV3...)
+	out.SigV3 = append([]byte(nil), c.SigV3...)
 	out.Neighbors = make([]GossipNeighbor, len(c.Neighbors))
 	for i, n := range c.Neighbors {
 		out.Neighbors[i] = n
@@ -141,6 +145,78 @@ func TestDualSignCostTamperOnlyBreaksV2(t *testing.T) {
 	}
 	if err := VerifyTopologyLSAV2(&tampered, id.Leaf); err == nil {
 		t.Fatal("v2 must reject Cost tampering")
+	}
+}
+
+func TestDualSignV3SignedParent(t *testing.T) {
+	caKey, caDER, _, caPool := testCA(t)
+	id := newTestIdentity(t, "nodeX", caKey, caDER, caPool)
+	claim := GossipClaimedSubnet{
+		NodeID:  "nodeX",
+		Version: 3,
+		Subnet:  "203.0.113.0/16",
+		Routes:  []string{"10.0.0.0/8"},
+		Neighbors: []GossipNeighbor{{
+			NodeID: "peer",
+			Links:  []GossipLink{{LocalSeq: 1, RemoteSeq: 2, Cost: 20, LegMTU: 1280}},
+		}},
+	}
+	if err := SignTopologyLSAV2(id.Certificate.PrivateKey, &claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := SignTopologyLSAV3(id.Certificate.PrivateKey, &claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyTopologyLSAV2(&claim, id.Leaf); err != nil {
+		t.Fatalf("v2 dual-sign verify: %v", err)
+	}
+	body, err := VerifyTopologyLSAV3(&claim, id.Leaf)
+	if err != nil {
+		t.Fatalf("v3 verify: %v", err)
+	}
+	if body.Format != "lsatop3" || body.Origin != "nodeX" || len(body.Neighbors) != 1 {
+		t.Fatalf("v3 signed parent = %+v", body)
+	}
+
+	// Cost/LegMTU are inside the signed parent: wire tampering must fail.
+	tampered := cloneClaim(claim)
+	tampered.Neighbors[0].Links[0].LegMTU = 1400
+	if _, err := VerifyTopologyLSAV3(&tampered, id.Leaf); err == nil {
+		t.Fatal("v3 must reject wire LegMTU tampering")
+	}
+
+	// The blob itself is signed.
+	bad := cloneClaim(claim)
+	bad.SignedV3[0] ^= 0xff
+	if _, err := VerifyTopologyLSAV3(&bad, id.Leaf); err == nil {
+		t.Fatal("v3 must reject Signed parent tampering")
+	}
+
+	// The outer wire fields must match the signed parent.
+	wireBad := cloneClaim(claim)
+	wireBad.Routes = []string{"192.0.2.0/24"}
+	if _, err := VerifyTopologyLSAV3(&wireBad, id.Leaf); err == nil {
+		t.Fatal("v3 must reject wire/blob routing mismatch")
+	}
+}
+
+func TestGossipClaimV3JSONRoundTrip(t *testing.T) {
+	claim := GossipClaimedSubnet{
+		NodeID:   "A",
+		Version:  1,
+		SignedV3: json.RawMessage(`{"format":"lsatop3"}`),
+		SigV3:    []byte{1, 2, 3},
+	}
+	b, err := json.Marshal(claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out GossipClaimedSubnet
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out.SignedV3, claim.SignedV3) || !bytes.Equal(out.SigV3, claim.SigV3) {
+		t.Fatal("relay JSON round-trip must preserve SignedV3/SigV3")
 	}
 }
 

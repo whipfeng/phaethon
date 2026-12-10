@@ -243,6 +243,10 @@ sig = Sign(typeSigner(type), type ‖ nodeID ‖ version/epoch ‖ seq ‖ Hash(
 - `subnet` 必须与节点拓扑 LSA 精确一致，且在 entries 内唯一（地址归属无歧义）；
 - `prefixes` 精确匹配 origin 宣告的前缀；`domains` 为后缀授权（声明值等于或属于授权后缀）；
 - 空 `prefixes`/`domains` 表示“该类不允许宣告”，不是“不限制”；
+- `allowAny: true` 显式允许该节点宣告任意 prefix/domain（`subnet` 仍精确匹配），
+  与显式 `prefixes/domains` 互斥；规范字节只在 `allowAny=true` 时追加标记，
+  不含该字段的旧策略在 v53 及更早节点上仍可验签。使用 `allowAny` 需要接收方
+  ≥ v54；发布前必须确保全网已升级（否则旧节点按签名不匹配拒收该策略）；
 - **多 owner 合法**：同一 prefix/domain 可出现在多个 entries；不做全局唯一性检查，
   多归属由 CA 显式逐节点授权，最小权限；
 - `LSA ⊆ policy` 子集校验；不在 policy 的 prefix/domain 在路由计算期丢弃并告警。

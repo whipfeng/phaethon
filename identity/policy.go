@@ -29,8 +29,11 @@ import (
 //
 // Prefixes/Domains 为空表示“不允许宣告任何该类条目”，不是“不限制”。
 type PolicyEntry struct {
-	NodeID   string   `json:"nodeId"`
-	Subnet   string   `json:"subnet,omitempty"`
+	NodeID string `json:"nodeId"`
+	Subnet string `json:"subnet,omitempty"`
+	// AllowAny 显式放开该节点宣告任意 prefix/domain（subnet 仍精确匹配）。
+	// 与显式 Prefixes/Domains 互斥；使用它需要接收方支持本字段（v54+）。
+	AllowAny bool     `json:"allowAny,omitempty"`
 	Prefixes []string `json:"prefixes,omitempty"`
 	Domains  []string `json:"domains,omitempty"`
 }
@@ -120,6 +123,11 @@ func CanonicalPolicyBytes(p *PolicyLSA) []byte {
 		out = append(out, strings.Join(e.Prefixes, ",")...)
 		out = append(out, 0x1f)
 		out = append(out, strings.Join(e.Domains, ",")...)
+		// 仅 AllowAny=true 追加标记：不含该字段的旧策略 canonical 字节不变，
+		// 保证 v53 及更早节点仍能验证旧 policy。
+		if e.AllowAny {
+			out = append(out, 0x1f, 'a', 'n', 'y')
+		}
 		out = append(out, '\n')
 	}
 	return out
@@ -149,6 +157,9 @@ func NormalizePolicy(p *PolicyLSA) error {
 			return fmt.Errorf("%w: nodeId %s 重复（与 %s）", ErrPolicyInvalid, e.NodeID, prev)
 		}
 		seenNode[e.NodeID] = e.NodeID
+		if e.AllowAny && (len(e.Prefixes) > 0 || len(e.Domains) > 0) {
+			return fmt.Errorf("%w: node %s allowAny 与显式 prefixes/domains 不能混用", ErrPolicyInvalid, e.NodeID)
+		}
 		if e.Subnet == "" {
 			return fmt.Errorf("%w: node %s 缺少 subnet", ErrPolicyInvalid, e.NodeID)
 		}
@@ -246,6 +257,9 @@ func (e *PolicyEntry) AllowsPrefix(prefix string) bool {
 	if e == nil {
 		return false
 	}
+	if e.AllowAny {
+		return true
+	}
 	c := CanonicalCIDR(prefix)
 	for _, p := range e.Prefixes {
 		if p == c {
@@ -260,6 +274,9 @@ func (e *PolicyEntry) AllowsPrefix(prefix string) bool {
 func (e *PolicyEntry) AllowsDomain(domain string) bool {
 	if e == nil {
 		return false
+	}
+	if e.AllowAny {
+		return true
 	}
 	d := CanonicalDomain(domain)
 	if d == "" || strings.Contains(d, "*") {

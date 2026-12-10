@@ -559,8 +559,20 @@ func (t *Topology) revalidateLSAsForOriginLocked(origin string, cert *x509.Certi
 		if typ == 0 {
 			typ = LSATypeTopology
 		}
-		if typ != LSATypeTopology || l.Origin != origin || l.V2Verified {
+		if typ != LSATypeTopology || l.Origin != origin || l.V2Verified || l.V3Verified {
 			continue
+		}
+		if len(l.SigV3) > 0 && len(l.SignedV3) > 0 {
+			claim := GossipClaimedSubnet{
+				NodeID: l.Origin, Version: l.Version, Subnet: l.Subnet,
+				Neighbors: l.Neighbors, Routes: l.Routes, Domains: l.Domains,
+				SignedV3: l.SignedV3, SigV3: l.SigV3,
+			}
+			if _, err := VerifyTopologyLSAV3(&claim, cert); err == nil {
+				l.V3Verified = true
+				l.Unverified = false
+				continue
+			}
 		}
 		if len(l.SigV2) > 0 {
 			claim := GossipClaimedSubnet{
@@ -844,7 +856,7 @@ func (t *Topology) SetIdentityRequired(required bool) {
 			if typ == 0 {
 				typ = LSATypeTopology
 			}
-			if typ != LSATypeTopology || l.V2Verified {
+			if typ != LSATypeTopology || l.V2Verified || l.V3Verified {
 				continue
 			}
 			if l.Version > t.lsaFloor[key] {
@@ -855,6 +867,44 @@ func (t *Topology) SetIdentityRequired(required bool) {
 		t.reconcileCertsLocked()
 	}
 	t.mu.Unlock()
+}
+
+// SignatureCoverage summarizes stored topology LSAs by verification level.
+// v3 is the signed-parent verified count; v2Only is v2-verified but not v3;
+// v1Only is v1-verified; unverified is neither. v3Percent is the go/no-go
+// signal for requiring v3 and removing v2.
+func (t *Topology) SignatureCoverage() map[string]interface{} {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	v3, v2Only, v1Only, unverified := 0, 0, 0, 0
+	for key, l := range t.lsaTable {
+		typ := key.typ
+		if typ == 0 {
+			typ = LSATypeTopology
+		}
+		if typ != LSATypeTopology || l == nil {
+			continue
+		}
+		switch {
+		case l.V3Verified:
+			v3++
+		case l.V2Verified:
+			v2Only++
+		case !l.Unverified:
+			v1Only++
+		default:
+			unverified++
+		}
+	}
+	total := v3 + v2Only + v1Only + unverified
+	pct := 0
+	if total > 0 {
+		pct = v3 * 100 / total
+	}
+	return map[string]interface{}{
+		"v3": v3, "v2Only": v2Only, "v1Only": v1Only,
+		"unverified": unverified, "total": total, "v3Percent": pct,
+	}
 }
 
 // UnverifiedOrigins 返回当前 LSDB 中未验签 LSA 的 origin 列表（观测口径，
@@ -1260,30 +1310,32 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 				t.sigCache[key] = true
 				return true, nil
 			}
-			if len(cs.Sig) > 0 {
-				ok, err := check("v1", cs.Sig, func() error { return VerifyTopologyLSA(&cs, originCert) })
-				if err != nil {
-					util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
-					continue
-				}
-				verifiedV1 = ok
-			}
-			if len(cs.SigV2) > 0 {
-				ok, err := check("v2", cs.SigV2, func() error { return VerifyTopologyLSAV2(&cs, originCert) })
-				if err != nil {
-					util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
-					continue
-				}
-				verifiedV2 = ok
-			}
 			if len(cs.SigV3) > 0 {
 				body, err := VerifyTopologyLSAV3(&cs, originCert)
-				if err != nil {
-					util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
-					continue
+				if err == nil {
+					verifiedV3 = true
+					v3Body = body
+				} else {
+					util.LogModuleWarn("mesh", "LSA from %s v3 验签失败，回退 v2: %v", cs.NodeID, err)
 				}
-				verifiedV3 = true
-				v3Body = body
+			}
+			if !verifiedV3 {
+				if len(cs.Sig) > 0 {
+					ok, err := check("v1", cs.Sig, func() error { return VerifyTopologyLSA(&cs, originCert) })
+					if err != nil {
+						util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
+						continue
+					}
+					verifiedV1 = ok
+				}
+				if len(cs.SigV2) > 0 {
+					ok, err := check("v2", cs.SigV2, func() error { return VerifyTopologyLSAV2(&cs, originCert) })
+					if err != nil {
+						util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
+						continue
+					}
+					verifiedV2 = ok
+				}
 			}
 		}
 		verified := verifiedV1 || verifiedV2 || verifiedV3

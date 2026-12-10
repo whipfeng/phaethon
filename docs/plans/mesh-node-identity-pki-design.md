@@ -272,6 +272,15 @@ sig = Sign(typeSigner(type), type ‖ nodeID ‖ version/epoch ‖ seq ‖ Hash(
 不会出现“拒绝所有对端 → 无法建立会话 → 拿不到 gossip roster”的死锁。
 已有 DB 的节点不依赖引导文件。
 
+**启动期 subnet 解析**（`mesh.ResolveOwnSubnet`，在创建 MeshManager 之前）：
+
+- 显式 `subnet` 配置：必须与 policy 条目一致；`policy-mode=required` 不一致拒绝启动，
+  optional 告警并保留配置；
+- 配置为空：直接采用 policy 条目的 `subnet`，写回 mesh 配置，不再随机分配；
+- policy 缺失或本节点无条目：required 拒绝启动；optional 回退旧流程（自动分配）并告警。
+
+这样新节点的地址归属由 CA 签发的 policy 决定，onboarding 包无需额外携带网段配置。
+
 ## 9. 控制面通道加固（D6）
 
 - `consoleTransport` 删除明文回退与 schemeCache，只走 TLS；

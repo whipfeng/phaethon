@@ -92,8 +92,10 @@ ssh <node>.phn "chmod 600 <workdir>/identity/node.key"
 - `POST https://<node>.phn:443/api/restart`（mTLS 运维证书），或 OS 本地 admin。
 - 日志应出现 `Node identity loaded: nodeID=<nodeID>`。
 - 日志应出现 roster/policy 的 epoch 加载（来自 DB 或 `identity/*.json`）。
+- 新节点首次启动时，若 mesh 配置没有 `subnet`，会从 policy 条目取网段
+  （日志 `subnet from policy epoch ...`）；不要手工再配一个不同的网段。
 - `identity-mode=required` 时缺 `identity/` 会拒绝入网；`policy-mode=required`
-  时缺 policy 会拒绝拓扑 LSA。
+  时缺 policy、节点无条目或显式 subnet 与策略不一致都会拒绝启动。
 
 ## 5. 构建、上传并激活安装包
 

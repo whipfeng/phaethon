@@ -336,6 +336,17 @@ func run(prev *activeResources) (*activeResources, error) {
 			meshConfigDirty = true
 		}
 
+		// 授权策略是 mesh 子网的权威来源：config 为空时用 policy 条目；
+		// 显式配置必须与策略一致（required 不一致拒绝启动）。无策略时保持
+		// 旧流程（optional/未启用授权面）。
+		if res, rerr := mesh.ResolveOwnSubnet(meshConfig.NodeID, meshConfig.GetSubnet(), meshConfig.GetPolicyMode()); rerr != nil {
+			return nil, fmt.Errorf("resolve mesh subnet from policy: %w", rerr)
+		} else if res.Subnet != meshConfig.GetSubnet() {
+			meshConfig.Subnet = res.Subnet
+			meshConfigDirty = true
+			util.LogModuleInfo("system", "Mesh: subnet from policy epoch %d: %s", res.PolicyEpoch, res.Subnet)
+		}
+
 		// Auto-allocate subnet if still empty
 		if meshConfig.GetSubnet() == "" {
 			meshConfig.Subnet, err = mesh.AllocateSubnet(meshNetwork, subnetPrefixLen, nil)

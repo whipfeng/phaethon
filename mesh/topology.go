@@ -523,26 +523,7 @@ func (t *Topology) loadPersistedPolicyLocked() {
 	if err != nil {
 		return
 	}
-	var best *PolicyLSA
-	if db.IsInitialized() {
-		if raw, err := db.GetMeshPolicy(); err == nil && len(raw) > 0 {
-			var p PolicyLSA
-			if json.Unmarshal(raw, &p) == nil && p.Epoch > 0 &&
-				identity.VerifyPolicy(&p, caCert) == nil &&
-				identity.NormalizePolicy(&p) == nil && len(p.Entries) > 0 {
-				best = &p
-			}
-		}
-	}
-	if id.Dir != "" {
-		if p, err := identity.LoadPolicyFile(id.Dir, caCert); err == nil {
-			if best == nil || p.Epoch > best.Epoch {
-				best = p
-			}
-		} else if !os.IsNotExist(err) {
-			util.LogModuleWarn("mesh", "identity/policy.json ignored: %v", err)
-		}
-	}
+	best := loadBestPolicy(id, caCert)
 	if best == nil {
 		return
 	}

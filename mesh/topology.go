@@ -1037,6 +1037,93 @@ func (t *Topology) PolicyFor(nodeID string) (*PolicyEntry, bool) {
 	return pl.Policy.EntryFor(nodeID).Clone(), true
 }
 
+// SubnetOwner 是一个 nodeID 与其授权 mesh 子网的对应关系。
+type SubnetOwner struct {
+	NodeID string
+	Subnet *net.IPNet
+}
+
+// AuthorizedSubnets 返回全部已知的 mesh 子网归属：policy 条目优先，
+// 未被 policy 覆盖的 origin 用其 LSA Subnet 兜底（optional 混跑）。
+// 用于防止 prefix 宣告覆盖/重叠他人的 mesh 子网。
+func (t *Topology) AuthorizedSubnets() []SubnetOwner {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	seen := make(map[string]bool)
+	out := make([]SubnetOwner, 0, len(t.lsaTable))
+	if pl := t.lsaTable[lsaKey{typ: LSATypePolicy, origin: PolicyOrigin}]; pl != nil && pl.Policy != nil {
+		for _, e := range pl.Policy.Entries {
+			if _, n, err := net.ParseCIDR(e.Subnet); err == nil {
+				out = append(out, SubnetOwner{NodeID: e.NodeID, Subnet: n})
+				seen[strings.ToLower(e.NodeID)] = true
+			}
+		}
+	}
+	for key, l := range t.lsaTable {
+		typ := key.typ
+		if typ == 0 {
+			typ = LSATypeTopology
+		}
+		if typ != LSATypeTopology || l == nil || l.Subnet == "" {
+			continue
+		}
+		if seen[strings.ToLower(l.Origin)] {
+			continue
+		}
+		if _, n, err := net.ParseCIDR(l.Subnet); err == nil {
+			out = append(out, SubnetOwner{NodeID: l.Origin, Subnet: n})
+		}
+	}
+	return out
+}
+
+// cidrOverlap 判断两个 CIDR 是否重叠。IP 前缀要么不相交，要么一个包含
+// 另一个，因此检查双方网络地址是否落在对方范围内即可。
+func cidrOverlap(a, b *net.IPNet) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Contains(b.IP) || b.Contains(a.IP)
+}
+
+// checkSubnetOverlapLocked 拒绝“宣告的 subnet 与另一节点子网重叠”的 LSA。
+// 这是 mesh 地址归属的硬不变量：policy 允许不同节点 subnet 唯一，LSA 不得
+// 用重叠 subnet 抢占。调用方持有 t.mu。
+func (t *Topology) checkSubnetOverlapLocked(origin, subnet string) error {
+	_, n, err := net.ParseCIDR(subnet)
+	if err != nil {
+		return fmt.Errorf("subnet %q 非法", subnet)
+	}
+	pl := t.lsaTable[lsaKey{typ: LSATypePolicy, origin: PolicyOrigin}]
+	if pl != nil && pl.Policy != nil {
+		for _, e := range pl.Policy.Entries {
+			if strings.EqualFold(e.NodeID, origin) {
+				continue
+			}
+			_, en, err := net.ParseCIDR(e.Subnet)
+			if err != nil || !cidrOverlap(n, en) {
+				continue
+			}
+			return fmt.Errorf("subnet %s 与节点 %s 的授权 subnet %s 重叠", subnet, e.NodeID, e.Subnet)
+		}
+	}
+	for key, l := range t.lsaTable {
+		typ := key.typ
+		if typ == 0 {
+			typ = LSATypeTopology
+		}
+		if typ != LSATypeTopology || l == nil || l.Subnet == "" || strings.EqualFold(l.Origin, origin) {
+			continue
+		}
+		_, on, err := net.ParseCIDR(l.Subnet)
+		if err != nil || !cidrOverlap(n, on) {
+			continue
+		}
+		return fmt.Errorf("subnet %s 与节点 %s 的 subnet %s 重叠", subnet, l.Origin, l.Subnet)
+	}
+	return nil
+}
+
 // SetPolicyRequired toggles fail-closed policy enforcement.
 func (t *Topology) SetPolicyRequired(required bool) {
 	t.mu.Lock()
@@ -1551,6 +1638,14 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 			if !t.policyWarned[key] {
 				t.policyWarned[key] = true
 				util.LogModuleWarn("mesh", "LSA from %s rejected by policy: %v", cs.NodeID, err)
+			}
+			continue
+		}
+		if err := t.checkSubnetOverlapLocked(cs.NodeID, cs.Subnet); err != nil {
+			key := cs.NodeID + "|subnet-overlap"
+			if !t.policyWarned[key] {
+				t.policyWarned[key] = true
+				util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
 			}
 			continue
 		}

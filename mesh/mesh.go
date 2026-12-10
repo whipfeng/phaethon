@@ -2294,6 +2294,46 @@ func (m *MeshManager) ResolveMeshDomain(domain string) net.IP {
 	return nil
 }
 
+// subnetOverlapsOther 判断 origin 的 subnet 是否与另一个节点的授权 subnet
+// 重叠（含相等、包含、被包含）。origin 自己排除。
+func subnetOverlapsOther(origin, subnet string, authorized []SubnetOwner) (SubnetOwner, bool) {
+	_, sn, err := net.ParseCIDR(subnet)
+	if err != nil {
+		return SubnetOwner{}, false
+	}
+	for _, s := range authorized {
+		if strings.EqualFold(s.NodeID, origin) {
+			continue
+		}
+		if cidrOverlap(sn, s.Subnet) {
+			return s, true
+		}
+	}
+	return SubnetOwner{}, false
+}
+
+// prefixOverlapsMeshSubnet 判断广告前缀是否落在 mesh 网络内并与他人 subnet
+// 重叠。只保护 mesh 网络内的前缀：外部前缀（0.0.0.0/0、10/8 等）属于 egress
+// 路由，靠最长前缀匹配，不与 mesh 直连前缀竞争。
+func (m *MeshManager) prefixOverlapsMeshSubnet(origin, prefix string, authorized []SubnetOwner) (SubnetOwner, bool) {
+	_, pn, err := net.ParseCIDR(prefix)
+	if err != nil {
+		return SubnetOwner{}, false
+	}
+	if m.network == nil || !m.network.Contains(pn.IP) {
+		return SubnetOwner{}, false
+	}
+	for _, s := range authorized {
+		if strings.EqualFold(s.NodeID, origin) {
+			continue
+		}
+		if cidrOverlap(pn, s.Subnet) {
+			return s, true
+		}
+	}
+	return SubnetOwner{}, false
+}
+
 func (m *MeshManager) recomputeRoutes() {
 	// Take all snapshots under lock upfront to minimize lock holding time
 	m.mu.RLock()
@@ -2345,8 +2385,17 @@ func (m *MeshManager) recomputeRoutes() {
 	// database: each origin's LSA is the sole source of what that node owns,
 	// so a partitioned owner disappears together with its LSA after LSATTL.
 	lsas := m.topology.GetLSAs()
+	authorized := m.topology.AuthorizedSubnets()
 	for _, lsa := range lsas {
 		if lsa.Origin == "" || lsa.Origin == m.nodeID {
+			continue
+		}
+		// subnet 归属硬不变量：两个节点的 mesh 子网不得重叠。策略更新的
+		// 短暂窗口内 LSA 可能仍在表里，这里再做一次防御性过滤。
+		if other, conflict := subnetOverlapsOther(lsa.Origin, lsa.Subnet, authorized); conflict {
+			m.topology.policyWarnOnce(lsa.Origin, "subnet-overlap",
+				"node %s 的 subnet %s 与节点 %s 的 %s 重叠，忽略其全部路由",
+				lsa.Origin, lsa.Subnet, other.NodeID, other.Subnet)
 			continue
 		}
 		// 授权面：策略在场时，无条目或 subnet 不符的节点不产生任何路由
@@ -2361,6 +2410,15 @@ func (m *MeshManager) recomputeRoutes() {
 			if hasPolicy && !policy.AllowsPrefix(r) {
 				m.topology.policyWarnOnce(lsa.Origin, "prefix",
 					"dropping unauthorized prefix %s from %s", r, lsa.Origin)
+				continue
+			}
+			// allowAny 也不能宣告落在 mesh 网络内、覆盖/重叠他人 subnet 的
+			// prefix：那会抢占 mesh 直连前缀（branch 2 假设单 owner）。
+			// 外部前缀（0.0.0.0/0、10/8 等）是 egress 路由，不受此限。
+			if other, conflict := m.prefixOverlapsMeshSubnet(lsa.Origin, r, authorized); conflict {
+				m.topology.policyWarnOnce(lsa.Origin, "prefix-overlap:"+r,
+					"dropping prefix %s from %s: overlaps node %s subnet %s",
+					r, lsa.Origin, other.NodeID, other.Subnet)
 				continue
 			}
 			ipNet, canon, ok := canonicalCIDR(r)
@@ -2522,6 +2580,9 @@ func (m *MeshManager) recomputeRoutes() {
 		if lsa.Origin == "" || lsa.Origin == m.nodeID {
 			continue
 		}
+		if _, conflict := subnetOverlapsOther(lsa.Origin, lsa.Subnet, authorized); conflict {
+			continue
+		}
 		policy, hasPolicy := m.topology.PolicyFor(lsa.Origin)
 		if hasPolicy && (policy == nil || !policy.AllowsSubnet(lsa.Subnet)) {
 			continue
@@ -2544,6 +2605,9 @@ func (m *MeshManager) recomputeRoutes() {
 	bestNodes[m.nodeID] = nodeClaim{ownSubnet}
 	for _, lsa := range lsas {
 		if lsa.Origin == "" || lsa.Origin == m.nodeID || lsa.Subnet == "" {
+			continue
+		}
+		if _, conflict := subnetOverlapsOther(lsa.Origin, lsa.Subnet, authorized); conflict {
 			continue
 		}
 		policy, hasPolicy := m.topology.PolicyFor(lsa.Origin)

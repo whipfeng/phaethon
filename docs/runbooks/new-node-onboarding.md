@@ -53,7 +53,10 @@ go run ./tools/ca-issue roster --ca-dir scripts/.ca --epoch $(date +%s) --out sc
 - 同一 prefix/domain 可以同时授权给多个 nodeID（多 owner），无需全局唯一。
 - 空数组表示“该类不允许宣告”，不是“不限制”。
 - 显式允许任意路由：`{"nodeId":"<nodeID>","subnet":"...","allowAny":true}`
-  （与 `prefixes/domains` 互斥；需要接收方 ≥ v54，发布前先完成全网升级）。
+  （与 `prefixes/domains` 互斥；允许任意路由需要接收方 ≥ v54，发布前先完成全网升级）。
+- `allowAny` 也不能宣告覆盖/重叠其他节点 subnet 的 mesh 内前缀（冲突守卫从
+  v55 起生效）；外部前缀（`0.0.0.0/0` 等 egress 路由）不受限制。违反的 prefix
+  会被丢弃并告警，subnet 重叠的 LSA 会整条拒绝。
 
 签发与发布：
 

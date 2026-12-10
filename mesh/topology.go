@@ -163,6 +163,10 @@ type GossipClaimedSubnet struct {
 	Sig []byte `json:"sig,omitempty"`
 	// SigV2 覆盖全部选路内容（含 Cost/MTU）；旧节点忽略此字段。
 	SigV2 []byte `json:"sigV2,omitempty"`
+	// SignedV3 是 v3 签名父字段（规范化 JSON blob），SigV3 覆盖它；旧节点
+	// 忽略两者并回退 SigV2。转发者必须原样保留 SignedV3。
+	SignedV3 json.RawMessage `json:"signedV3,omitempty"`
+	SigV3    []byte          `json:"sigV3,omitempty"`
 }
 
 // GossipTopologyEdge represents a topology edge in gossip messages.
@@ -341,6 +345,11 @@ type NodeLSA struct {
 	Sig []byte
 	// SigV2 是覆盖全部选路内容的新格式签名；旧节点忽略，新 relay 原样保留。
 	SigV2 []byte
+	// SignedV3/SigV3 是 v3 签名父字段及其签名；V3Verified 表示本副本已通过
+	// v3 端到端验签。relay 原样保留两者（旧 relay 会丢弃，回退 v2）。
+	SignedV3   json.RawMessage
+	SigV3      []byte
+	V3Verified bool
 	// V2Verified 表示本副本已通过 origin 的 v2 端到端验签。
 	V2Verified bool
 
@@ -1216,7 +1225,8 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 		}
 		// 双签名迁移：v1 保持旧节点兼容；v2 覆盖 Cost/MTU 等全部选路内容。
 		// optional 接受旧格式并标记；required 只接受通过 origin v2 验签的 LSA。
-		verifiedV1, verifiedV2 := false, false
+		verifiedV1, verifiedV2, verifiedV3 := false, false, false
+		var v3Body *signedTopologyV3
 		originCert := t.certTable[cs.NodeID]
 		if originCert != nil {
 			now := time.Now()
@@ -1266,10 +1276,19 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 				}
 				verifiedV2 = ok
 			}
+			if len(cs.SigV3) > 0 {
+				body, err := VerifyTopologyLSAV3(&cs, originCert)
+				if err != nil {
+					util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
+					continue
+				}
+				verifiedV3 = true
+				v3Body = body
+			}
 		}
-		verified := verifiedV1 || verifiedV2
-		if t.identityRequired && !verifiedV2 {
-			util.LogModuleWarn("mesh", "LSA from %s rejected: 缺少有效 v2 origin 签名（required 模式）", cs.NodeID)
+		verified := verifiedV1 || verifiedV2 || verifiedV3
+		if t.identityRequired && !verifiedV2 && !verifiedV3 {
+			util.LogModuleWarn("mesh", "LSA from %s rejected: 缺少有效 v2/v3 origin 签名（required 模式）", cs.NodeID)
 			continue
 		}
 		bothCapable := sender.SupportsIdentity() && identity.Current() != nil
@@ -1281,9 +1300,16 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 			}
 			t.unverifiedWarned[cs.NodeID] = true
 		}
-		// 已验签 LSA 只能使用签名体中的 per-LSA 路由/域名；top-level flat 字段
-		// 未签名，任何已验签副本都不得用它们覆盖 origin 内容。
-		if verified {
+		// v3 uses the signed parent blob as the authoritative content; v2/v1 use
+		// the wire fields (v2 covers them). VerifyTopologyLSAV3 already checked
+		// that the wire fields match the blob.
+		if v3Body != nil {
+			cs.Subnet = v3Body.Subnet
+			cs.Version = v3Body.Version
+			cs.Neighbors = v3Body.Neighbors
+			routes = append([]string(nil), v3Body.Routes...)
+			domains = append([]string(nil), v3Body.Domains...)
+		} else if verified {
 			routes = append([]string(nil), cs.Routes...)
 			domains = append([]string(nil), cs.Domains...)
 		}
@@ -1297,7 +1323,10 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 			Domains:    domains,
 			Sig:        cs.Sig,
 			SigV2:      cs.SigV2,
+			SignedV3:   cs.SignedV3,
+			SigV3:      cs.SigV3,
 			V2Verified: verifiedV2,
+			V3Verified: verifiedV3,
 			Unverified: !verified,
 			via:        senderID,
 		}

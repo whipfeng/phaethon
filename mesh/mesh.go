@@ -2901,6 +2901,8 @@ func (m *MeshManager) handleDigestSync(sender PeerSender, digests []LSADigest) {
 				Domains:   l.Domains,
 				Sig:       l.Sig,
 				SigV2:     l.SigV2,
+				SignedV3:  l.SignedV3,
+				SigV3:     l.SigV3,
 			})
 		}
 	}
@@ -3065,6 +3067,8 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 					Domains:   l.Domains,
 					Sig:       l.Sig,
 					SigV2:     l.SigV2,
+					SignedV3:  l.SignedV3,
+					SigV3:     l.SigV3,
 				})
 			}
 		}
@@ -3216,6 +3220,9 @@ func (m *MeshManager) floodLSDB() {
 		if err := SignTopologyLSAV2(id.Certificate.PrivateKey, &ownLSA); err != nil {
 			util.LogModuleWarn("mesh", "sign own LSA v2: %v", err)
 		}
+		if err := SignTopologyLSAV3(id.Certificate.PrivateKey, &ownLSA); err != nil {
+			util.LogModuleWarn("mesh", "sign own LSA v3: %v", err)
+		}
 	}
 
 	// The flooded link-state database. Every entry is forwarded verbatim with
@@ -3261,6 +3268,8 @@ func (m *MeshManager) floodLSDB() {
 				Domains:   l.Domains,
 				Sig:       l.Sig,
 				SigV2:     l.SigV2,
+				SignedV3:  l.SignedV3,
+				SigV3:     l.SigV3,
 			})
 		}
 
@@ -3912,6 +3921,9 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 		if err := SignTopologyLSAV2(id.Certificate.PrivateKey, &own); err != nil {
 			util.LogModuleWarn("mesh", "sign own LSA v2 (bootstrap): %v", err)
 		}
+		if err := SignTopologyLSAV3(id.Certificate.PrivateKey, &own); err != nil {
+			util.LogModuleWarn("mesh", "sign own LSA v3 (bootstrap): %v", err)
+		}
 	}
 
 	lsas := m.topology.GetLSAs()
@@ -3941,6 +3953,8 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 			Domains:   l.Domains,
 			Sig:       l.Sig,
 			SigV2:     l.SigV2,
+			SignedV3:  l.SignedV3,
+			SigV3:     l.SigV3,
 		})
 		for _, r := range l.Routes {
 			if _, canon, ok := canonicalCIDR(r); ok {

@@ -307,16 +307,13 @@ func run(prev *activeResources) (*activeResources, error) {
 		// - Otherwise, default to network_prefix + 8 (256 possible subnets)
 		networkPrefixLen, _ := meshNetwork.Mask.Size()
 		subnetPrefixLen := networkPrefixLen + 8
-		if n := meshConfig.GetSubnetPrefixLen(); n > 0 {
-			subnetPrefixLen = n
-		}
 		if cfgSubnet := meshConfig.GetSubnet(); cfgSubnet != "" {
 			if _, cfgNet, err := net.ParseCIDR(cfgSubnet); err == nil {
 				subnetPrefixLen, _ = cfgNet.Mask.Size()
 			}
 		}
 		if subnetPrefixLen <= networkPrefixLen || subnetPrefixLen >= 32 {
-			return nil, fmt.Errorf("mesh subnet-prefix-len /%d invalid for network /%d", subnetPrefixLen, networkPrefixLen)
+			return nil, fmt.Errorf("mesh subnet prefix /%d invalid for network /%d", subnetPrefixLen, networkPrefixLen)
 		}
 
 		// 身份强制模式门禁（设计 §10 步三）：required 且身份未部署 → 拒绝入网。

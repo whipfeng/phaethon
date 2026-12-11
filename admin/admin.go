@@ -2252,14 +2252,6 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 		if network, ok := updates["network"].(string); ok && network != "" {
 			meshCfg.Network = network
 		}
-		if n, ok := updates["subnet-prefix-len"].(float64); ok {
-			v := int(n)
-			if v != 0 && (v < 8 || v > 30) {
-				httpError(w, "subnet-prefix-len 仅支持 0 或 8-30", http.StatusBadRequest)
-				return
-			}
-			meshCfg.SubnetPrefixLen = v
-		}
 		if domainSuffixes, ok := updates["domain-suffixes"].([]interface{}); ok {
 			suffixes := make([]string, 0, len(domainSuffixes))
 			for _, s := range domainSuffixes {

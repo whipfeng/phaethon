@@ -315,10 +315,7 @@ func (m *MeshManager) sealE2E(egressEIP tcpip.Address, inner []byte, maxPayload 
 func (m *MeshManager) sealWithSession(sess *e2e.Session, inner []byte, maxPayload uint32) ([]stack.E2ESealed, bool, bool) {
 	flowID := flowIDFromIP(inner)
 	if maxPayload > 0 && uint32(len(inner)) > maxPayload {
-		chunk := int(maxPayload)
-		if chunk < 256 {
-			chunk = 256
-		}
+		chunk := fragmentChunkSize(maxPayload)
 		pieces, err := e2e.SplitPayload(m.e2eFragID.Add(1), inner, chunk)
 		if err != nil {
 			return m.sealFail(sess.PeerNodeID, err)
@@ -698,6 +695,18 @@ func e2eInnerBudget(pathMTU uint16) uint32 {
 		return b - e2eWireOverhead
 	}
 	return b
+}
+
+// fragmentChunkSize sizes each plaintext piece so a sealed fragment (base
+// header + fragment header + tag) stays within the same wire budget as a
+// non-fragmented sealed packet. Without subtracting the fragment header every
+// piece is 12 bytes over budget.
+func fragmentChunkSize(maxPayload uint32) int {
+	chunk := int(maxPayload) - e2e.FragmentHeaderLen
+	if chunk < 1 {
+		chunk = 1
+	}
+	return chunk
 }
 
 // isE2EControlPacket reports whether the inner packet is a TCP segment to the

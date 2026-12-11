@@ -111,8 +111,22 @@ func TestNormalizePolicy(t *testing.T) {
 		"missing subnet": policyWith(PolicyEntry{NodeID: "a"}),
 		"bad cidr":       policyWith(PolicyEntry{NodeID: "a", Subnet: "192.0.2.0/24", Prefixes: []string{"nope"}}),
 		"wildcard":       policyWith(PolicyEntry{NodeID: "a", Subnet: "192.0.2.0/24", Domains: []string{"*.phn"}}),
-		"empty":          {Epoch: 1},
-		"zero epoch":     policyWith(PolicyEntry{NodeID: "a", Subnet: "192.0.2.0/24"}),
+		"ipv6 subnet":    policyWith(PolicyEntry{NodeID: "a", Subnet: "2001:db8::/32"}),
+		"too broad subnet": policyWith(
+			PolicyEntry{NodeID: "a", Subnet: "0.0.0.0/0"},
+		),
+		"too small subnet": policyWith(
+			PolicyEntry{NodeID: "a", Subnet: "192.0.2.0/29"},
+		),
+		"overlapping subnets": policyWith(
+			PolicyEntry{NodeID: "a", Subnet: "192.0.2.0/24"},
+			PolicyEntry{NodeID: "b", Subnet: "192.0.2.0/25"},
+		),
+		"ipv6 prefix": policyWith(
+			PolicyEntry{NodeID: "a", Subnet: "192.0.2.0/24", Prefixes: []string{"2001:db8::/32"}},
+		),
+		"empty":      {Epoch: 1},
+		"zero epoch": policyWith(PolicyEntry{NodeID: "a", Subnet: "192.0.2.0/24"}),
 	}
 	cases["zero epoch"].Epoch = 0
 	for name, p := range cases {

@@ -2,10 +2,38 @@ package mesh
 
 import (
 	"net"
+	"path/filepath"
+	"strconv"
 	"testing"
 
+	"phaethon/db"
 	"phaethon/identity"
 )
+
+// TestCurrentOwnLSAVersionLoadsPersistedFloor：重启后首次签发自身 LSA 之前，
+// 重复身份检测也必须拿到持久化 floor，而不是因为 ownLSAVer==0 被跳过。
+func TestCurrentOwnLSAVersionLoadsPersistedFloor(t *testing.T) {
+	if err := db.Init(filepath.Join(t.TempDir(), "ownver.db")); err != nil {
+		t.Fatalf("db init: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	const floor = uint64(123456789)
+	if err := db.PutRawKeyValue(ownLSAVersionBucket, "self", []byte(strconv.FormatUint(floor, 10))); err != nil {
+		t.Fatalf("seed floor: %v", err)
+	}
+
+	m := &MeshManager{nodeID: "self"}
+	if got := m.currentOwnLSAVersion(); got != floor {
+		t.Fatalf("currentOwnLSAVersion = %d, want persisted floor %d", got, floor)
+	}
+	if got := m.currentOwnLSAVersion(); got != floor {
+		t.Fatalf("second read bumped version: %d, want %d", got, floor)
+	}
+	if !m.ownLSALoaded {
+		t.Fatal("lazy load must mark ownLSALoaded")
+	}
+}
 
 // TestForeignSelfLSADetection：self-origin 的 LSA 只有在“版本高于本机签发过的
 // 任何版本”且“能用本机证书验签”时才算重复身份证据；旧回声 / 他人私钥伪签不告警。

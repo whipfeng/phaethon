@@ -3723,17 +3723,25 @@ func (m *MeshManager) bumpOwnLSAVersion() uint64 {
 	return m.bumpOwnLSAVersionLocked()
 }
 
-func (m *MeshManager) bumpOwnLSAVersionLocked() uint64 {
-	if !m.ownLSALoaded {
-		if db.IsInitialized() {
-			if raw, err := db.GetRawKeyValue(ownLSAVersionBucket, m.nodeID); err == nil {
-				if v, err := strconv.ParseUint(string(raw), 10, 64); err == nil {
-					m.ownLSAVer = v
-				}
+// ensureOwnLSAVersionLoadedLocked lazily loads the persisted own-LSA version
+// floor. It never bumps: callers that need a new version call
+// bumpOwnLSAVersionLocked afterwards.
+func (m *MeshManager) ensureOwnLSAVersionLoadedLocked() {
+	if m.ownLSALoaded {
+		return
+	}
+	if db.IsInitialized() {
+		if raw, err := db.GetRawKeyValue(ownLSAVersionBucket, m.nodeID); err == nil {
+			if v, err := strconv.ParseUint(string(raw), 10, 64); err == nil {
+				m.ownLSAVer = v
 			}
 		}
-		m.ownLSALoaded = true
 	}
+	m.ownLSALoaded = true
+}
+
+func (m *MeshManager) bumpOwnLSAVersionLocked() uint64 {
+	m.ensureOwnLSAVersionLoadedLocked()
 	now := uint64(time.Now().UnixMilli())
 	if now <= m.ownLSAVer {
 		m.ownLSAVer++
@@ -3747,10 +3755,12 @@ func (m *MeshManager) bumpOwnLSAVersionLocked() uint64 {
 }
 
 // currentOwnLSAVersion returns the highest own-LSA version issued by this
-// process (0 before the first issuance).
+// process. It lazily loads the persisted floor so duplicate-identity detection
+// works during the startup window before the first own LSA issuance.
 func (m *MeshManager) currentOwnLSAVersion() uint64 {
 	m.ownLSAMu.Lock()
 	defer m.ownLSAMu.Unlock()
+	m.ensureOwnLSAVersionLoadedLocked()
 	return m.ownLSAVer
 }
 

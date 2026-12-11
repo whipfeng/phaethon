@@ -147,6 +147,11 @@ func NormalizePolicy(p *PolicyLSA) error {
 	p.Signer = strings.TrimSpace(p.Signer)
 	seenNode := make(map[string]string, len(p.Entries))
 	seenSubnet := make(map[string]string, len(p.Entries))
+	type subnetNet struct {
+		node string
+		n    *net.IPNet
+	}
+	subnets := make([]subnetNet, 0, len(p.Entries))
 	for i := range p.Entries {
 		e := &p.Entries[i]
 		e.NodeID = strings.TrimSpace(e.NodeID)
@@ -167,16 +172,29 @@ func NormalizePolicy(p *PolicyLSA) error {
 		if err != nil {
 			return fmt.Errorf("%w: node %s subnet %q 非法", ErrPolicyInvalid, e.NodeID, e.Subnet)
 		}
+		if n.IP.To4() == nil {
+			return fmt.Errorf("%w: node %s subnet %q 必须是 IPv4", ErrPolicyInvalid, e.NodeID, e.Subnet)
+		}
+		ones, bits := n.Mask.Size()
+		// /28 上限保证 .1/.2/.3/.4/.9 固定偏移可容纳；/8 下限避免过宽网段
+		// 让 fake-IP 池按地址数预分配时耗尽内存。
+		if bits != 32 || ones < 8 || ones > 28 {
+			return fmt.Errorf("%w: node %s subnet %q 前缀长度必须在 /8../28", ErrPolicyInvalid, e.NodeID, e.Subnet)
+		}
 		e.Subnet = n.String()
 		if prev, ok := seenSubnet[e.Subnet]; ok {
 			return fmt.Errorf("%w: subnet %s 同时属于 %s 与 %s（mesh 子网必须唯一）",
 				ErrPolicyInvalid, e.Subnet, prev, e.NodeID)
 		}
 		seenSubnet[e.Subnet] = e.NodeID
+		subnets = append(subnets, subnetNet{node: e.NodeID, n: n})
 		for j, pfx := range e.Prefixes {
 			_, pn, err := net.ParseCIDR(strings.TrimSpace(pfx))
 			if err != nil {
 				return fmt.Errorf("%w: node %s prefix %q 非法", ErrPolicyInvalid, e.NodeID, pfx)
+			}
+			if pn.IP.To4() == nil {
+				return fmt.Errorf("%w: node %s prefix %q 必须是 IPv4", ErrPolicyInvalid, e.NodeID, pfx)
 			}
 			e.Prefixes[j] = pn.String()
 		}
@@ -189,6 +207,17 @@ func NormalizePolicy(p *PolicyLSA) error {
 			e.Domains[j] = d
 		}
 		e.Domains = canonicalSet(e.Domains, CanonicalDomain)
+	}
+	// 节点 subnet 不允许任何形式的重叠（相等 / 包含 / 被包含）。仅去重字符串
+	// 会放过 100.64.0.0/16 与 100.64.1.0/24 这类语义冲突。
+	for i := 0; i < len(subnets); i++ {
+		for j := i + 1; j < len(subnets); j++ {
+			a, b := subnets[i], subnets[j]
+			if a.n.Contains(b.n.IP) || b.n.Contains(a.n.IP) {
+				return fmt.Errorf("%w: subnet %s（%s）与 %s（%s）重叠",
+					ErrPolicyInvalid, a.n, a.node, b.n, b.node)
+			}
+		}
 	}
 	sort.Slice(p.Entries, func(i, j int) bool { return p.Entries[i].NodeID < p.Entries[j].NodeID })
 	return nil

@@ -34,6 +34,10 @@ const (
 	BaseHeaderLen = 20
 	TagLen        = 16
 
+	// FragmentHeaderLen is the per-fragment header appended after the base
+	// header when the packet is fragmented before sealing.
+	FragmentHeaderLen = 12
+
 	FlagFragmented = 1 << 0
 	FlagControl    = 1 << 1
 	FlagExtensions = 1 << 2
@@ -42,7 +46,7 @@ const (
 	// are available for the extension type.
 	ExtCritical = 0x80
 
-	fragmentHeaderLen = 12
+	fragmentHeaderLen = FragmentHeaderLen
 	maxHeaderLen      = 255
 )
 

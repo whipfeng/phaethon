@@ -56,6 +56,24 @@ func TestE2EInnerBudget(t *testing.T) {
 	}
 }
 
+// TestE2EFragmentChunkFitsBudget：分片路径每片密封后必须与“非分片密封包”占用
+// 同一预算（base header + tag），不能因为多出 12B 分片头而超 MTU。
+func TestE2EFragmentChunkFitsBudget(t *testing.T) {
+	for _, mtu := range []uint16{1280, 1500, 0} {
+		budget := e2eInnerBudget(mtu)
+		chunk := fragmentChunkSize(budget)
+		sealedPiece := chunk + e2eWireOverhead + e2e.FragmentHeaderLen
+		if sealedPiece != int(budget)+e2eWireOverhead {
+			t.Fatalf("mtu=%d chunk=%d sealed=%d, want %d", mtu, chunk, sealedPiece, int(budget)+e2eWireOverhead)
+		}
+		if mtu == 1280 {
+			if total := sealedPiece + legWireOverhead; total != 1280 {
+				t.Fatalf("mtu=1280 sealed piece + leg overhead = %d, want 1280", total)
+			}
+		}
+	}
+}
+
 func TestFlowIDFromIP(t *testing.T) {
 	a := flowIDFromIP(tcpPacket(443, 6))
 	b := flowIDFromIP(tcpPacket(443, 6))

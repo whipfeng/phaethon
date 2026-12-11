@@ -452,6 +452,10 @@ type MeshManager struct {
 	lastBumpAt time.Time
 	// gossipIntervalSeconds LSDB 兜底全量周期（G2）；TTL = max(45s, 3×refresh)。
 	gossipIntervalSeconds int
+	// 重复身份检测（只读告警）：另一个实例用同一身份签发的 self-origin LSA，
+	// 版本高于本机签发过的任何版本且能用本机公钥验签。只计数/告警，绝不影响转发。
+	dupIdentityDetections atomic.Uint64
+	dupIdentityLastNano   atomic.Int64
 	// incRev 是上一次增量洪泛已广播到的 LSDB 水位（gossip 增量 Phase 1）。
 	// 事件/周期洪泛只发送 ChangedSince(incRev) + 自身 LSA；bootstrap 与
 	// 未声明 gossip-incremental-v1 的对端仍收全量。
@@ -1668,21 +1672,28 @@ func (m *MeshManager) GetStatus() map[string]interface{} {
 	copy(advertise, m.advertise)
 	m.mu.RUnlock()
 
+	dupLastSeen := ""
+	if ns := m.dupIdentityLastNano.Load(); ns > 0 {
+		dupLastSeen = time.Unix(0, ns).Format(time.RFC3339)
+	}
+
 	return map[string]interface{}{
-		"enabled":            true,
-		"nodeId":             m.nodeID,
-		"vip":                m.vip.String(),
-		"subnet":             m.subnetStr,
-		"domainSuffixes":     domainSuffixes,
-		"advertise":          advertise,
-		"signatureCoverage":  m.topology.SignatureCoverage(),
-		"policy":             m.policyStatus(),
-		"routeCount":         routeCount,
-		"uturnCount":         atomic.LoadUint64(&m.uturnCount),
-		"uturnDropCount":     atomic.LoadUint64(&m.uturnDropCount),
-		"transitFastPath":    m.transitFastPath.Load(),
-		"transitMTUBypass":   m.transitMTUBypass.Load(),
-		"transitIpipReframe": m.transitIpipReframe.Load(),
+		"enabled":                     true,
+		"nodeId":                      m.nodeID,
+		"vip":                         m.vip.String(),
+		"subnet":                      m.subnetStr,
+		"domainSuffixes":              domainSuffixes,
+		"advertise":                   advertise,
+		"signatureCoverage":           m.topology.SignatureCoverage(),
+		"duplicateIdentityDetections": m.dupIdentityDetections.Load(),
+		"duplicateIdentityLastSeen":   dupLastSeen,
+		"policy":                      m.policyStatus(),
+		"routeCount":                  routeCount,
+		"uturnCount":                  atomic.LoadUint64(&m.uturnCount),
+		"uturnDropCount":              atomic.LoadUint64(&m.uturnDropCount),
+		"transitFastPath":             m.transitFastPath.Load(),
+		"transitMTUBypass":            m.transitMTUBypass.Load(),
+		"transitIpipReframe":          m.transitIpipReframe.Load(),
 		"e2e": map[string]interface{}{
 			"enabled":      m.E2EEnabled(),
 			"mode":         m.E2EMode(),
@@ -2947,6 +2958,9 @@ func (m *MeshManager) criticalWorker() {
 				info := ev.gossip
 				util.LogModuleDebug("mesh", "[MESH] gossip from %s: routes=%d domainSuffixes=%d claimedSubnets=%d",
 					ev.sender.GetNodeID(), len(info.Routes), len(info.DomainSuffixes), len(info.ClaimedSubnets))
+				// 重复身份检测（只读告警，不影响转发）：self-origin 的更高版本
+				// LSA 只可能来自另一个持有同一私钥的实例。
+				m.checkForeignSelfLSA(info.ClaimedSubnets)
 				// 名单必须先于 LSA/证书处理：同一帧同时携带 roster+cert+LSA 时，
 				// 证书准入和 required 校验都要使用本帧的新 roster。
 				m.handleRosters(ev.sender, info.Rosters)
@@ -3730,6 +3744,54 @@ func (m *MeshManager) bumpOwnLSAVersionLocked() uint64 {
 		_ = db.PutRawKeyValue(ownLSAVersionBucket, m.nodeID, []byte(strconv.FormatUint(m.ownLSAVer, 10)))
 	}
 	return m.ownLSAVer
+}
+
+// currentOwnLSAVersion returns the highest own-LSA version issued by this
+// process (0 before the first issuance).
+func (m *MeshManager) currentOwnLSAVersion() uint64 {
+	m.ownLSAMu.Lock()
+	defer m.ownLSAMu.Unlock()
+	return m.ownLSAVer
+}
+
+// checkForeignSelfLSA detects a second instance running with this node's
+// identity. A relayed LSA with origin == self is normally an echo of our own
+// issuance (same or older version) and is ignored by the LSDB. It is
+// unambiguous evidence of a duplicate identity only when both hold:
+//   - its version is higher than any version this process has issued, and
+//   - its v3 signature verifies with THIS node's certificate.
+//
+// Only a holder of the node private key can produce such an LSA, and this
+// process never issued a higher version — so the signal has no false positives
+// from stale echoes. Alert-only by design: the claim is already ignored by
+// UpdateGossip and nothing here touches forwarding.
+func (m *MeshManager) checkForeignSelfLSA(claims []GossipClaimedSubnet) {
+	if len(claims) == 0 {
+		return
+	}
+	id := identity.Current()
+	ownVer := m.currentOwnLSAVersion()
+	if id == nil || id.Leaf == nil || ownVer == 0 {
+		return
+	}
+	for i := range claims {
+		cs := &claims[i]
+		if cs.NodeID != m.nodeID || cs.Version <= ownVer {
+			continue
+		}
+		body, err := VerifyTopologyLSAV3(cs, id.Leaf)
+		if err != nil || body.Origin != m.nodeID || body.Version <= ownVer {
+			continue
+		}
+		m.dupIdentityDetections.Add(1)
+		now := time.Now().UnixNano()
+		last := m.dupIdentityLastNano.Load()
+		if now-last > int64(5*time.Minute) && m.dupIdentityLastNano.CompareAndSwap(last, now) {
+			util.LogModuleError("mesh", "[MESH] duplicate node identity: relayed LSA for self=%s version=%d is newer than local %d and is signed by this node's key — another instance is running with the same identity; traffic may split between instances",
+				m.nodeID, body.Version, ownVer)
+		}
+		return
+	}
 }
 
 func quantizeDisplayQuality(srtt time.Duration, loss float64) (float64, float64) {

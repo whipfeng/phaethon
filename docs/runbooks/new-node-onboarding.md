@@ -30,6 +30,10 @@ go run ./tools/ca-issue issue --ca-dir scripts/.ca --node <nodeID> --out dist/id
 - 换证/轮换加 `--renew`（旧条目自动失效）。
 - 产物：`node.key`、`node.crt`、`ca.crt`；同时更新 `scripts/.ca/registry.json`。
 - 指纹核对：`openssl x509 -in dist/identity/<nodeID>/node.crt -outform DER | openssl dgst -sha256`。
+- **同一 nodeID 只能部署在一台机器**：`identity/` 私钥不可复制到第二台。双实例会抢同一个
+  subnet/VIP/EIP，LSA 版本互相覆盖，流量在两地裂脑。节点检测到 self-origin、版本高于本机、
+  且能用本机证书验签的 LSA 时会打 ERROR，并在 `/api/mesh` 的
+  `duplicateIdentityDetections` / `duplicateIdentityLastSeen` 暴露告警（只告警，不影响转发）。
 
 ## 2. 更新并发布 roster + policy（必须先于新节点启动）
 

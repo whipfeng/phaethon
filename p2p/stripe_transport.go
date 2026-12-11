@@ -51,6 +51,13 @@ import (
 
 const stripeLaneQueueDepth = 256 // outbound batches per lane
 
+// stripeDataDispatchDepth bounds inbound data frames handed from the carrier
+// read loop to the session consumer. It was 64, which tail-dropped bursts
+// during multi-hop bulk transfers; the inner TCP saw the loss as RTOs and
+// occasionally reset the connection. 2048 frames (~2.8MB at 1.4KB/frame)
+// absorbs carrier bursts without blocking the read loop.
+const stripeDataDispatchDepth = 2048
+
 // Primary carrier writer queues. The primary write used to run inline on the
 // single peer write loop: one primary loss-recovery stall froze frames already
 // handed to healthy lanes (cold-start 1.4s interactive spikes). Control is
@@ -317,7 +324,7 @@ func newStripeTransport(base frame.FrameTransport, cfg stripeConfig) *stripeTran
 		cfg:          cfg,
 		affinity:     make(map[uint32]affinityPin),
 		ctrlCh:       make(chan legRecvResult, 16),
-		dataCh:       make(chan legRecvResult, 64),
+		dataCh:       make(chan legRecvResult, stripeDataDispatchDepth),
 		closed:       make(chan struct{}),
 		peerGauge:    atomic.Int32{},
 		primaryDataQ: make(chan primaryWrite, primaryDataDepth),
@@ -929,6 +936,9 @@ func (t *stripeTransport) laneEnqueueOne(l *stripeLane, batch []frame.Frame) (in
 // LaneQueueDrops reports batches dropped because a lane queue was full.
 func (t *stripeTransport) LaneQueueDrops() uint64 { return t.laneQueueDrops.Load() }
 
+// PrimaryQueueDrops reports batches dropped because the primary data queue was full.
+func (t *stripeTransport) PrimaryQueueDrops() uint64 { return t.primaryQueueDrops.Load() }
+
 func (t *stripeTransport) repinPrimary(batch []frame.Frame) {
 	now := time.Now().UnixNano()
 	t.mu.Lock()
@@ -1115,7 +1125,10 @@ func (t *stripeTransport) baseReadLoop() {
 			frame.ReturnBuffer(payload)
 			return
 		default:
-			t.readQueueDrops.Add(1)
+			n := t.readQueueDrops.Add(1)
+			if n == 1 || n%100 == 0 {
+				util.LogModuleWarn("p2p", "[STRIPE] dispatch queue full, dropped frame (total=%d)", n)
+			}
 			frame.ReturnBuffer(payload)
 		}
 	}

@@ -3871,6 +3871,11 @@ func (m *P2PManager) GetLinkQualityStats(nodeID string) (srtt, rto, jitter time.
 func (m *P2PManager) GetChannelDropStats() (peerStats map[string]struct {
 	DataDrops      uint64
 	ControlChDrops uint64
+	ReadDrops      uint64
+	LaneDrops      uint64
+	PrimaryDrops   uint64
+	BudgetDrops    uint64
+	DataQueueDrops uint64
 }, meshInboundDrops uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -3878,14 +3883,39 @@ func (m *P2PManager) GetChannelDropStats() (peerStats map[string]struct {
 	peerStats = make(map[string]struct {
 		DataDrops      uint64
 		ControlChDrops uint64
+		ReadDrops      uint64
+		LaneDrops      uint64
+		PrimaryDrops   uint64
+		BudgetDrops    uint64
+		DataQueueDrops uint64
 	})
 	for _, p := range m.peers {
+		var dataQueueDrops uint64
+		for i := range p.dataQueueDrops {
+			dataQueueDrops += atomic.LoadUint64(&p.dataQueueDrops[i])
+		}
+		var readDrops, laneDrops, primaryDrops uint64
+		if p.stripe != nil {
+			readDrops = p.stripe.ReadQueueDrops()
+			laneDrops = p.stripe.LaneQueueDrops()
+			primaryDrops = p.stripe.PrimaryQueueDrops()
+		}
 		peerStats[p.NodeID] = struct {
 			DataDrops      uint64
 			ControlChDrops uint64
+			ReadDrops      uint64
+			LaneDrops      uint64
+			PrimaryDrops   uint64
+			BudgetDrops    uint64
+			DataQueueDrops uint64
 		}{
 			DataDrops:      p.totalDataDrops(),
 			ControlChDrops: atomic.LoadUint64(&p.controlChDrops),
+			ReadDrops:      readDrops,
+			LaneDrops:      laneDrops,
+			PrimaryDrops:   primaryDrops,
+			BudgetDrops:    atomic.LoadUint64(&p.dataBudgetDrops),
+			DataQueueDrops: dataQueueDrops,
 		}
 	}
 	meshInboundDrops = atomic.LoadUint64(&m.meshInboundDrops)

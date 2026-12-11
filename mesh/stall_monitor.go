@@ -52,7 +52,7 @@ type StallMonitor struct {
 	dumpMu sync.Mutex
 
 	// rule evaluation state
-	initialized bool          // first sample establishes the baseline for all counters
+	initialized bool         // first sample establishes the baseline for all counters
 	lastChange  [3]time.Time // index 0=A, 1=B, 2=D
 	prev        [3]uint64
 	armed       [3]bool
@@ -75,9 +75,9 @@ type StallMonitor struct {
 }
 
 type sample struct {
-	t    time.Time
-	a, b uint64
-	dVIP uint64
+	t     time.Time
+	a, b  uint64
+	dVIP  uint64
 	dIPIP uint64
 }
 
@@ -561,7 +561,8 @@ func (sm *StallMonitor) writeDump(trigger, probeResult string) (string, error) {
 		w("--- p2p channel drop stats ---")
 		w("mesh-inbound-drops=%d", meshInboundDrops)
 		for peer, st := range drops {
-			w("peer=%s data-drops=%d control-drops=%d", peer, st.DataDrops, st.ControlChDrops)
+			w("peer=%s data-drops=%d control-drops=%d read-drops=%d lane-drops=%d primary-drops=%d budget-drops=%d dataq-drops=%d",
+				peer, st.DataDrops, st.ControlChDrops, st.ReadDrops, st.LaneDrops, st.PrimaryDrops, st.BudgetDrops, st.DataQueueDrops)
 		}
 		w("")
 	}

@@ -18,23 +18,18 @@ import (
 	"phaethon/util"
 )
 
-// PeerRouteEntry represents a route learned from a peer, referencing the owner node.
-type PeerRouteEntry struct {
-	Prefix    *net.IPNet
-	PrefixStr string
-	NodeID    string // route owner
-}
-
-// PeerDomainSuffixEntry represents a domain suffix learned from a peer, referencing the owner node.
+// PeerDomainSuffixEntry represents a domain suffix announced by a node,
+// referencing the owner. Built from the LSDB for the admin view.
 type PeerDomainSuffixEntry struct {
 	Suffix string
 	NodeID string // domain suffix owner
 }
 
-// PeerClaimedSubnetEntry represents one link-state advertisement as last seen
-// from a peer, kept for the admin per-peer view. Hop is only the handshake
-// marker carried on the wire (0 = sender's own LSA, 1 = relayed); it is NOT a
-// distance and is never used for routing.
+// PeerClaimedSubnetEntry is one origin's topology LSA as exposed in the admin
+// per-peer view. It is built from the LSDB, never from a single frame. Hop is
+// only the handshake marker carried on the wire (0 = the entry's own origin is
+// this direct peer, 1 = relayed); it is NOT a distance and is never used for
+// routing.
 type PeerClaimedSubnetEntry struct {
 	Subnet    *net.IPNet
 	SubnetStr string
@@ -58,19 +53,6 @@ func summarizeNeighbors(nbrs []GossipNeighbor) string {
 	return strings.Join(parts, " ")
 }
 
-// summarizePeerClaims renders inbound claims for logging.
-func summarizePeerClaims(claims []PeerClaimedSubnetEntry) string {
-	if len(claims) == 0 {
-		return "-"
-	}
-	parts := make([]string, 0, len(claims))
-	for _, c := range claims {
-		parts = append(parts, fmt.Sprintf("%s@%s(v%d){%s}",
-			c.NodeID, c.SubnetStr, c.Version, summarizeNeighbors(c.Neighbors)))
-	}
-	return strings.Join(parts, " ")
-}
-
 // summarizeGossipClaims renders outbound claims for logging.
 func summarizeGossipClaims(claims []GossipClaimedSubnet) string {
 	if len(claims) == 0 {
@@ -84,17 +66,13 @@ func summarizeGossipClaims(claims []GossipClaimedSubnet) string {
 	return strings.Join(parts, " ")
 }
 
-// PeerInfo holds the information received from a peer via gossip.
-// Created by RegisterPeer, destroyed by UnregisterPeer.
-// Data follows the connection lifecycle.
+// PeerInfo is the per-link adjacency state. It deliberately holds no LSA
+// content (subnet/routes/domains/claims): those are per-origin facts owned by
+// the LSDB. Partial sync frames (digest push / pull responses) therefore
+// cannot corrupt a neighbor's address view.
 type PeerInfo struct {
-	Sender         PeerSender
-	Subnet         *net.IPNet
-	SubnetStr      string
-	DomainSuffixes []PeerDomainSuffixEntry
-	Routes         []PeerRouteEntry
-	ClaimedSubnets []PeerClaimedSubnetEntry
-	LastSeen       time.Time
+	Sender   PeerSender
+	LastSeen time.Time
 }
 
 // NodeID returns the peer's node ID via its Sender.
@@ -357,6 +335,9 @@ type NodeLSA struct {
 	// rev 是本条 LSA 最近一次入表/更新时的 Topology.lsaRev 快照，供增量洪泛
 	// （ChangedSince）判断"该条目是否已经广播过"。
 	rev uint64
+	// subnetNet 是 Subnet 的解析缓存，入表时固定、只读；GetEIPForNode 等热
+	// 路径据此避免每次重新解析 CIDR。
+	subnetNet *net.IPNet
 
 	// Unverified 标记（设计 §10 步二）：optional 混跑期接受的无签名/无法验签
 	// LSA。required 模式（S9）将拒绝此类 LSA；观测口径见 UnverifiedOrigins。
@@ -1186,21 +1167,19 @@ func (t *Topology) checkPolicyLocked(nodeID, subnet string) error {
 }
 
 // SubnetForNode returns the subnet an origin advertised, or nil when unknown.
+// The LSDB is the sole authority for node → subnet; the returned pointer is the
+// immutable cached form and must not be mutated by callers.
 func (t *Topology) SubnetForNode(nodeID string) *net.IPNet {
 	if nodeID == "" {
 		return nil
 	}
 	t.mu.RLock()
+	defer t.mu.RUnlock()
 	l := t.lsaTable[lsaKey{typ: LSATypeTopology, origin: nodeID}]
-	t.mu.RUnlock()
-	if l == nil || l.Subnet == "" {
+	if l == nil {
 		return nil
 	}
-	_, ipNet, err := net.ParseCIDR(l.Subnet)
-	if err != nil {
-		return nil
-	}
-	return ipNet
+	return l.subnetNet
 }
 
 // upsertLSALocked stores adv only when its version is strictly newer than the
@@ -1222,6 +1201,11 @@ func (t *Topology) upsertLSALocked(adv *NodeLSA) (accepted, contentChanged bool)
 	}
 	changed := !ok || !lsaContentEqual(cur, adv)
 	adv.LastSeen = time.Now()
+	if adv.Subnet != "" {
+		if _, n, err := net.ParseCIDR(adv.Subnet); err == nil {
+			adv.subnetNet = n
+		}
+	}
 	t.lsaRev++
 	adv.rev = t.lsaRev
 	t.lsaTable[key] = adv
@@ -1504,18 +1488,9 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 		domainsByOrigin[ds.NodeID] = append(domainsByOrigin[ds.NodeID], ds.Suffix)
 	}
 
-	var subnet *net.IPNet
-	var subnetStr string
-	var displayClaims []PeerClaimedSubnetEntry
 	for _, cs := range info.ClaimedSubnets {
 		if cs.NodeID == "" {
 			continue
-		}
-		var ipNet *net.IPNet
-		if cs.Subnet != "" {
-			if _, parsed, err := net.ParseCIDR(cs.Subnet); err == nil {
-				ipNet = parsed
-			}
 		}
 		routes := cs.Routes
 		if len(routes) == 0 {
@@ -1524,16 +1499,6 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 		domains := cs.Domains
 		if len(domains) == 0 {
 			domains = domainsByOrigin[cs.NodeID]
-		}
-		if ipNet != nil {
-			displayClaims = append(displayClaims, PeerClaimedSubnetEntry{
-				Subnet:    ipNet,
-				SubnetStr: ipNet.String(),
-				NodeID:    cs.NodeID,
-				Version:   cs.Version,
-				Hop:       cs.Hop,
-				Neighbors: cs.Neighbors,
-			})
 		}
 		// Our own LSA is authoritative and rebuilt on demand; an echoed copy
 		// must never shadow it.
@@ -1620,75 +1585,20 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 		ok, changed := t.upsertLSALocked(adv)
 		accepted = accepted || ok
 		contentChanged = contentChanged || changed
-		// The sender's own advertisement (Hop==0) names the subnet backing its
-		// LinkNIC; P2P already validated it during handshake.
-		if cs.Hop == 0 && cs.NodeID == senderID && ipNet != nil {
-			subnet = ipNet
-			subnetStr = ipNet.String()
-		}
-	}
-
-	// Raw per-peer view for admin/legacy readers (routing reads the LSA table).
-	var routes []PeerRouteEntry
-	seenRoute := make(map[string]bool)
-	addRoute := func(prefix, nodeID string) {
-		_, ipNet, err := net.ParseCIDR(prefix)
-		if err != nil {
-			return
-		}
-		canon := ipNet.String()
-		key := nodeID + "|" + canon
-		if seenRoute[key] {
-			return
-		}
-		seenRoute[key] = true
-		routes = append(routes, PeerRouteEntry{Prefix: ipNet, PrefixStr: canon, NodeID: nodeID})
-	}
-	for _, r := range info.Routes {
-		addRoute(r.Prefix, r.NodeID)
-	}
-	for _, cs := range info.ClaimedSubnets {
-		for _, r := range cs.Routes {
-			addRoute(r, cs.NodeID)
-		}
-	}
-	seenDomain := make(map[string]bool)
-	var domainSuffixes []PeerDomainSuffixEntry
-	addDomain := func(suffix, nodeID string) {
-		key := nodeID + "|" + suffix
-		if suffix == "" || seenDomain[key] {
-			return
-		}
-		seenDomain[key] = true
-		domainSuffixes = append(domainSuffixes, PeerDomainSuffixEntry{Suffix: suffix, NodeID: nodeID})
-	}
-	for _, ds := range info.DomainSuffixes {
-		addDomain(ds.Suffix, ds.NodeID)
-	}
-	for _, cs := range info.ClaimedSubnets {
-		for _, d := range cs.Domains {
-			addDomain(d, cs.NodeID)
-		}
 	}
 
 	// Gossip claim tracing (mesh=debug): shows exactly what a peer told us.
+	// This is wire-level diagnosis only — the peer's address view is derived
+	// from the LSDB above, never from an individual frame.
 	if util.GetModuleLogLevel("mesh") <= util.LogLevelDebug {
 		util.LogModuleDebug("mesh", "[GOSSIP-IN] from=%s claims=%s",
-			senderID, summarizePeerClaims(displayClaims))
+			senderID, summarizeGossipClaims(info.ClaimedSubnets))
 	}
 
-	// Publish a NEW PeerInfo instead of mutating the existing one in place:
-	// readers hold *PeerInfo pointers and read fields without t.mu, so a
-	// replaced pointer keeps every read internally consistent.
-	t.peers[idx] = &PeerInfo{
-		Sender:         peer.Sender,
-		Subnet:         subnet,
-		SubnetStr:      subnetStr,
-		DomainSuffixes: domainSuffixes,
-		Routes:         routes,
-		ClaimedSubnets: displayClaims,
-		LastSeen:       time.Now(),
-	}
+	// Adjacency state is refreshed here; LSA content is not copied into
+	// PeerInfo (see the type comment). Replace the pointer rather than mutating
+	// in place: readers hold *PeerInfo without t.mu.
+	t.peers[idx] = &PeerInfo{Sender: peer.Sender, LastSeen: time.Now()}
 
 	return accepted, contentChanged
 }

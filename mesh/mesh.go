@@ -749,8 +749,8 @@ func (m *MeshManager) SetPolicyRequired(required bool) {
 	}
 }
 
-// checkSubnetConflict checks if our subnet conflicts with any claimed subnet.
-// If our nodeId is numerically smaller, we need to re-select.
+// checkSubnetConflict checks whether our subnet collides with any other
+// origin's subnet in the LSDB. If our nodeID loses the tie-break, re-select.
 // Returns true if we re-selected.
 func (m *MeshManager) checkSubnetConflict() bool {
 	// required 模式下 policy 是 subnet 的唯一权威且保证全网唯一：重选会持久化
@@ -759,40 +759,29 @@ func (m *MeshManager) checkSubnetConflict() bool {
 	if m.topology.PolicyRequired() {
 		return false
 	}
-	// Collect all claimed subnets from topology
+	// 冲突检测的唯一来源是 LSDB（按 origin 的 topology LSA），不看任何单帧。
+	myCanon := identity.CanonicalCIDR(m.subnetStr)
 	usedSubnets := make(map[string]bool)
-	for _, peer := range m.topology.GetAllPeers() {
-		// Peer's own subnet
-		if peer.SubnetStr != "" && peer.SubnetStr != m.subnetStr {
-			usedSubnets[peer.SubnetStr] = true
+	conflict := false
+	for _, l := range m.topology.GetLSAs() {
+		if (l.Type != 0 && l.Type != LSATypeTopology) || l.Origin == "" || l.Origin == m.nodeID || l.Subnet == "" {
+			continue
 		}
-		// Peer's learned claims
-		for _, cs := range peer.ClaimedSubnets {
-			if cs.SubnetStr != m.subnetStr {
-				usedSubnets[cs.SubnetStr] = true
+		canon := identity.CanonicalCIDR(l.Subnet)
+		if canon == "" {
+			continue
+		}
+		if canon == myCanon {
+			// Conflict! Larger nodeID wins; we re-select only if ours is smaller.
+			if compareNodeIDs(m.nodeID, l.Origin) < 0 {
+				conflict = true
 			}
+			continue
 		}
+		usedSubnets[canon] = true
 	}
-
-	// Check if our subnet is claimed by someone else
-	for _, peer := range m.topology.GetAllPeers() {
-		// Check peer's own subnet
-		if peer.SubnetStr == m.subnetStr && peer.NodeID() != m.nodeID {
-			// Conflict! Compare nodeIds — larger wins
-			if compareNodeIDs(m.nodeID, peer.NodeID()) < 0 {
-				// Our nodeId is smaller, we lose — re-select
-				return m.reselectSubnet(usedSubnets)
-			}
-			// Otherwise, they will re-select
-		}
-		// Check peer's learned claims
-		for _, cs := range peer.ClaimedSubnets {
-			if cs.SubnetStr == m.subnetStr && cs.NodeID != m.nodeID {
-				if compareNodeIDs(m.nodeID, cs.NodeID) < 0 {
-					return m.reselectSubnet(usedSubnets)
-				}
-			}
-		}
+	if conflict {
+		return m.reselectSubnet(usedSubnets)
 	}
 	return false
 }
@@ -1113,46 +1102,22 @@ func (m *MeshManager) GetVIPForNode(nodeID string) net.IP {
 	return m.getVIPForNode(nodeID)
 }
 
-// getVIPForNode returns the VIP for a given node ID from the topology.
+// getVIPForNode returns the VIP for a given node ID. The LSDB is the only
+// authority: a node's address is derived from its own LSA, regardless of which
+// frame (or which link) happened to arrive last.
 func (m *MeshManager) getVIPForNode(nodeID string) net.IP {
-	// Check if it's our own node
 	if nodeID == m.nodeID {
 		return m.vip
 	}
-	// Look up in topology
-	for _, peer := range m.topology.GetAllPeers() {
-		if peer.NodeID() == nodeID && peer.Subnet != nil {
-			// VIP is subnet + 1 (first usable IP)
-			baseIP := peer.Subnet.IP.To4()
-			if baseIP != nil {
-				return net.IP{baseIP[0], baseIP[1], baseIP[2], baseIP[3] + 1}
-			}
-		}
-	}
-	return nil
+	return DeriveVIPFromSubnet(m.topology.SubnetForNode(nodeID))
 }
 
-// getSubnetForNode returns the subnet for a given node ID from the topology.
+// getSubnetForNode returns the subnet for a given node ID from the LSDB.
 func (m *MeshManager) getSubnetForNode(nodeID string) *net.IPNet {
-	// Check if it's our own node
 	if nodeID == m.nodeID {
 		return m.subnet
 	}
-	// Look up in topology: direct peer's own subnet first
-	for _, peer := range m.topology.GetAllPeers() {
-		if peer.NodeID() == nodeID && peer.Subnet != nil {
-			return peer.Subnet
-		}
-	}
-	// Then in claimed subnets advertised via gossip (multi-hop owners)
-	for _, peer := range m.topology.GetAllPeers() {
-		for _, cs := range peer.ClaimedSubnets {
-			if cs.NodeID == nodeID {
-				return cs.Subnet
-			}
-		}
-	}
-	return nil
+	return m.topology.SubnetForNode(nodeID)
 }
 
 // getEIPForNode calculates and returns the EIP for a given node ID.
@@ -1742,35 +1707,59 @@ func (m *MeshManager) GetBestPaths() []map[string]interface{} {
 
 func (m *MeshManager) GetTopology() map[string]interface{} {
 	peers := m.topology.GetAllPeers()
+	lsas := m.topology.GetLSAs()
 	peerList := make([]map[string]interface{}, 0, len(peers))
 	for _, p := range peers {
+		nodeID := p.NodeID()
+		// 邻接列表来自 PeerInfo；地址与 LSA 内容一律从 LSDB 派生，部分对账帧
+		// 不会影响这里的展示。
 		entry := map[string]interface{}{
-			"nodeId":   p.NodeID(),
-			"subnet":   p.SubnetStr,
+			"nodeId":   nodeID,
+			"subnet":   "",
 			"lastSeen": p.LastSeen,
 		}
-		if len(p.DomainSuffixes) > 0 {
-			entry["domainSuffixes"] = p.DomainSuffixes
+		if sn := m.topology.SubnetForNode(nodeID); sn != nil {
+			entry["subnet"] = sn.String()
 		}
-		if len(p.Routes) > 0 {
-			routeEntries := make([]map[string]interface{}, 0, len(p.Routes))
-			for _, r := range p.Routes {
-				routeEntries = append(routeEntries, map[string]interface{}{
-					"prefix": r.PrefixStr,
-					"nodeId": r.NodeID,
-				})
+		if l := m.topology.GetLSA(nodeID); l != nil {
+			if len(l.Domains) > 0 {
+				suffixes := make([]PeerDomainSuffixEntry, 0, len(l.Domains))
+				for _, s := range l.Domains {
+					suffixes = append(suffixes, PeerDomainSuffixEntry{Suffix: s, NodeID: nodeID})
+				}
+				entry["domainSuffixes"] = suffixes
 			}
-			entry["routes"] = routeEntries
+			if len(l.Routes) > 0 {
+				routeEntries := make([]map[string]interface{}, 0, len(l.Routes))
+				for _, r := range l.Routes {
+					if _, pn, err := net.ParseCIDR(r); err == nil {
+						routeEntries = append(routeEntries, map[string]interface{}{
+							"prefix": pn.String(),
+							"nodeId": nodeID,
+						})
+					}
+				}
+				if len(routeEntries) > 0 {
+					entry["routes"] = routeEntries
+				}
+			}
 		}
-		if len(p.ClaimedSubnets) > 0 {
-			claimEntries := make([]map[string]interface{}, 0, len(p.ClaimedSubnets))
-			for _, cs := range p.ClaimedSubnets {
-				claimEntries = append(claimEntries, map[string]interface{}{
-					"subnet": cs.SubnetStr,
-					"nodeId": cs.NodeID,
-					"hop":    cs.Hop,
-				})
+		claimEntries := make([]map[string]interface{}, 0, len(lsas))
+		for _, l := range lsas {
+			if (l.Type != 0 && l.Type != LSATypeTopology) || l.Origin == "" || l.Origin == m.nodeID || l.subnetNet == nil {
+				continue
 			}
+			hop := 1
+			if l.Origin == nodeID {
+				hop = 0
+			}
+			claimEntries = append(claimEntries, map[string]interface{}{
+				"subnet": l.Subnet,
+				"nodeId": l.Origin,
+				"hop":    hop,
+			})
+		}
+		if len(claimEntries) > 0 {
 			entry["claimedSubnets"] = claimEntries
 		}
 		peerList = append(peerList, entry)
@@ -1835,16 +1824,17 @@ func (m *MeshManager) GetFullTopology() map[string]interface{} {
 		}
 		nodeSet[peerID] = true
 		peerVIP := ""
-		if p.Subnet != nil {
-			vip := DeriveVIPFromSubnet(p.Subnet)
-			if vip != nil {
+		peerSubnet := ""
+		if sn := m.topology.SubnetForNode(peerID); sn != nil {
+			peerSubnet = sn.String()
+			if vip := DeriveVIPFromSubnet(sn); vip != nil {
 				peerVIP = vip.String()
 			}
 		}
 		nodes = append(nodes, FullTopologyNode{
 			NodeID: peerID,
 			VIP:    peerVIP,
-			Subnet: p.SubnetStr,
+			Subnet: peerSubnet,
 		})
 	}
 
@@ -2260,13 +2250,17 @@ func (m *MeshManager) GetPeers() []MeshPeerInfo {
 		localSeq := p.Sender.GetLocalSeq()
 		avgRTT, lossRate, jitter := m.GetLinkQuality(nodeID, localSeq)
 		_, _, _, _, sampleCount := m.p2p.GetLinkQualityStatsByNodeSeq(nodeID, localSeq)
+		subnetStr := ""
+		if sn := m.topology.SubnetForNode(nodeID); sn != nil {
+			subnetStr = sn.String()
+		}
 
 		result = append(result, MeshPeerInfo{
 			NodeID:      nodeID,
 			LinkKey:     linkKey,
 			LocalSeq:    localSeq,
 			Direct:      true,
-			Subnet:      p.SubnetStr,
+			Subnet:      subnetStr,
 			LastSeen:    p.LastSeen,
 			SRTT:        float64(avgRTT) / float64(time.Millisecond), // Preserve sub-millisecond precision
 			Jitter:      jitter,
@@ -2282,29 +2276,13 @@ func (m *MeshManager) ResolveMeshDomain(domain string) net.IP {
 	if nodeID == "" {
 		return nil
 	}
-	// Check direct peers first
-	for _, peer := range m.topology.GetAllPeers() {
-		if peer.NodeID() == nodeID && peer.Subnet != nil {
-			vip := DeriveVIPFromSubnet(peer.Subnet)
-			if vip != nil {
-				util.LogModuleDebug("mesh", "[MESH] DNS resolve: %s -> %s", domain, vip)
-			}
-			return vip
-		}
+	// nodeID 的地址唯一来源是 LSDB 中该 origin 自己的 LSA，与哪条链路/哪一帧
+	// 最后到达无关。
+	vip := DeriveVIPFromSubnet(m.getSubnetForNode(nodeID))
+	if vip != nil {
+		util.LogModuleDebug("mesh", "[MESH] DNS resolve: %s -> %s", domain, vip)
 	}
-	// Check claimed subnets from all peers (for indirect nodes)
-	for _, peer := range m.topology.GetAllPeers() {
-		for _, cs := range peer.ClaimedSubnets {
-			if cs.NodeID == nodeID && cs.Subnet != nil {
-				vip := DeriveVIPFromSubnet(cs.Subnet)
-				if vip != nil {
-					util.LogModuleDebug("mesh", "[MESH] DNS resolve: %s -> %s (via %s)", domain, vip, peer.NodeID())
-				}
-				return vip
-			}
-		}
-	}
-	return nil
+	return vip
 }
 
 // subnetOverlapsOther 判断 origin 的 subnet 是否与另一个节点的授权 subnet
@@ -2755,12 +2733,8 @@ func (m *MeshManager) recomputeRoutes() {
 		if peer.Sender == nil {
 			continue
 		}
-		var suffixes []string
-		for _, entry := range peer.DomainSuffixes {
-			suffixes = append(suffixes, entry.Suffix)
-		}
-		if len(suffixes) > 0 {
-			util.LogModuleInfo("mesh", "[MESH] domain trie: peer %s suffixes=%v", peer.Sender.GetNodeID(), suffixes)
+		if l := m.topology.GetLSA(peer.Sender.GetNodeID()); l != nil && len(l.Domains) > 0 {
+			util.LogModuleInfo("mesh", "[MESH] domain trie: peer %s suffixes=%v", peer.Sender.GetNodeID(), l.Domains)
 		}
 	}
 	// Log auto-generated nodeID.phn entries
@@ -2836,56 +2810,41 @@ func (m *MeshManager) findNextHops(dstIP net.IP) []PeerWithHop {
 	return result
 }
 
-// findNextHopsFallback is the fallback logic when Dijkstra paths are not available.
-// Returns ALL peers carrying a claim for the target (including multiple links to
-// the same node); multi-link load balancing is handled by SendToNode (§2.8).
-// The Hop field is only the handshake marker, so ties fall through to link cost.
+// findNextHopsFallback is the fallback logic when Dijkstra paths are not
+// available. The LSDB is the only source: a direct peer is a candidate when it
+// is the target itself, or when it is the neighbor we learned the target's LSA
+// from (NodeLSA.via). Returns ALL links to each candidate for load balancing.
 func (m *MeshManager) findNextHopsFallback(targetNodeIDs []string, peers []*PeerInfo) []PeerWithHop {
-	type peerWithHop struct {
-		peer PeerSender
-		hop  int
+	seen := make(map[PeerSender]bool)
+	var result []PeerWithHop
+	add := func(sender PeerSender) {
+		if sender == nil || seen[sender] {
+			return
+		}
+		seen[sender] = true
+		result = append(result, PeerWithHop{Peer: sender, Hop: 1})
 	}
-	var candidates []peerWithHop
-
 	for _, targetNodeID := range targetNodeIDs {
 		if targetNodeID == m.nodeID {
 			continue
+		}
+		via := ""
+		if l := m.topology.GetLSA(targetNodeID); l != nil {
+			via = l.via
 		}
 		for _, peer := range peers {
 			if peer.Sender == nil {
 				continue
 			}
-			if peer.NodeID() == targetNodeID {
-				candidates = append(candidates, peerWithHop{peer.Sender, 1})
-				continue
-			}
-			for _, cs := range peer.ClaimedSubnets {
-				if cs.NodeID == targetNodeID {
-					candidates = append(candidates, peerWithHop{peer.Sender, cs.Hop})
-					break
-				}
+			nodeID := peer.NodeID()
+			if nodeID == targetNodeID || (via != "" && nodeID == via) {
+				add(peer.Sender)
 			}
 		}
 	}
-
-	if len(candidates) == 0 {
-		return nil
-	}
-
-	// Sort by hop count (lowest first), then by peer ID for deterministic ordering
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].hop != candidates[j].hop {
-			return candidates[i].hop < candidates[j].hop
-		}
-		return candidates[i].peer.GetNodeID() < candidates[j].peer.GetNodeID()
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Peer.GetNodeID() < result[j].Peer.GetNodeID()
 	})
-
-	// Return ALL candidates (no deduplication) for multi-link load balancing
-	result := make([]PeerWithHop, len(candidates))
-	for i, c := range candidates {
-		result[i] = PeerWithHop{Peer: c.peer, Hop: c.hop}
-	}
-
 	return result
 }
 

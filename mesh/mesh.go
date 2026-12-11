@@ -145,6 +145,11 @@ type P2PTransport interface {
 	GetChannelDropStats() (peerStats map[string]struct {
 		DataDrops      uint64
 		ControlChDrops uint64
+		ReadDrops      uint64
+		LaneDrops      uint64
+		PrimaryDrops   uint64
+		BudgetDrops    uint64
+		DataQueueDrops uint64
 	}, meshInboundDrops uint64)
 }
 
@@ -3966,6 +3971,11 @@ func (m *MeshManager) GetLinkNICStats() map[string]struct {
 func (m *MeshManager) GetChannelDropStats() (peerStats map[string]struct {
 	DataDrops      uint64
 	ControlChDrops uint64
+	ReadDrops      uint64
+	LaneDrops      uint64
+	PrimaryDrops   uint64
+	BudgetDrops    uint64
+	DataQueueDrops uint64
 }, meshInboundDrops uint64) {
 	if m.p2p == nil {
 		return nil, 0

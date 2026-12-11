@@ -53,6 +53,9 @@
 | v55 | allowAny 下 prefix 不得覆盖他人 subnet | 15 台统一 |
 | v56 | 删除 v1/v2 签名兼容，v3-only | 按本流程发布 |
 | v57 | `nodeID.phn` DNS 直接返回控制台 LIP（subnet+9） | 按本流程发布 |
+| v58 | stripe 入站 dispatch 队列 64→2048 | 按本流程发布 |
+| v59 | primary drops 纳入拥塞控制（深度 128 试验） | 未部署，被 v60 取代 |
+| v60 | primary 深度保持 32，drops 计入 drop-rate | 按本流程发布 |
 
 ## 5. 运维注意
 

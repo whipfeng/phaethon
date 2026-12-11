@@ -2232,10 +2232,33 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 			e2eModeUpdated = true
 		}
 		if subnet, ok := updates["subnet"].(string); ok && subnet != "" {
+			_, sn, err := net.ParseCIDR(subnet)
+			if err != nil {
+				httpError(w, "subnet 不合法: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			networkStr := meshCfg.GetNetwork()
+			if n, ok := updates["network"].(string); ok && n != "" {
+				networkStr = n
+			}
+			if _, nn, err := net.ParseCIDR(networkStr); err == nil {
+				if err := mesh.ValidateSubnetInNetwork(sn, nn); err != nil {
+					httpError(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+			}
 			meshCfg.Subnet = subnet
 		}
 		if network, ok := updates["network"].(string); ok && network != "" {
 			meshCfg.Network = network
+		}
+		if n, ok := updates["subnet-prefix-len"].(float64); ok {
+			v := int(n)
+			if v != 0 && (v < 8 || v > 30) {
+				httpError(w, "subnet-prefix-len 仅支持 0 或 8-30", http.StatusBadRequest)
+				return
+			}
+			meshCfg.SubnetPrefixLen = v
 		}
 		if domainSuffixes, ok := updates["domain-suffixes"].([]interface{}); ok {
 			suffixes := make([]string, 0, len(domainSuffixes))

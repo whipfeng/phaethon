@@ -86,6 +86,9 @@ func NewFakeIPPoolWithSubnet(subnet *net.IPNet, skip int) *FakeIPPool {
 		p.disabled = true
 		util.LogModuleError("dns", "[FAKEIP] pool %s has no allocatable address (subnet=%s skip=%d): fake-IP disabled",
 			subnet.String(), subnet.String(), skip)
+	} else if len(free) < 256 {
+		util.LogModuleWarn("dns", "[FAKEIP] pool %s has only %d allocatable fake-IPs (subnet=%s /%d): a small per-node prefix may exhaust fakeIPs",
+			subnet.String(), len(free), subnet.String(), ones)
 	}
 	return p
 }

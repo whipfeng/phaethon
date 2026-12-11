@@ -222,6 +222,11 @@ const (
 	// CapabilityCertSync means the peer supports digest/request certificate
 	// distribution instead of full per-frame bundles.
 	CapabilityCertSync = "cert-sync-v1"
+	// CapabilityGossipIncremental means the peer can reconstruct the LSDB from
+	// bootstrap + incremental UPDATE frames and repair gaps via Digests/pull.
+	// Only peers declaring it receive event-driven incremental floods; others
+	// keep receiving the full LSDB.
+	CapabilityGossipIncremental = "gossip-incremental-v1"
 )
 
 // CertDigest is an unauthenticated cache hint; the DER itself is still checked
@@ -349,6 +354,10 @@ type NodeLSA struct {
 	SigV3      []byte
 	V3Verified bool
 
+	// rev 是本条 LSA 最近一次入表/更新时的 Topology.lsaRev 快照，供增量洪泛
+	// （ChangedSince）判断"该条目是否已经广播过"。
+	rev uint64
+
 	// Unverified 标记（设计 §10 步二）：optional 混跑期接受的无签名/无法验签
 	// LSA。required 模式（S9）将拒绝此类 LSA；观测口径见 UnverifiedOrigins。
 	Unverified bool
@@ -436,6 +445,9 @@ type Topology struct {
 	certParseCache map[string]*x509.Certificate
 	// certRequested 防止目录摘要不一致时每个 gossip 周期重复拉取同一证书。
 	certRequested map[string]certRequestState
+	// lsaRev 是 LSDB 变更水位：每次条目入表/更新自增，条目记录入表时的值。
+	// 增量洪泛据此只发送水位之后变化的 LSA（gossip 增量 Phase 1）。
+	lsaRev uint64
 }
 
 // NewTopology creates an empty topology owned by selfID.
@@ -491,9 +503,12 @@ func (t *Topology) loadPersistedRosterLocked() {
 	if best == nil {
 		return
 	}
-	t.lsaTable[lsaKey{typ: LSATypeRoster, origin: RosterOrigin}] = &NodeLSA{
+	lsa := &NodeLSA{
 		Type: LSATypeRoster, Origin: RosterOrigin, Version: best.Epoch, Roster: best,
 	}
+	t.lsaRev++
+	lsa.rev = t.lsaRev
+	t.lsaTable[lsaKey{typ: LSATypeRoster, origin: RosterOrigin}] = lsa
 	if db.IsInitialized() {
 		if raw, err := json.Marshal(best); err == nil {
 			_ = db.PutMeshRoster(raw)
@@ -515,9 +530,12 @@ func (t *Topology) loadPersistedPolicyLocked() {
 	if best == nil {
 		return
 	}
-	t.lsaTable[lsaKey{typ: LSATypePolicy, origin: PolicyOrigin}] = &NodeLSA{
+	lsa := &NodeLSA{
 		Type: LSATypePolicy, Origin: PolicyOrigin, Version: best.Epoch, Policy: best,
 	}
+	t.lsaRev++
+	lsa.rev = t.lsaRev
+	t.lsaTable[lsaKey{typ: LSATypePolicy, origin: PolicyOrigin}] = lsa
 	if db.IsInitialized() {
 		if raw, err := json.Marshal(best); err == nil {
 			_ = db.PutMeshPolicy(raw)
@@ -1204,6 +1222,8 @@ func (t *Topology) upsertLSALocked(adv *NodeLSA) (accepted, contentChanged bool)
 	}
 	changed := !ok || !lsaContentEqual(cur, adv)
 	adv.LastSeen = time.Now()
+	t.lsaRev++
+	adv.rev = t.lsaRev
 	t.lsaTable[key] = adv
 	if adv.Type == LSATypeRoster && adv.Roster != nil && db.IsInitialized() {
 		if raw, err := json.Marshal(adv.Roster); err == nil {
@@ -1216,6 +1236,24 @@ func (t *Topology) upsertLSALocked(adv *NodeLSA) (accepted, contentChanged bool)
 		}
 	}
 	return true, changed
+}
+
+// ChangedSince returns the LSAs that entered or changed after the given
+// watermark, plus the current watermark. It is the delta source for
+// incremental flooding (gossip Phase 1): a caller that tracks the last
+// watermark it broadcast sends exactly these entries and then stores the
+// returned rev. Pruned entries are intentionally absent — receivers age them
+// out by TTL, so there is no withdraw frame.
+func (t *Topology) ChangedSince(since uint64) ([]*NodeLSA, uint64) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	out := make([]*NodeLSA, 0)
+	for _, l := range t.lsaTable {
+		if l.rev > since {
+			out = append(out, l)
+		}
+	}
+	return out, t.lsaRev
 }
 
 // lsaContentEqual compares the routable content of two advertisements,

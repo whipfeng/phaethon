@@ -64,3 +64,25 @@ TUN 模式下，任何被 mesh DNS 分配 fake-IP 的域名，从本机发起的
 
 - 不改变 fake-IP 分配/回收策略与规则匹配优先级；
 - 不处理启动期包同步的瞬时 SYN 失败（已有 5 分钟兜底重试）。
+
+## 6. 验证记录（2026-12-12，本机）
+
+部署版本：`v0.8.7-67-g8724d4e3`（本机 pkg 升级并重启）。
+
+修复前：
+
+- `curl https://www.baidu.com` → `HTTP 000`，约 0.03s 失败；
+- 连接日志：`originalDstAddr=www.baidu.com`、`dstAddr=localhost`、
+  `proxy=LOCAL`、`status=ok`（被本地控制台接走）。
+
+修复后：
+
+- `curl https://www.baidu.com` → `HTTP 200`，约 0.21s；
+- 连接日志：`originalDstAddr=www.baidu.com`、`dstAddr=www.baidu.com`、
+  `proxy=DIRECT`、`status=ok`；
+- 另取一个未 hosts 固定的域名，同样 `proxy=DIRECT` 并成功建连；
+- 拓扑：本节点视角 14 节点 / 58 边 / 25 路由 / 13 路径；`win` 节点离线
+  （qg 视角同样缺失，与本修复无关）。
+
+单测：`handler` 包 `TestLocalMeshServiceKind` 通过；全仓 `go test ./...` 通过。
+

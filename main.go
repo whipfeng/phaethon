@@ -304,16 +304,15 @@ func run(prev *activeResources) (*activeResources, error) {
 
 		// Determine subnet prefix length:
 		// - If config has an explicit subnet, use its prefix length
-		// - Otherwise, default to network_prefix + 8 (256 possible subnets)
+		// - Otherwise, default to network_prefix + 8 (legacy auto-allocation)
+		// The node subnet itself is free-form (arbitrary CIDR/prefix length,
+		// not required to be inside the network pool).
 		networkPrefixLen, _ := meshNetwork.Mask.Size()
 		subnetPrefixLen := networkPrefixLen + 8
 		if cfgSubnet := meshConfig.GetSubnet(); cfgSubnet != "" {
 			if _, cfgNet, err := net.ParseCIDR(cfgSubnet); err == nil {
 				subnetPrefixLen, _ = cfgNet.Mask.Size()
 			}
-		}
-		if subnetPrefixLen <= networkPrefixLen || subnetPrefixLen >= 32 {
-			return nil, fmt.Errorf("mesh subnet prefix /%d invalid for network /%d", subnetPrefixLen, networkPrefixLen)
 		}
 
 		// 身份强制模式门禁（设计 §10 步三）：required 且身份未部署 → 拒绝入网。
@@ -375,7 +374,7 @@ func run(prev *activeResources) (*activeResources, error) {
 		if err != nil {
 			return nil, fmt.Errorf("mesh subnet invalid: %w", err)
 		}
-		if err := mesh.ValidateSubnetInNetwork(meshSubnet, meshNetwork); err != nil {
+		if err := mesh.ValidateNodeSubnet(meshSubnet); err != nil {
 			return nil, err
 		}
 		vip := mesh.DeriveVIPFromSubnet(meshSubnet)

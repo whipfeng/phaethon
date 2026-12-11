@@ -63,7 +63,13 @@ func (t *routeTrie) Insert(prefix *net.IPNet, route *MeshRoute) {
 func (t *routeTrie) Lookup(ip net.IP) *MeshRoute {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	return t.lookupFast(ip)
+}
 
+// lookupFast is the lock-free form used by the data path. It is only safe on a
+// trie that has been published (route tables are immutable once swapped in via
+// atomic.Value; Insert happens during construction only).
+func (t *routeTrie) lookupFast(ip net.IP) *MeshRoute {
 	ip4 := ip.To4()
 	if ip4 == nil {
 		return nil

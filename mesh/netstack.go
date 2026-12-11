@@ -40,7 +40,8 @@ type ForwarderCallbacks struct {
 	// LookupModeB looks up a Mode B registration by destination.
 	// proto is 6 for TCP, 17 for UDP.
 	LookupModeB func(proto int, dstIP net.IP, dstPort, srcPort uint16) (clientAddr, inbound string, mapping *config.Mapping)
-	// IsMeshIP checks if an IP belongs to the mesh network.
+	// IsMeshIP reports whether an IP belongs to a node's assigned mesh subnet
+	// (LSDB ownership), not the configured network pool.
 	IsMeshIP func(ip net.IP) bool
 	// StatsNotify is called when packet counters change.
 	StatsNotify func()
@@ -62,9 +63,6 @@ type Netstack struct {
 	// Multi-link load balancing: round-robin across links to the same node
 	linkSelectMu  sync.Mutex
 	linkSelectIdx map[string]int // per-node round-robin index
-
-	// Overall mesh network (e.g., 100.0.0.0/8) for identifying mesh IPs
-	meshNetwork *net.IPNet
 
 	// Addresses derived from mesh subnet
 	addr    tcpip.Address // hostIP (.2) - TUN adapter OS side
@@ -174,15 +172,14 @@ func (n *Netstack) LinkEP() *channel.Endpoint {
 	return n.linkEP
 }
 
-// SetMeshNetwork sets the overall mesh network range (e.g., 100.0.0.0/8)
-// used by writeLoop and the RouteSelector to identify mesh IPs.
-func (n *Netstack) SetMeshNetwork(network *net.IPNet) {
-	n.meshNetwork = network
-}
-
 // SetMeshManager sets the mesh manager for route decisions and peer Link NICs.
 func (n *Netstack) SetMeshManager(meshMgr *MeshManager) {
 	n.meshMgr = meshMgr // Store for RouteSelector
+	if meshMgr != nil {
+		// Mesh-internal = belongs to an assigned node subnet (LSDB ownership),
+		// never the configured pool. Used by handler/dial classification too.
+		n.isMeshIPFunc = meshMgr.IsMeshSubnetAddress
+	}
 	// Set route change callback to invalidate cached RouteSelector decisions (per design §2.5).
 	if meshMgr != nil {
 		meshMgr.SetOnRouteChange(func() {
@@ -221,7 +218,7 @@ func (n *Netstack) SetMeshManager(meshMgr *MeshManager) {
 				SelectRoute: n.selectRouteFunc(meshMgr),
 				// D27: mesh destination without a usable route is dropped and
 				// counted instead of being absorbed as an unknown local target.
-				MeshNetwork: meshMgr.GetMeshSubnet(),
+				IsMeshSubnet: meshMgr.IsMeshSubnetAddress,
 				OnMeshUnreachable: func(dst net.IP) {
 					n.MeshUnreachableDrops.Add(1)
 					if n.callbacks.StatsNotify != nil {
@@ -407,11 +404,6 @@ func (n *Netstack) SetLocalMeshVIPFunc(f func(ip net.IP) bool) {
 	n.isLocalMeshVIP = f
 }
 
-// SetIsMeshIPFunc sets the function to check if an IP belongs to the mesh network.
-func (n *Netstack) SetIsMeshIPFunc(f func(ip net.IP) bool) {
-	n.isMeshIPFunc = f
-}
-
 // SetLookupDomainFunc sets the function to look up domain name from FakeIP.
 func (n *Netstack) SetLookupDomainFunc(f func(ip string) string) {
 	n.lookupDomainFunc = f
@@ -483,11 +475,10 @@ func (n *Netstack) selectRouteFunc(meshMgr *MeshManager) SelectRouteFunc {
 
 			localNodeID := meshMgr.GetNodeID()
 
-			// Branch 2: mesh prefix. A mesh prefix has exactly one owner by
-			// construction, so there is no owner election and no sticky: the
-			// selector just forwards to that node's next-hop Link NIC. The
-			// source dimension does not apply here.
-			if n.meshNetwork != nil && n.meshNetwork.Contains(route.Prefix.IP) {
+			// Branch 2: mesh prefix. The route is classified by ownership at
+			// table-build time (an assigned node subnet), not by containment in
+			// a configured pool: node subnets may be planned arbitrarily.
+			if route.Kind == RouteKindMeshSubnet {
 				targetNodeID := meshMgr.SelectMeshOwner(route.Entries)
 				if targetNodeID == "" {
 					util.LogModuleDebug("route", "[SELECT-ROUTE] dst=%s prefix=%s no_mesh_owner", dst, route.Prefix)
@@ -571,11 +562,12 @@ func (n *Netstack) selectRouteFunc(meshMgr *MeshManager) SelectRouteFunc {
 	}
 }
 
-// IsMeshUnreachable reports whether dst belongs to the mesh network but has no
-// usable route right now (link down or topology not converged, D27). Local
-// subnet addresses (VIP/GIP/hostIP/fakeIP) are never considered unreachable.
+// IsMeshUnreachable reports whether dst belongs to a node's assigned mesh
+// subnet but has no usable route right now (link down or topology not
+// converged, D27). Local subnet addresses (VIP/GIP/hostIP/fakeIP) are never
+// considered unreachable.
 func (n *Netstack) IsMeshUnreachable(dst net.IP) bool {
-	if dst == nil || n.meshNetwork == nil || !n.meshNetwork.Contains(dst) {
+	if dst == nil || n.meshMgr == nil || !n.meshMgr.IsMeshSubnetAddress(dst) {
 		return false
 	}
 	if n.meshSubnet != nil && n.meshSubnet.Contains(dst) {
@@ -1065,7 +1057,8 @@ func (n *Netstack) InjectInbound(proto tcpip.NetworkProtocolNumber, data []byte)
 	n.linkEP.InjectInbound(proto, pkt)
 }
 
-// IsMeshIP checks if an IP belongs to the mesh network.
+// IsMeshIP checks if an IP belongs to a node's assigned mesh subnet (LSDB
+// ownership), not the configured network pool.
 func (n *Netstack) IsMeshIP(ip net.IP) bool {
 	if n.isMeshIPFunc != nil {
 		return n.isMeshIPFunc(ip)
@@ -2251,7 +2244,7 @@ func (n *Netstack) handleWriteLoopPacket(pkt *stack.PacketBuffer) bool {
 	// such a destination on NIC 1 means routing sent it the wrong way
 	// (nothing in the route table can produce this) — drop it rather than
 	// loop it back through the TUN.
-	if n.meshNetwork != nil && n.meshNetwork.Contains(dstIP) &&
+	if n.meshMgr != nil && n.meshMgr.IsMeshSubnetAddress(dstIP) &&
 		(n.meshSubnet == nil || !n.meshSubnet.Contains(dstIP)) {
 		if pktNum < 50 || pktNum%1000 == 0 || isGIPSrc || isGIPDst {
 			util.LogModuleWarn("netstack", "[WRITELOOP] dropped mesh-destined pkt#%d on TUN egress: %s -> %s (should egress via Link NIC)",

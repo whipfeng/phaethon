@@ -176,15 +176,6 @@ func startEngine(meshMgr *mesh.MeshManager, meshConfig *config.MeshConfig, admin
 		// Tunnel NICs handle IPIP encapsulation, route table directs traffic appropriately
 		ns.SetMeshConfig(allVIPs)
 
-		// Set the overall mesh network range for RouteSelector
-		meshNetwork := meshMgr.GetNetwork()
-		if meshNetwork != nil {
-			ns.SetMeshNetwork(meshNetwork)
-			util.LogModuleInfo("engine", "Mesh network range set: %s", meshNetwork.String())
-		} else {
-			util.LogModuleWarn("engine", "Mesh network is nil")
-		}
-
 		// Share Mode B table globally and with netstack
 		ns.SetModeBTable(modeBTable)
 		dialer.GlobalModeBTable = modeBTable
@@ -270,7 +261,10 @@ func startEngine(meshMgr *mesh.MeshManager, meshConfig *config.MeshConfig, admin
 
 		meshMgr.Start(ns, p2p.GlobalP2PManager)
 
-		// Configure netstack with mesh manager (Link NICs + RouteSelector)
+		// Configure netstack with mesh manager (Link NICs + RouteSelector).
+		// Mesh-internal classification is ownership-based (assigned node
+		// subnets from the LSDB), not a configured pool: node subnets may be
+		// planned as arbitrary, non-contiguous CIDRs.
 		ns.SetMeshManager(meshMgr)
 		util.LogModuleInfo("engine", "Mesh manager configured on netstack (Link NICs + RouteSelector)")
 

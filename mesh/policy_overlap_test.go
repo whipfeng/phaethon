@@ -16,9 +16,9 @@ func routeOwners(m *MeshManager, prefix string) []string {
 	return nil
 }
 
-// TestAllowAnyPrefixCannotHijackMeshSubnet：allowAny 下也不能宣告落在 mesh
-// 网络内、与他人 subnet 重叠的 prefix；外部前缀（0.0.0.0/0、192.0.2.0/24）
-// 仍可作为 egress 路由保留。
+// TestAllowAnyPrefixCannotHijackMeshSubnet：allowAny 下不能宣告等于或比他人
+// subnet 更具体的 prefix（会赢最长前缀）；严格超网（100.64.0.0/16）与外部前缀
+// （0.0.0.0/0、192.0.2.0/24）可以作为 egress 路由保留。
 func TestAllowAnyPrefixCannotHijackMeshSubnet(t *testing.T) {
 	m := newTestMeshManager(t, "self", "100.64.1.0/24", nil)
 	installPolicy(t, m.topology, PolicyLSA{Epoch: 1, Entries: []PolicyEntry{
@@ -37,7 +37,7 @@ func TestAllowAnyPrefixCannotHijackMeshSubnet(t *testing.T) {
 		Routes: []string{
 			"100.64.10.0/24",   // 等于 nodeY 的 subnet
 			"100.64.10.128/25", // 落在 nodeY subnet 内（更具体，会赢最长前缀）
-			"100.64.0.0/16",    // 覆盖 self/nodeX/nodeY
+			"100.64.0.0/16",    // 严格超网：LPM 仍优先各节点 subnet，允许
 			"192.0.2.0/24",     // 外部前缀，允许
 			"0.0.0.0/0",        // 外部默认路由，允许
 			"100.64.9.0/24",    // 自己的 subnet，允许
@@ -48,12 +48,12 @@ func TestAllowAnyPrefixCannotHijackMeshSubnet(t *testing.T) {
 	}
 	m.recomputeRoutes()
 
-	for _, p := range []string{"100.64.10.0/24", "100.64.10.128/25", "100.64.0.0/16"} {
+	for _, p := range []string{"100.64.10.0/24", "100.64.10.128/25"} {
 		if owners := routeOwners(m, p); len(owners) != 0 {
 			t.Fatalf("%s must be dropped as subnet hijack, owners=%v", p, owners)
 		}
 	}
-	for _, p := range []string{"192.0.2.0/24", "0.0.0.0/0"} {
+	for _, p := range []string{"192.0.2.0/24", "0.0.0.0/0", "100.64.0.0/16"} {
 		owners := routeOwners(m, p)
 		if len(owners) != 1 || owners[0] != "nodeX" {
 			t.Fatalf("%s owners=%v, want [nodeX]", p, owners)

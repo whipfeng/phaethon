@@ -84,11 +84,13 @@ type RouteSelectorConfig struct {
 	// callback.
 	SelectRoute SelectRouteFunc
 
-	// MeshNetwork is the overall mesh range (e.g. 100.0.0.0/8). When a
-	// destination falls inside it but no route exists (link down, topology not
-	// converged), the packet is explicitly dropped and reported instead of
-	// being silently absorbed as an unknown local destination (D27).
-	MeshNetwork *net.IPNet
+	// IsMeshSubnet reports whether dst belongs to a node's assigned mesh
+	// subnet (LSDB ownership). When true but no route matched (link down,
+	// topology not converged), the packet is explicitly dropped and reported
+	// instead of being silently absorbed as an unknown local destination (D27).
+	// The configured network pool is deliberately not used: node subnets are
+	// planned arbitrarily and need not share one network.
+	IsMeshSubnet func(ip net.IP) bool
 	// OnMeshUnreachable is invoked for each such drop (counter/log hook).
 	OnMeshUnreachable func(dst net.IP)
 }
@@ -193,12 +195,12 @@ func NewRouteSelector(cfg *RouteSelectorConfig) stack.RouteSelector {
 			}
 		}
 
-		// Branch 4a (D27): the destination belongs to the mesh network but no
+		// Branch 4a (D27): the destination is an assigned mesh subnet but no
 		// route matched — the link is down or the topology has not converged.
 		// Drop it explicitly (counted) instead of treating it as an unknown
 		// local destination, so the failure is visible and the upper layer can
 		// retry once routing recovers.
-		if cfg.MeshNetwork != nil && cfg.MeshNetwork.Contains(dstIP) {
+		if cfg.IsMeshSubnet != nil && cfg.IsMeshSubnet(dstIP) {
 			if cfg.OnMeshUnreachable != nil {
 				cfg.OnMeshUnreachable(dstIP)
 			}

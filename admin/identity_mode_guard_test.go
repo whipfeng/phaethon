@@ -94,14 +94,27 @@ func TestMeshConfigNodeIDGuard(t *testing.T) {
 		t.Fatalf("persisted policy-mode = %+v, err=%v", persisted, err)
 	}
 
-	// PUT subnet 不在 mesh network 内 → 400。
+	// 节点网段可任意规划：不在 network 池内（100.0.0.0/8）也应接受。
 	body, _ = json.Marshal(map[string]interface{}{
 		"subnet": "10.0.0.0/16",
 	})
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/config/mesh", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT arbitrary subnet: status %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	if persisted, err := db.GetMeshConfig(); err != nil || persisted == nil || persisted.Subnet != "10.0.0.0/16" {
+		t.Fatalf("persisted subnet = %+v, err=%v", persisted, err)
+	}
+
+	// 小于 /28 的网段放不下 .1/.2/.3/.4/.9 固定偏移 → 400。
+	body, _ = json.Marshal(map[string]interface{}{
+		"subnet": "10.0.0.0/29",
+	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/config/mesh", bytes.NewReader(body)))
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("PUT out-of-network subnet: status %d, want 400", rec.Code)
+		t.Fatalf("PUT too-small subnet: status %d, want 400", rec.Code)
 	}
 
 	// PUT 非法 e2e-mode → 400。

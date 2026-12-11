@@ -1,0 +1,66 @@
+# Mesh fake-IP 入站被误判为本地 mesh 服务（修复方案）
+
+> 版本: 0.1.0
+> 日期: 2026-12-12
+> 状态: ACTIVE
+> 负责人: Phaethon Dev
+
+## 变更记录
+
+| 版本 | 日期 | 变更内容 | 作者 |
+|------|------|----------|------|
+| 0.1.0 | 2026-12-12 | 初始版本：根因、修复与验证方案 | Phaethon Dev |
+
+## 1. 现象
+
+TUN 模式下，任何被 mesh DNS 分配 fake-IP 的域名，从本机发起的 TCP 连接快速失败：
+
+- `https://example.com`（未被 hosts 固定）解析到本机 subnet 内的 fake-IP；
+- `curl` 在 0.03s 内返回 `HTTP 000`，或建立后 TLS 证书不匹配；
+- 连接日志中该连接呈现 `originalDstAddr=<domain>`、`dstAddr=localhost`、
+  `proxy=LOCAL`、`status=ok`。
+
+## 2. 根因（日志实锤）
+
+1. fake-IP 池按**本节点 subnet** 创建（`mesh/mesh.go` `NewFakeIPPoolWithSubnet(subnet, 9)`），
+   因此任意 fake-IP 都落在本节点 subnet 内。
+2. `2b61632d`（路由按节点 subnet 归属分类）在 `netstack.SetMeshManager` 中把
+   `isMeshIPFunc` 接为 `MeshManager.IsMeshSubnetAddress`；该函数对“属于任一已分配
+   节点 subnet”的地址返回 true，fake-IP 因此被判为 mesh 内地址。
+3. `handler/connection_handler.go` 的本地 mesh 兜底（VIP / 控制台 LIP / 节点 subnet）
+   用 `isMeshIP(dst)` 决定 `localNodeDomain`。fake-IP 命中后，连接被直接交给本地
+   内置控制台（443）而不是规则匹配与代理拨号。
+4. v65 之前 `isMeshIPFunc` 未接线（nil），该分支从不命中，所以问题在 `2b61632d`
+   之后出现，属于回归。
+
+补充：启动期日志中的
+`[TCP-SYN-SEND] ... <peer-LIP>:443 err=operation aborted`
+是 peer 注册后 2s 触发的包同步（`SyncFromPeer`）在链路/路由刚建立时的瞬时失败，
+与 fake-IP 入站无关，不在本方案范围内。
+
+## 3. 修复
+
+把本地 mesh 服务兜底收敛为一个分类函数，并明确语义：
+
+- **fake-IP 还原成功（domain 非空）→ 永远不是本地 mesh 服务**，继续规则匹配/代理；
+- 仅地址形态（domain 为空）的 VIP、控制台 LIP（subnet+9）、节点 subnet 才本地服务。
+
+实现：`ConnectionHandler.localMeshServiceKind(dstAddr, domain)` 返回
+`vip|console|subnet|""`，`domain != ""` 时直接返回空；`HandleConn` 统一调用，
+保留分类日志。UDP 路径不含该兜底，无需改动。
+
+不改 hosts 直连条目、不改静态路由、不改 fake-IP 分配与回收。
+
+## 4. 验证
+
+- 修复前：`https://www.baidu.com`（fake-IP 探针）`HTTP 000`；连接日志
+  `dstAddr=localhost / proxy=LOCAL`。
+- 修复后：同一探针 `HTTP 200`；连接日志 `originalDstAddr=www.baidu.com`，
+  `dstAddr` 为真实目标地址，`proxy=DIRECT` 或规则命中的代理。
+- 单测：fake-IP + domain → 不是本地 mesh；地址形态的 VIP/console/subnet
+  分别返回对应分类；非 mesh 地址返回空。
+
+## 5. 非目标
+
+- 不改变 fake-IP 分配/回收策略与规则匹配优先级；
+- 不处理启动期包同步的瞬时 SYN 失败（已有 5 分钟兜底重试）。

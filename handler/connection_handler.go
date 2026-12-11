@@ -162,31 +162,17 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 		util.LogModuleDebug("handler", "[TCP-DEBUG] [%s] localNodeDomain check skipped: domain=%q localMeshNodeID=%q", corrID, domain, h.localMeshNodeID)
 	}
 
-	// Phaethon patch #13: Check if dstAddr is one of our own mesh VIPs.
-	// When a connection arrives via mesh P2P to our own VIP (e.g., 100.79.0.10),
-	// domain is empty (not a fake-IP), so the nodeID.phn check above doesn't fire.
-	// Serve it via admin handler directly.
-	if !localNodeDomain && h.localMeshVIPs != nil {
-		if h.localMeshVIPs[dstAddr] {
+	// Local mesh service fallbacks: VIP, console LIP (subnet+9) and any
+	// assigned node subnet. These apply only to address-form destinations: a
+	// destination restored from the fake-IP pool (domain != "") is a proxied
+	// domain target and must proceed to rule matching. Fake-IPs are allocated
+	// inside the node's own subnet, so treating them as mesh addresses sent
+	// every proxied connection to the local console.
+	if !localNodeDomain {
+		if kind := h.localMeshServiceKind(dstAddr, domain); kind != "" {
 			localNodeDomain = true
-			util.LogModuleDebug("handler", "[TCP-DEBUG] [%s] dstAddr %s is local mesh VIP -> will serve via admin handler", corrID, dstAddr)
-		}
-	}
-
-	// 控制台静态地址（subnet+9，设计 docs/plans/node-task-orchestration-design.md §5）：
-	// 节点间控制面按 nodeID→subnet 纯计算直拨本地址（无 DNS），命中即本地 admin handler。
-	if !localNodeDomain && h.localConsoleAddr != "" && dstAddr == h.localConsoleAddr {
-		localNodeDomain = true
-		util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-CONSOLE] [%s] dstAddr %s is console addr (subnet+9) -> will serve via admin handler", corrID, dstAddr)
-	}
-
-	// Check if dstAddr is in local mesh subnet (for mesh domain access)
-	// When accessing qg.phn, DNS returns an IP in QG's subnet (e.g., 100.0.0.12),
-	// which is not a fake-IP and not a VIP, but should still be handled locally.
-	if !localNodeDomain && h.isMeshIP != nil {
-		if dstIP := net.ParseIP(dstAddr); dstIP != nil && h.isMeshIP(dstIP) {
-			localNodeDomain = true
-			util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-SUBNET] [%s] dstAddr %s is in local mesh subnet -> will serve via admin handler", corrID, dstAddr)
+			util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-%s] [%s] dstAddr %s is local mesh %s -> will serve via admin handler",
+				strings.ToUpper(kind), corrID, dstAddr, kind)
 		}
 	}
 
@@ -420,6 +406,28 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 	util.LogModuleDebug("handler", "[TCP-DEBUG] [%s] relay started: %s:%d -> %s", connID, resolvedAddr, resolvedPort, proxyDesc(proxy))
 	rec.Establish(connID, proxy, proxy.IsDirect())
 	relay(conn, targetConn)
+}
+
+// localMeshServiceKind classifies dstAddr as a local mesh service address:
+// "vip" (any local VIP), "console" (subnet+9 LIP) or "subnet" (any assigned
+// node subnet). domain is the fake-IP restoration result: a non-empty domain
+// always means a proxied domain target, never a local mesh service.
+func (h *ConnectionHandler) localMeshServiceKind(dstAddr, domain string) string {
+	if domain != "" {
+		return ""
+	}
+	if h.localMeshVIPs != nil && h.localMeshVIPs[dstAddr] {
+		return "vip"
+	}
+	if h.localConsoleAddr != "" && dstAddr == h.localConsoleAddr {
+		return "console"
+	}
+	if h.isMeshIP != nil {
+		if ip := net.ParseIP(dstAddr); ip != nil && h.isMeshIP(ip) {
+			return "subnet"
+		}
+	}
+	return ""
 }
 
 // HandleUDPConn handles an incoming UDP connection from the netstack forwarder.

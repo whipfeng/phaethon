@@ -358,6 +358,12 @@ func (s *peerSender) SupportsCertSync() bool {
 	return s.peer.DeclaredCapability(mesh.CapabilityCertSync)
 }
 
+// SupportsGossipIncremental 报告对端是否能从 bootstrap + 增量 UPDATE 重建
+// LSDB（并用 Digests/pull 补齐缺口）。仅显式声明该能力的对端才收增量洪泛。
+func (s *peerSender) SupportsGossipIncremental() bool {
+	return s.peer.DeclaredCapability(mesh.CapabilityGossipIncremental)
+}
+
 // GossipFields returns this link's UDP leg negotiation fields (udp/udpPort)
 // for mesh-layer gossip injection (design §3 R1: every gossip build path
 // must carry them; absence reads as "not advertising" on the peer).
@@ -889,7 +895,7 @@ func (p *Peer) resetDataQueues() {
 // Identity 能力位按部署状态动态附加（设计 §7/§10）；link-signal 恒声明
 // （本 build 恒支持 FrameLinkSignal 信令帧）。
 func localCapabilities() []string {
-	caps := []string{mesh.CapabilityStripe, mesh.CapabilityMTUBudget, mesh.CapabilityMTUProbe, mesh.CapabilityLinkSignal, mesh.CapabilityCertSync}
+	caps := []string{mesh.CapabilityStripe, mesh.CapabilityMTUBudget, mesh.CapabilityMTUProbe, mesh.CapabilityLinkSignal, mesh.CapabilityCertSync, mesh.CapabilityGossipIncremental}
 	if identity.Current() != nil {
 		caps = append(caps, mesh.CapabilityIdentity)
 	}

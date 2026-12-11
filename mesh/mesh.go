@@ -440,6 +440,10 @@ type MeshManager struct {
 	lastBumpAt time.Time
 	// gossipIntervalSeconds LSDB 兜底全量周期（G2）；TTL = max(45s, 3×refresh)。
 	gossipIntervalSeconds int
+	// incRev 是上一次增量洪泛已广播到的 LSDB 水位（gossip 增量 Phase 1）。
+	// 事件/周期洪泛只发送 ChangedSince(incRev) + 自身 LSA；bootstrap 与
+	// 未声明 gossip-incremental-v1 的对端仍收全量。
+	incRev atomic.Uint64
 
 	// DNS hijacker and Fake-IP pool (mesh DNS service)
 	dnsHijacker *DNSHijacker
@@ -2949,6 +2953,13 @@ func peerSupportsCertSync(sender PeerSender) bool {
 	return ok && p.SupportsCertSync()
 }
 
+// peerSupportsGossipIncremental 仅当对端显式声明 gossip-incremental-v1 时
+// 才发增量洪泛；老 build（capabilities 恒空）继续收全量，行为完全不变。
+func peerSupportsGossipIncremental(sender PeerSender) bool {
+	p, ok := sender.(interface{ SupportsGossipIncremental() bool })
+	return ok && p.SupportsGossipIncremental()
+}
+
 func (m *MeshManager) respondCertRequests(sender PeerSender, requests []string) {
 	if len(requests) == 0 || !peerSupportsCertSync(sender) {
 		return
@@ -3328,8 +3339,9 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 // gossipWorker processes non-critical events that can be dropped if the queue is full.
 // These events read topology but don't modify it (except for broadcasting).
 //
-// gossip v2 G2 节奏拆分：信令帧 15s 独立节奏（FSM 宣告），LSDB 兜底全量按
-// gossipIntervalSeconds（缺省 60s，可配置）；prune 用联动 TTL（3×周期）。
+// gossip v2 G2 节奏拆分：信令帧 15s 独立节奏（FSM 宣告），LSDB 洪泛按
+// gossipIntervalSeconds（缺省 60s，可配置）；Phase 1 起洪泛只发变化项
+// （未声明 gossip-incremental-v1 的对端仍收全量）。prune 用联动 TTL。
 func (m *MeshManager) gossipWorker() {
 	signalTicker := time.NewTicker(15 * time.Second)
 	defer signalTicker.Stop()
@@ -3358,11 +3370,11 @@ func (m *MeshManager) gossipWorker() {
 			// per-link 信令帧（独立节奏，FSM 宣告；与 LSDB 解耦）。
 			m.sendLinkSignals()
 		case <-fullTicker.C:
-			m.floodLSDB()
+			m.floodLSDBIncremental()
 		case ev := <-m.normalCh:
 			switch ev.kind {
 			case gossipBroadcast:
-				m.floodLSDB()
+				m.floodLSDBIncremental()
 				m.sendLinkSignals()
 			case configUpdate:
 				m.recomputeRoutes()
@@ -3418,14 +3430,16 @@ type meshEvent struct {
 }
 
 func (m *MeshManager) broadcastGossip() {
-	m.floodLSDB()
+	m.floodLSDBIncremental()
 	m.sendLinkSignals()
 }
 
-// floodLSDB LSDB 洪泛（gossip v2 G2）：拓扑 LSA（own + 全表，split horizon）
-// + Digests + Rosters + Cert。per-link 信令已拆至 sendLinkSignals（G0）。
-// 触发：事件（TriggerGossip）+ 兜底周期（gossipWorker，缺省 60s 可配置）。
-func (m *MeshManager) floodLSDB() {
+// floodLSDBIncremental 增量 LSDB 洪泛（gossip Phase 1）：自身 LSA + 自上次
+// 洪泛以来变化的 LSA + Digests。对端缺口由 Digests/FrameGossipPull 补齐；
+// 自身 LSA 每帧都带，兼作周期 refresh（内容未变时版本不变）。
+// 未声明 gossip-incremental-v1 的对端继续收全量（兼容路径）；bootstrap 全量
+// 由 BuildGossipInfo 承担。
+func (m *MeshManager) floodLSDBIncremental() {
 	if m.p2p == nil {
 		util.LogModuleDebug("mesh", "[MESH] floodLSDB: p2p is nil")
 		return
@@ -3458,24 +3472,20 @@ func (m *MeshManager) floodLSDB() {
 		}
 	}
 
-	// The flooded link-state database. Every entry is forwarded verbatim with
-	// its origin's version; we never rewrite hops or pick a "best" copy.
-	lsas := m.topology.GetLSAs()
+	// 只取水位之后变化的条目（自身 LSA 不入 LSDB，始终随帧发送）。水位在
+	// 发送前推进：本端洪泛由 gossipWorker 串行执行；连接中断后对端会以
+	// bootstrap 全量重新同步，因此推进水位不会造成永久缺口。
+	changed, cur := m.topology.ChangedSince(m.incRev.Load())
+	m.incRev.Store(cur)
+	var full []*NodeLSA
+	fullLSAs := func() []*NodeLSA {
+		if full == nil {
+			full = m.topology.GetLSAs()
+		}
+		return full
+	}
 
-	// 多跳证书分发（G3 修订）：每帧附带本帧全部 LSA origin 的节点证书束，
-	// 接收方据此验证中继而来的签名 LSA（证书自举的多跳补全——原实现只带
-	// 发送者自己的证书，两跳以外 origin 的签名 LSA 永远无法验签）。
-	bundleOrigins := make([]string, 0, len(lsas)+1)
-	bundleOrigins = append(bundleOrigins, m.nodeID)
-	for _, l := range lsas {
-		bundleOrigins = append(bundleOrigins, l.Origin)
-	}
-	certBundle := m.topology.CertBundle(bundleOrigins)
-	if id := identity.Current(); id != nil && len(id.Certificate.Certificate) > 0 {
-		certBundle = append([][]byte{id.Certificate.Certificate[0]}, certBundle...)
-	}
 	certDigests := m.topology.CertDigests()
-
 	debug := util.GetModuleLogLevel("mesh") <= util.LogLevelDebug
 	for _, peer := range allPeers {
 		if peer.Sender == nil {
@@ -3483,9 +3493,21 @@ func (m *MeshManager) floodLSDB() {
 		}
 		peerID := peer.NodeID()
 
+		// 对端显式声明 gossip-incremental-v1 才发增量；老 build 继续收全量。
+		incremental := peerSupportsGossipIncremental(peer.Sender)
+		var lsas []*NodeLSA
+		if incremental {
+			lsas = changed
+		} else {
+			lsas = fullLSAs()
+		}
+
 		claims := make([]GossipClaimedSubnet, 0, len(lsas)+1)
 		claims = append(claims, ownLSA)
+		bundleOrigins := make([]string, 0, len(lsas)+1)
+		bundleOrigins = append(bundleOrigins, m.nodeID)
 		for _, l := range lsas {
+			bundleOrigins = append(bundleOrigins, l.Origin)
 			// Split horizon: never send an origin its own LSA back, and never
 			// echo our own (we are the authority for it).
 			if l.Origin == "" || l.Origin == m.nodeID || l.Origin == peerID {
@@ -3515,7 +3537,11 @@ func (m *MeshManager) floodLSDB() {
 			info.CertDigests = certDigests
 		} else {
 			// 旧节点不认识摘要：保留一次性兼容的全量束，直至全网升级。
+			// 多跳证书分发（G3 修订）：束覆盖本帧全部 LSA origin，接收方据此
+			// 验证中继而来的签名 LSA。
+			certBundle := m.topology.CertBundle(bundleOrigins)
 			if id := identity.Current(); id != nil && len(id.Certificate.Certificate) > 0 {
+				certBundle = append([][]byte{id.Certificate.Certificate[0]}, certBundle...)
 				info.Cert = id.Certificate.Certificate[0]
 			}
 			info.Certs = certBundle
@@ -3545,7 +3571,8 @@ func (m *MeshManager) floodLSDB() {
 			continue
 		}
 		if debug {
-			util.LogModuleDebug("mesh", "[GOSSIP-OUT] to=%s claims=%s bytes=%d", peerID, summarizeGossipClaims(claims), len(data))
+			util.LogModuleDebug("mesh", "[GOSSIP-OUT] to=%s incremental=%v claims=%s bytes=%d",
+				peerID, incremental, summarizeGossipClaims(claims), len(data))
 		} else {
 			util.LogModuleDebug("mesh", "[MESH] sending gossip to %s: claimedSubnets=%d", peerID, len(claims))
 		}

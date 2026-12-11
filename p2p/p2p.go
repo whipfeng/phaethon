@@ -3849,6 +3849,9 @@ func (p *Peer) totalDataDrops() uint64 {
 	if p.stripe != nil {
 		total += p.stripe.ReadQueueDrops()
 		total += p.stripe.LaneQueueDrops()
+		// Primary queue tail-drops are hidden loss from the inner TCP's view;
+		// include them so the stripe lane controller sees the real drop rate.
+		total += p.stripe.PrimaryQueueDrops()
 	}
 	return total
 }

@@ -63,11 +63,11 @@ const stripeDataDispatchDepth = 2048
 // handed to healthy lanes (cold-start 1.4s interactive spikes). Control is
 // bounded but never dropped; data tail-drops when full (inner TCP retransmits).
 const (
-	// 32 batches (~BDP at 8-10MB/s with a ~20-30ms path) instead of the
-	// original 4: a shallow queue tail-dropped bursts under link jitter and
-	// the inner TCP paid for the retransmits (measured ~15% median loss on
-	// qg→jf). The peer data budget (4MB) still bounds memory.
-	primaryDataDepth = 32
+	// 128 batches: 32 still tail-dropped bursts during multi-hop bulk uploads
+	// (measured 1262 batch drops on vm→ylaio in 20 x 9.8MB uploads) and the
+	// inner TCP paid for the retransmits. The primary queue only holds batch
+	// references; the per-peer data budget still bounds frame memory.
+	primaryDataDepth = 128
 	primaryCtrlDepth = 256 // queued primary control frames
 )
 

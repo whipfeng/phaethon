@@ -4,6 +4,8 @@
 // 地址计划（mesh.go fakeIP 池注释实锤）：subnet 内 .0=网络、.1=VIP、.2=hostIP、
 // .3=GIP、.4=EIP、.5-.8=保留、.9=控制台、.10+=fakeIP 池（skip=9 不变）。
 // nodeID→subnet 是本地 topology 纯计算（gossip 维护），节点间控制面彻底无 DNS。
+// 用户/运维访问 nodeID.phn 时，DNS 也直接返回该 LIP（subnet+9），不再分配
+// fakeIP：控制台统一走 LIP，避免 fakeIP 路径上的大包问题。
 package mesh
 
 import (
@@ -14,6 +16,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"phaethon/identity"
@@ -49,6 +52,43 @@ func (m *MeshManager) ConsoleAddrForNode(nodeID string) (string, error) {
 		return "", fmt.Errorf("node %s subnet unknown (gossip 未同步?)", nodeID)
 	}
 	return net.JoinHostPort(ConsoleAddrForSubnet(subnet), fmt.Sprintf("%d", consolePort)), nil
+}
+
+// resolveConsoleDomain 把 nodeID.phn 解析为目标的静态控制台地址 LIP
+// （subnet+9）。控制面/运维访问统一走 LIP，不分配 fakeIP、不做 DNS 转发。
+func (m *MeshManager) resolveConsoleDomain(domain string) net.IP {
+	d := strings.TrimSuffix(domain, ".")
+	suffix := "." + MeshDomainSuffix
+	if len(d) <= len(suffix) || !strings.EqualFold(d[len(d)-len(suffix):], suffix) {
+		return nil
+	}
+	nodeID := d[:len(d)-len(suffix)]
+	subnet := m.subnetForNodeFold(nodeID)
+	if subnet == nil {
+		return nil
+	}
+	return net.ParseIP(ConsoleAddrForSubnet(subnet))
+}
+
+// subnetForNodeFold 是 subnetForNode 的大小写不敏感版本：DNS 域名大小写
+// 不敏感，但 nodeID 在路由表里保留原始大小写。
+func (m *MeshManager) subnetForNodeFold(nodeID string) *net.IPNet {
+	if subnet := m.subnetForNode(nodeID); subnet != nil {
+		return subnet
+	}
+	if strings.EqualFold(nodeID, m.GetNodeID()) {
+		return m.subnet
+	}
+	rt := m.getRouteTable()
+	if rt == nil {
+		return nil
+	}
+	for id, info := range rt.nodeMap {
+		if info != nil && strings.EqualFold(id, nodeID) {
+			return info.subnet
+		}
+	}
+	return nil
 }
 
 // subnetForNode 查目标节点 subnet：自身走本地配置，远端走路由表快照。

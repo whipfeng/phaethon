@@ -32,6 +32,8 @@ go run ./tools/ca-issue roster --ca-dir scripts/.ca --epoch $(date +%s) --out sc
 ```
 
 - `epoch` 必须大于全网当前值；确认 entries 含新节点。
+- `nodeID.phn` 现在直接解析为目标控制台 LIP（subnet+9），不再分配 fakeIP；
+  因此 `https://<node>.phn:443` 与 `https://<LIP>:443` 等价。
 - 发布：`POST https://<任一在线节点>.phn:443/api/identity/roster`，body 为 roster JSON。
 - 校验：`GET /api/identity/roster`，所有节点 epoch 一致、entries 数正确。
 - 已有 roster 时，对端按 `nodeID + 证书指纹` 精确匹配；不在名单会被拒绝。

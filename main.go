@@ -307,10 +307,16 @@ func run(prev *activeResources) (*activeResources, error) {
 		// - Otherwise, default to network_prefix + 8 (256 possible subnets)
 		networkPrefixLen, _ := meshNetwork.Mask.Size()
 		subnetPrefixLen := networkPrefixLen + 8
+		if n := meshConfig.GetSubnetPrefixLen(); n > 0 {
+			subnetPrefixLen = n
+		}
 		if cfgSubnet := meshConfig.GetSubnet(); cfgSubnet != "" {
 			if _, cfgNet, err := net.ParseCIDR(cfgSubnet); err == nil {
 				subnetPrefixLen, _ = cfgNet.Mask.Size()
 			}
+		}
+		if subnetPrefixLen <= networkPrefixLen || subnetPrefixLen >= 32 {
+			return nil, fmt.Errorf("mesh subnet-prefix-len /%d invalid for network /%d", subnetPrefixLen, networkPrefixLen)
 		}
 
 		// 身份强制模式门禁（设计 §10 步三）：required 且身份未部署 → 拒绝入网。
@@ -339,17 +345,20 @@ func run(prev *activeResources) (*activeResources, error) {
 		// 授权策略是 mesh 子网的权威来源：config 为空时用 policy 条目；
 		// 显式配置必须与策略一致（required 不一致拒绝启动）。无策略时保持
 		// 旧流程（optional/未启用授权面）。
-		if res, rerr := mesh.ResolveOwnSubnet(meshConfig.NodeID, meshConfig.GetSubnet(), meshConfig.GetPolicyMode()); rerr != nil {
+		res, rerr := mesh.ResolveOwnSubnet(meshConfig.NodeID, meshConfig.GetSubnet(), meshConfig.GetPolicyMode())
+		if rerr != nil {
 			return nil, fmt.Errorf("resolve mesh subnet from policy: %w", rerr)
-		} else if res.Subnet != meshConfig.GetSubnet() {
+		}
+		if res.Subnet != meshConfig.GetSubnet() {
 			meshConfig.Subnet = res.Subnet
 			meshConfigDirty = true
 			util.LogModuleInfo("system", "Mesh: subnet from policy epoch %d: %s", res.PolicyEpoch, res.Subnet)
 		}
 
-		// Auto-allocate subnet if still empty
+		// Auto-allocate subnet if still empty. Avoid every subnet already
+		// assigned by the authorization policy (optional/legacy mode).
 		if meshConfig.GetSubnet() == "" {
-			meshConfig.Subnet, err = mesh.AllocateSubnet(meshNetwork, subnetPrefixLen, nil)
+			meshConfig.Subnet, err = mesh.AllocateSubnet(meshNetwork, subnetPrefixLen, res.UsedSubnets)
 			if err != nil {
 				return nil, fmt.Errorf("mesh allocate subnet fail: %w", err)
 			}
@@ -368,6 +377,9 @@ func run(prev *activeResources) (*activeResources, error) {
 		_, meshSubnet, err := net.ParseCIDR(meshSubnetStr)
 		if err != nil {
 			return nil, fmt.Errorf("mesh subnet invalid: %w", err)
+		}
+		if err := mesh.ValidateSubnetInNetwork(meshSubnet, meshNetwork); err != nil {
+			return nil, err
 		}
 		vip := mesh.DeriveVIPFromSubnet(meshSubnet)
 

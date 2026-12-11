@@ -1670,6 +1670,7 @@ type MeshConfig struct {
 	GossipInterval       int                      `yaml:"gossip-interval,omitempty" json:"gossip-interval,omitempty"`               // LSDB 兜底全量周期秒（缺省 60）；LSA TTL=3×
 	Network              string                   `yaml:"network,omitempty" json:"network,omitempty"`                               // Overall mesh network (e.g., "100.0.0.0/8"), default "100.0.0.0/8"
 	Subnet               string                   `yaml:"subnet,omitempty" json:"subnet,omitempty"`                                 // This node's subnet (e.g., "100.0.0.0/16")
+	SubnetPrefixLen      int                      `yaml:"subnet-prefix-len,omitempty" json:"subnet-prefix-len,omitempty"`           // 自动分配前缀长度（0 = network+8，缺省 /16）
 	DomainSuffixes       []string                 `yaml:"domain-suffixes,omitempty" json:"domain-suffixes,omitempty"`               // Advertised domain suffixes (dynamic, via gossip)
 	Advertise            []string                 `yaml:"advertise,omitempty" json:"advertise,omitempty"`                           // Advertised IP CIDRs (dynamic, via gossip)
 	AdvertiseIDs         []uint64                 `yaml:"advertise-ids,omitempty" json:"advertise-ids,omitempty"`                   // Stable admin IDs for Advertise (local only)
@@ -1901,6 +1902,15 @@ func (m *MeshConfig) GetSubnet() string {
 		return ""
 	}
 	return m.Subnet
+}
+
+// GetSubnetPrefixLen returns the configured auto-allocation prefix length.
+// 0 means "derive from network" (network prefix + 8, i.e. /16 for a /8).
+func (m *MeshConfig) GetSubnetPrefixLen() int {
+	if m == nil || m.SubnetPrefixLen < 8 || m.SubnetPrefixLen > 30 {
+		return 0
+	}
+	return m.SubnetPrefixLen
 }
 
 // GetNetwork returns the overall mesh network range (e.g., "100.0.0.0/8").

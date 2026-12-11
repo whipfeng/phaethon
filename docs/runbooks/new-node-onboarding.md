@@ -10,6 +10,15 @@
 - 部署机持有 `scripts/.ca/`（`ca.key`、`ca.crt`、`registry.json`、`policy-src.json`）
   与 `scripts/signing.key`、`scripts/.env`。这些路径已被 `.gitignore` 忽略，权限 `0600`。
 
+## 0.1 地址规划
+
+- `network` 缺省 `100.0.0.0/8`；`subnet-prefix-len` 缺省 `network 前缀 + 8`（即 /16）。
+- 自动分配上限：/16 → 256 节点；/20 → 4096；/22 → 16384；/24 → 65536。
+- 前缀越小 fakeIP 越少：/24 每节点约 247 个 fakeIP，域名很多时不够用。
+- 节点 subnet 必须完全落在 `network` 内；启动期与 admin 配置写入都会校验，
+  不再接受网段外的 subnet。
+- 自动分配会避开 policy 中已分配的 subnet（已有 DB 的节点仍以显式配置/策略为准）。
+
 ## 1. 签发节点身份
 
 ```bash
@@ -72,6 +81,27 @@ go run ./tools/ca-issue policy --ca-dir scripts/.ca \
   `policy.required/epoch/entries` 符合预期。
 - 首次上线先保持 `policy-mode=optional`：有策略即执行；节点无条目时保留拓扑
   可见性但不放行路由。确认全网条目齐全后再切 `required`。
+
+## 2.3 生成入网包（推荐给自助用户）
+
+```bash
+PHAETHON_BUNDLE_PASS='一次性口令' \
+  go run ./tools/onboarding-bundle --node <nodeID>
+```
+
+- 输出：`dist/onboarding/<nodeID>-onboarding.zip.enc`（openssl AES-256-CBC/PBKDF2）；
+- 包内布局：`identity/{node.key,node.crt,ca.crt,roster.json,policy.json}` +
+  `README.txt` + `SHA256SUMS`，解压到 phaethon 工作目录根即可；
+- 默认拒绝明文；仅受控通道可用 `--plain`；
+- 口令单独渠道给用户，包和口令不要同一封邮件/同一个会话；
+- 每个节点单独生成，禁止共用一个包；包含私钥，禁止入库/转发。
+
+解密：
+
+```bash
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+  -in <nodeID>-onboarding.zip.enc -out <nodeID>.zip
+```
 
 ## 3. 推送 identity/（含引导信任文件）
 

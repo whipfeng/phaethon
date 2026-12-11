@@ -40,6 +40,9 @@ func TestResolveOwnSubnetFromPolicy(t *testing.T) {
 	if res.Subnet != "203.0.113.0/24" || res.Source != "policy" || res.PolicyEpoch != 7 {
 		t.Fatalf("resolution = %+v", res)
 	}
+	if !res.UsedSubnets["203.0.113.0/24"] {
+		t.Fatalf("UsedSubnets missing policy subnet: %v", res.UsedSubnets)
+	}
 }
 
 // TestResolveOwnSubnetExplicitConfig：显式配置必须与 policy 一致。

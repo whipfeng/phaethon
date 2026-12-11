@@ -94,6 +94,37 @@ func TestMeshConfigNodeIDGuard(t *testing.T) {
 		t.Fatalf("persisted policy-mode = %+v, err=%v", persisted, err)
 	}
 
+	// PUT subnet 不在 mesh network 内 → 400。
+	body, _ = json.Marshal(map[string]interface{}{
+		"subnet": "10.0.0.0/16",
+	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/config/mesh", bytes.NewReader(body)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT out-of-network subnet: status %d, want 400", rec.Code)
+	}
+
+	// PUT 非法 subnet-prefix-len → 400；合法值持久化。
+	body, _ = json.Marshal(map[string]interface{}{
+		"subnet-prefix-len": 31,
+	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/config/mesh", bytes.NewReader(body)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT invalid subnet-prefix-len: status %d, want 400", rec.Code)
+	}
+	body, _ = json.Marshal(map[string]interface{}{
+		"subnet-prefix-len": 20,
+	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/config/mesh", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT subnet-prefix-len: status %d body=%s", rec.Code, rec.Body.String())
+	}
+	if persisted, err := db.GetMeshConfig(); err != nil || persisted == nil || persisted.SubnetPrefixLen != 20 {
+		t.Fatalf("persisted subnet-prefix-len = %+v, err=%v", persisted, err)
+	}
+
 	// PUT 非法 e2e-mode → 400。
 	body, _ = json.Marshal(map[string]interface{}{
 		"e2e-mode": "bogus",

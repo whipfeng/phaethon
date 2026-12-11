@@ -17,6 +17,8 @@ type SubnetResolution struct {
 	Subnet      string
 	Source      string // config | policy | auto
 	PolicyEpoch uint64
+	// UsedSubnets 是 policy 中已分配的 subnet 集合，供 optional 自动分配时避让。
+	UsedSubnets map[string]bool
 }
 
 // ResolveOwnSubnet 在创建 MeshManager 之前确定本节点的 mesh 子网。
@@ -53,6 +55,12 @@ func ResolveOwnSubnet(nodeID, configured, policyMode string) (SubnetResolution, 
 		return res, nil
 	}
 	res.PolicyEpoch = policy.Epoch
+	res.UsedSubnets = make(map[string]bool, len(policy.Entries))
+	for _, e := range policy.Entries {
+		if c := identity.CanonicalCIDR(e.Subnet); c != "" {
+			res.UsedSubnets[c] = true
+		}
+	}
 
 	entry := policy.EntryFor(nodeID)
 	if entry == nil {

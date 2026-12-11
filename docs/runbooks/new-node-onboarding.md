@@ -12,9 +12,11 @@
 
 ## 0.1 地址规划
 
-- `network` 缺省 `100.0.0.0/8`；`subnet-prefix-len` 缺省 `network 前缀 + 8`（即 /16）。
-- 自动分配上限：/16 → 256 节点；/20 → 4096；/22 → 16384；/24 → 65536。
-- 前缀越小 fakeIP 越少：/24 每节点约 247 个 fakeIP，域名很多时不够用。
+- `network` 缺省 `100.0.0.0/8`；未配置 subnet 且无 policy 条目时，自动分配固定为
+  `network 前缀 + 8`（即 /16，共 256 个子网）。
+- 当前标准部署（policy/required）由 policy 逐条指定 subnet，前缀长度按地址规划决定；
+  自动分配的 /16 上限只影响 legacy/optional 无策略节点。
+- policy 中 subnet 前缀越细，单节点 fakeIP 越少（/24 约 247 个），域名很多时不要用 /24。
 - 节点 subnet 必须完全落在 `network` 内；启动期与 admin 配置写入都会校验，
   不再接受网段外的 subnet。
 - 自动分配会避开 policy 中已分配的 subnet（已有 DB 的节点仍以显式配置/策略为准）。

@@ -749,6 +749,12 @@ func (m *MeshManager) SetPolicyRequired(required bool) {
 // If our nodeId is numerically smaller, we need to re-select.
 // Returns true if we re-selected.
 func (m *MeshManager) checkSubnetConflict() bool {
+	// required 模式下 policy 是 subnet 的唯一权威且保证全网唯一：重选会持久化
+	// 一个与 policy 不一致的 subnet，重启时被 ResolveOwnSubnet 拒绝，节点反而
+	// 起不来。真出现冲突按 policy 运维解决，不走自动重选。
+	if m.topology.PolicyRequired() {
+		return false
+	}
 	// Collect all claimed subnets from topology
 	usedSubnets := make(map[string]bool)
 	for _, peer := range m.topology.GetAllPeers() {
@@ -887,10 +893,6 @@ func (m *MeshManager) ChangeIdentity(newNodeID, newSubnet string) bool {
 			m.nodeID, newNodeID, m.subnetStr, newSubnet)
 	}
 	return restartRequired
-}
-
-func (m *MeshManager) GetSubnetPrefixLen() int {
-	return m.subnetPrefixLen
 }
 
 func (m *MeshManager) GetDomainSuffixes() []string {

@@ -2237,15 +2237,10 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 				httpError(w, "subnet 不合法: "+err.Error(), http.StatusBadRequest)
 				return
 			}
-			networkStr := meshCfg.GetNetwork()
-			if n, ok := updates["network"].(string); ok && n != "" {
-				networkStr = n
-			}
-			if _, nn, err := net.ParseCIDR(networkStr); err == nil {
-				if err := mesh.ValidateSubnetInNetwork(sn, nn); err != nil {
-					httpError(w, err.Error(), http.StatusBadRequest)
-					return
-				}
+			// 节点网段可任意规划，不要求落在 network 池内；只校验可用性。
+			if err := mesh.ValidateNodeSubnet(sn); err != nil {
+				httpError(w, err.Error(), http.StatusBadRequest)
+				return
 			}
 			meshCfg.Subnet = subnet
 		}

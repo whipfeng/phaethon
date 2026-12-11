@@ -174,11 +174,23 @@ type PeerWithHop struct {
 	Hop  int
 }
 
+// RouteKind separates an address actually assigned to a node (mesh subnet)
+// from a prefix a node advertises for egress. Routing branches on this and
+// never on whether a prefix happens to fall inside a configured pool: node
+// subnets are planned arbitrarily and need not share one network.
+type RouteKind uint8
+
+const (
+	RouteKindAdvertised RouteKind = iota // node-advertised egress prefix
+	RouteKindMeshSubnet                  // a node's assigned mesh subnet
+)
+
 // MeshRoute represents a route to a network prefix.
 // Entries contains the egress nodes that own/advertise this route (unified static+dynamic).
 // Next hop is looked up from topology when sending, not stored here.
 type MeshRoute struct {
 	Prefix  *net.IPNet
+	Kind    RouteKind
 	Entries []RouteEntry // unified entries with nodeID + source tag
 }
 
@@ -908,6 +920,20 @@ func (m *MeshManager) RouteTableRoutes() []MeshRoute {
 	return rt.routes
 }
 
+// IsMeshSubnetAddress reports whether ip belongs to a subnet actually assigned
+// to a node (self or any LSDB origin). This — not the configured network pool —
+// is the mesh-internal test used by routing, so node subnets may be planned
+// arbitrarily and need not share one network. The lookup is a lock-free
+// longest-prefix walk over the immutable route snapshot.
+func (m *MeshManager) IsMeshSubnetAddress(ip net.IP) bool {
+	rt := m.getRouteTable()
+	if rt == nil || ip == nil {
+		return false
+	}
+	r := rt.routeTrie.lookupFast(ip)
+	return r != nil && r.Kind == RouteKindMeshSubnet
+}
+
 // GetRouteTable returns the current mesh route table (exported for netstack integration).
 func (m *MeshManager) GetRouteTable() *RouteTableSnapshot {
 	rt := m.getRouteTable()
@@ -925,11 +951,6 @@ func (m *MeshManager) GetRouteTable() *RouteTableSnapshot {
 // RouteTableSnapshot is a snapshot of the route table for external use.
 type RouteTableSnapshot struct {
 	Routes []MeshRoute
-}
-
-// GetMeshSubnet returns the overall mesh network range (e.g. 100.0.0.0/8).
-func (m *MeshManager) GetMeshSubnet() *net.IPNet {
-	return m.network
 }
 
 // SelectEgressNodeID selects the best egress node for an advertised (non-mesh)
@@ -2303,22 +2324,31 @@ func subnetOverlapsOther(origin, subnet string, authorized []SubnetOwner) (Subne
 	return SubnetOwner{}, false
 }
 
-// prefixOverlapsMeshSubnet 判断广告前缀是否落在 mesh 网络内并与他人 subnet
-// 重叠。只保护 mesh 网络内的前缀：外部前缀（0.0.0.0/0、10/8 等）属于 egress
-// 路由，靠最长前缀匹配，不与 mesh 直连前缀竞争。
+// prefixOverlapsMeshSubnet 判断广告前缀是否会被误当成某个节点 subnet 的一部分。
+// 标准最长前缀语义：等于或比节点 subnet 更具体的前缀会抢占它，必须拒绝；
+// 严格超网（如 0.0.0.0/0、10.0.0.0/8 覆盖多个节点 subnet）允许，因为 LPM 仍
+// 优先节点 subnet。节点 subnet 由人工规划，不要求落在同一个 network 池内。
 func (m *MeshManager) prefixOverlapsMeshSubnet(origin, prefix string, authorized []SubnetOwner) (SubnetOwner, bool) {
 	_, pn, err := net.ParseCIDR(prefix)
 	if err != nil {
 		return SubnetOwner{}, false
 	}
-	if m.network == nil || !m.network.Contains(pn.IP) {
+	pOnes, pBits := pn.Mask.Size()
+	if pBits != 32 {
 		return SubnetOwner{}, false
 	}
 	for _, s := range authorized {
-		if strings.EqualFold(s.NodeID, origin) {
+		if strings.EqualFold(s.NodeID, origin) || s.Subnet == nil {
 			continue
 		}
-		if cidrOverlap(pn, s.Subnet) {
+		if !cidrOverlap(pn, s.Subnet) {
+			continue
+		}
+		sOnes, sBits := s.Subnet.Mask.Size()
+		if sBits != 32 {
+			continue
+		}
+		if pOnes >= sOnes {
 			return s, true
 		}
 	}
@@ -2353,6 +2383,7 @@ func (m *MeshManager) recomputeRoutes() {
 	type peerEntry struct {
 		prefix *net.IPNet
 		owner  string // LSA origin
+		kind   RouteKind
 	}
 	allEntries := make(map[string][]peerEntry)
 	ownPrefixes := make(map[string]bool)
@@ -2416,7 +2447,7 @@ func (m *MeshManager) recomputeRoutes() {
 			if !ok {
 				continue
 			}
-			allEntries[canon] = append(allEntries[canon], peerEntry{ipNet, lsa.Origin})
+			allEntries[canon] = append(allEntries[canon], peerEntry{ipNet, lsa.Origin, RouteKindAdvertised})
 		}
 		if lsa.Subnet == "" {
 			continue
@@ -2426,7 +2457,7 @@ func (m *MeshManager) recomputeRoutes() {
 			continue
 		}
 		key := ipNet.String()
-		allEntries[key] = append(allEntries[key], peerEntry{ipNet, lsa.Origin})
+		allEntries[key] = append(allEntries[key], peerEntry{ipNet, lsa.Origin, RouteKindMeshSubnet})
 	}
 
 	// Build MeshRoute slice: exclude own prefixes from peer routes.
@@ -2435,10 +2466,23 @@ func (m *MeshManager) recomputeRoutes() {
 		if ownPrefixes[prefixStr] {
 			continue
 		}
+		// A prefix is mesh-internal only when it is some node's assigned subnet.
+		// If both kinds ever collide (should be rejected by the overlap guard),
+		// the mesh-subnet view wins so an advertisement can never shadow it.
+		kind := RouteKindAdvertised
+		for _, e := range entries {
+			if e.kind == RouteKindMeshSubnet {
+				kind = RouteKindMeshSubnet
+				break
+			}
+		}
 		// Build route entries (owner nodeIDs)
 		ownerSet := make(map[string]bool, len(entries))
 		routeEntries := make([]RouteEntry, 0, len(entries))
 		for _, e := range entries {
+			if e.kind != kind {
+				continue
+			}
 			if e.owner != "" && !ownerSet[e.owner] {
 				ownerSet[e.owner] = true
 				routeEntries = append(routeEntries, RouteEntry{NodeID: e.owner, Source: RouteSourceDynamic})
@@ -2446,6 +2490,7 @@ func (m *MeshManager) recomputeRoutes() {
 		}
 		routes = append(routes, MeshRoute{
 			Prefix:  entries[0].prefix,
+			Kind:    kind,
 			Entries: routeEntries,
 		})
 	}
@@ -2454,6 +2499,7 @@ func (m *MeshManager) recomputeRoutes() {
 	if ownSubnet != nil {
 		routes = append(routes, MeshRoute{
 			Prefix:  ownSubnet,
+			Kind:    RouteKindMeshSubnet,
 			Entries: []RouteEntry{{NodeID: m.nodeID, Source: RouteSourceDynamic}},
 		})
 	}
@@ -2466,6 +2512,7 @@ func (m *MeshManager) recomputeRoutes() {
 		}
 		routes = append(routes, MeshRoute{
 			Prefix:  ipNet,
+			Kind:    RouteKindAdvertised,
 			Entries: []RouteEntry{{NodeID: m.nodeID, Source: RouteSourceDynamic}},
 		})
 	}
@@ -2487,6 +2534,12 @@ func (m *MeshManager) recomputeRoutes() {
 		found := false
 		for i := range routes {
 			if routes[i].Prefix.String() == prefix.String() {
+				// A mesh subnet's ownership is authoritative; static entries
+				// must not turn it into a multi-owner egress route.
+				if routes[i].Kind == RouteKindMeshSubnet {
+					found = true
+					break
+				}
 				// Merge: prepend static entries (static first)
 				routes[i].Entries = append(staticEntries, routes[i].Entries...)
 				found = true
@@ -2498,6 +2551,7 @@ func (m *MeshManager) recomputeRoutes() {
 			// Add new route with static entries only
 			routes = append(routes, MeshRoute{
 				Prefix:  prefix,
+				Kind:    RouteKindAdvertised,
 				Entries: staticEntries,
 			})
 		}
@@ -2515,6 +2569,17 @@ func (m *MeshManager) recomputeRoutes() {
 		key := routes[i].Prefix.String()
 		r := routes[i]
 		if existing, ok := merged[key]; ok {
+			// A node subnet always wins over an advertised copy of the same
+			// prefix: the assigned address is authoritative, and the overlap
+			// guard already rejects equal/more-specific advertisements.
+			if existing.Kind == RouteKindMeshSubnet && r.Kind == RouteKindAdvertised {
+				continue
+			}
+			if existing.Kind == RouteKindAdvertised && r.Kind == RouteKindMeshSubnet {
+				existing.Kind = RouteKindMeshSubnet
+				existing.Entries = dedupeRouteEntries(r.Entries)
+				continue
+			}
 			existing.Entries = dedupeRouteEntries(append(existing.Entries, r.Entries...))
 			continue
 		}
@@ -4572,14 +4637,6 @@ func containsNeighborNodeID(slice []GossipNeighbor, nodeID string) bool {
 		}
 	}
 	return false
-}
-
-// isMeshAddress checks if an IP is within the overall mesh network range.
-func (m *MeshManager) isMeshAddress(ip net.IP) bool {
-	if m.network == nil {
-		return false
-	}
-	return m.network.Contains(ip)
 }
 
 // isLocalAddress checks if an IP is a local address on this node.

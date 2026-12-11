@@ -31,14 +31,10 @@ func SetMeshCIDR(cidr string) error {
 	return nil
 }
 
-// GetMeshCIDR returns the current mesh network range.
+// GetMeshCIDR returns the current mesh network range (display/planning only;
+// routing classifies addresses by assigned node subnets, not by this pool).
 func GetMeshCIDR() *net.IPNet {
 	return meshCIDR
-}
-
-// isMeshAddress reports whether the IP is in the mesh address range.
-func isMeshAddress(ip net.IP) bool {
-	return meshCIDR.Contains(ip)
 }
 
 // extractDstIP extracts the destination IP from a raw IPv4 packet.

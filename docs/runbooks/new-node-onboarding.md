@@ -12,13 +12,13 @@
 
 ## 0.1 地址规划
 
-- `network` 缺省 `100.0.0.0/8`；未配置 subnet 且无 policy 条目时，自动分配固定为
-  `network 前缀 + 8`（即 /16，共 256 个子网）。
-- 当前标准部署（policy/required）由 policy 逐条指定 subnet，前缀长度按地址规划决定；
-  自动分配的 /16 上限只影响 legacy/optional 无策略节点。
+- `network` 缺省 `100.0.0.0/8`，只用于 legacy 自动分配与展示；未配置 subnet 且无
+  policy 条目时，自动分配固定为 `network 前缀 + 8`（即 /16）。
+- 节点 subnet 由 policy 逐条规划，可以是**任意 CIDR、任意前缀长度，不要求落在
+  `network` 内**；唯一硬约束是 IPv4 且至少 `/28`（需容纳 .1/.2/.3/.4/.9）。
+- 节点 subnet 不重叠由规划方保证；policy 签发时仍会拒绝重复段，路由侧拒绝等于
+  或比节点 subnet 更具体的广播前缀（严格超网如 `0.0.0.0/0` 允许，LPM 仍优先节点段）。
 - policy 中 subnet 前缀越细，单节点 fakeIP 越少（/24 约 247 个），域名很多时不要用 /24。
-- 节点 subnet 必须完全落在 `network` 内；启动期与 admin 配置写入都会校验，
-  不再接受网段外的 subnet。
 - 自动分配会避开 policy 中已分配的 subnet（已有 DB 的节点仍以显式配置/策略为准）。
 
 ## 1. 签发节点身份

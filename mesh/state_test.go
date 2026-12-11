@@ -14,20 +14,20 @@ func mustCIDR(t *testing.T, s string) *net.IPNet {
 	return n
 }
 
-// TestValidateSubnetInNetwork：subnet 必须完全落在 network 内，且不能比 network 更宽。
-func TestValidateSubnetInNetwork(t *testing.T) {
-	network := mustCIDR(t, "192.0.2.0/24")
-	for _, s := range []string{"192.0.2.0/28", "192.0.2.16/28", "192.0.2.240/28"} {
-		if err := ValidateSubnetInNetwork(mustCIDR(t, s), network); err != nil {
-			t.Fatalf("%s should be inside /24: %v", s, err)
+// TestValidateNodeSubnet：节点 subnet 可为任意 CIDR，但必须是 IPv4 且至少 /28
+// （需容纳 .1/.2/.3/.4/.9 固定偏移）；不要求落在任何 network 池内。
+func TestValidateNodeSubnet(t *testing.T) {
+	for _, s := range []string{"192.0.2.0/28", "10.1.0.0/16", "172.20.5.0/24"} {
+		if err := ValidateNodeSubnet(mustCIDR(t, s)); err != nil {
+			t.Fatalf("%s should be valid: %v", s, err)
 		}
 	}
-	for _, s := range []string{"198.51.100.0/24", "192.0.2.0/23"} {
-		if err := ValidateSubnetInNetwork(mustCIDR(t, s), network); err == nil {
-			t.Fatalf("%s should be rejected", s)
+	for _, s := range []string{"192.0.2.0/29", "192.0.2.0/30"} {
+		if err := ValidateNodeSubnet(mustCIDR(t, s)); err == nil {
+			t.Fatalf("%s should be rejected (needs /28 or larger)", s)
 		}
 	}
-	if err := ValidateSubnetInNetwork(mustCIDR(t, "2001:db8::/32"), network); err == nil {
+	if err := ValidateNodeSubnet(mustCIDR(t, "2001:db8::/32")); err == nil {
 		t.Fatal("IPv6 subnet must be rejected")
 	}
 }

@@ -63,11 +63,11 @@ const stripeDataDispatchDepth = 2048
 // handed to healthy lanes (cold-start 1.4s interactive spikes). Control is
 // bounded but never dropped; data tail-drops when full (inner TCP retransmits).
 const (
-	// 128 batches: 32 still tail-dropped bursts during multi-hop bulk uploads
-	// (measured 1262 batch drops on vm→ylaio in 20 x 9.8MB uploads) and the
-	// inner TCP paid for the retransmits. The primary queue only holds batch
-	// references; the per-peer data budget still bounds frame memory.
-	primaryDataDepth = 128
+	// 32 batches (~BDP at 8-10MB/s with a ~20-30ms path). Deeper queues mask
+	// congestion and delay the clear signal (the controller test drains 60ms
+	// per batch). Primary tail-drops are now counted in totalDataDrops so the
+	// lane controller reacts by adding lanes instead of silently retransmitting.
+	primaryDataDepth = 32
 	primaryCtrlDepth = 256 // queued primary control frames
 )
 

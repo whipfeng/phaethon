@@ -600,6 +600,8 @@ func NewMeshManager(nodeID string, vip net.IP, additionalVIPs []net.IP, subnet *
 	// tunAddr and dnsAddr will be set when binding to netstack
 	m.dnsHijacker = NewDNSHijacker(nil, m.fakeIPPool, tcpip.Address{}, tcpip.Address{})
 	m.dnsHijacker.SetDomainResolver(m.ResolveDomainSubnet)
+	// nodeID.phn 直接解析为控制台 LIP（subnet+9），不分配 fakeIP。
+	m.dnsHijacker.SetConsoleResolver(m.resolveConsoleDomain)
 
 	// Create IPIP tunnel and allocate EIP from subnet
 	m.ipipTunnel = NewIPIPTunnel()

@@ -32,7 +32,10 @@ type DNSHijacker struct {
 
 	// Cross-node DNS forwarding
 	resolveDomainSubnet func(src net.IP, domain string) (*net.IPNet, bool) // returns (subnet, needsFail)
-	cache               *DNSCache
+	// nodeID.phn → 静态控制台 LIP（subnet+9）。命中时直接应答，不分配
+	// fakeIP、不转发 DNS：控制面统一走 LIP，避免 fakeIP 路径的大包问题。
+	resolveConsole func(domain string) net.IP
+	cache          *DNSCache
 
 	// Async query processing
 	dnsQueryCh chan dnsQuery // buffered channel for worker pool
@@ -435,6 +438,12 @@ func (h *DNSHijacker) IsBound() bool {
 	return h.ns != nil
 }
 
+// SetConsoleResolver registers a callback that maps nodeID.phn to the target's
+// static console LIP. A non-nil result is answered directly (no fakeIP).
+func (h *DNSHijacker) SetConsoleResolver(resolver func(domain string) net.IP) {
+	h.resolveConsole = resolver
+}
+
 // SetDomainResolver registers a callback that returns the remote Fake-IP subnet
 // for a domain. Returns (subnet, needsFail):
 //   - subnet != nil: matched a route, forward to remote
@@ -649,6 +658,16 @@ func (h *DNSHijacker) processQuery(packet []byte, remoteAddr tcpip.FullAddress) 
 			}
 		}
 		return
+	}
+
+	// nodeID.phn 优先解析为控制台 LIP（subnet+9），绕过 fakeIP 缓存/分配/转发。
+	if h.resolveConsole != nil {
+		if ip := h.resolveConsole(domain); ip != nil {
+			if resp := buildDNSResponse(packet, ip.To4()); resp != nil {
+				_, _ = h.udpEP.Write(&SlicePayload{Data: resp}, tcpip.WriteOptions{To: &remoteAddr})
+			}
+			return
+		}
 	}
 
 	// Check cache first

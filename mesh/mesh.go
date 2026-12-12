@@ -744,6 +744,16 @@ func (m *MeshManager) SetDataDir(dataDir string) {
 	m.dataDir = dataDir
 }
 
+// PeerAuthorized reports whether the current CA-signed roster authorizes the
+// node certificate (nodeID, fingerprint). Optional/no-roster semantics follow
+// the topology: optional allows, required fails closed.
+func (m *MeshManager) PeerAuthorized(nodeID, fingerprint string) bool {
+	if m == nil || m.topology == nil {
+		return false
+	}
+	return m.topology.PeerAuthorized(nodeID, fingerprint)
+}
+
 // SetIdentityRequired 设置 required 模式（设计 §10 步三）：无签名/无法验签的
 // 拓扑 LSA 一律拒绝。admin 配置切换可热生效。
 func (m *MeshManager) SetIdentityRequired(required bool) {

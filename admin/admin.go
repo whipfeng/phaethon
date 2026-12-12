@@ -486,6 +486,9 @@ type AdminServer struct {
 	GetCurrentVersion func() string
 	// consoleMesh 控制台中转的 mesh 管理器（SetConsoleMesh 注入，main 接线一次）。
 	consoleMesh *mesh.MeshManager
+	// rosterAuthorizer 校验节点证书是否仍被 CA 签名 roster 授权（admin mTLS）。
+	// SetRosterAuthorizer 注入；nil 时沿用旧的链+CN 行为（未接 mesh 的场景）。
+	rosterAuthorizer func(nodeID, fingerprint string) bool
 	// batchRelayCreate/batchRelayState 批量操作的任务投递与状态查询注入点
 	// （仅测试注入假实现；生产为 nil → consolePost/consoleGet，见 batch.go）。
 	batchRelayCreate func(target string, req task.CreateRequest) (string, error)
@@ -1315,20 +1318,33 @@ func (s *AdminServer) authMiddleware(next http.Handler) http.Handler {
 				}
 			}
 
-			// Accept if CN is "all" (global) or matches current nodeID. The
-			// nodeID != "" guard prevents an empty-CN certificate from matching
-			// when the node has no mesh identity configured.
-			if cn == "all" || (nodeID != "" && cn == nodeID) {
-				certType := "global"
-				if cn == nodeID {
-					certType = "node"
-				}
-				util.LogModuleInfo("admin", "mTLS auth success: %s cert, cn=%s", certType, cn)
+			// Accept "all" (ops cert) or the current nodeID. A node cert must
+			// also still be authorized by the CA-signed roster, so a retired or
+			// revoked identity cannot keep using admin mTLS until it expires.
+			// The nodeID != "" guard prevents an empty-CN certificate from
+			// matching when the node has no mesh identity configured.
+			switch {
+			case cn == "all":
+				util.LogModuleInfo("admin", "mTLS auth success: global cert, cn=%s", cn)
 				next.ServeHTTP(w, r)
 				return
+			case nodeID != "" && cn == nodeID:
+				allowed := true
+				if s.rosterAuthorizer != nil {
+					fp := fmt.Sprintf("%x", sha256.Sum256(r.TLS.PeerCertificates[0].Raw))
+					allowed = s.rosterAuthorizer(cn, fp)
+					if !allowed {
+						util.LogModuleWarn("admin", "mTLS auth failed: node cert %s fingerprint %s not authorized by roster", cn, fp)
+					}
+				}
+				if allowed {
+					util.LogModuleInfo("admin", "mTLS auth success: node cert, cn=%s", cn)
+					next.ServeHTTP(w, r)
+					return
+				}
+			default:
+				util.LogModuleWarn("admin", "mTLS auth failed: invalid cn=%s (expected 'all' or nodeID=%s)", cn, nodeID)
 			}
-			// CN not valid, reject
-			util.LogModuleWarn("admin", "mTLS auth failed: invalid cn=%s (expected 'all' or nodeID=%s)", cn, nodeID)
 		}
 
 		// 2. Try session-based login

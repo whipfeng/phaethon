@@ -2,10 +2,12 @@ package admin
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -191,6 +193,72 @@ func TestMTLSCertRequiresVerifiedChain(t *testing.T) {
 	handler.ServeHTTP(rec, r)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("verified empty CN: status %d, want 401", rec.Code)
+	}
+}
+
+// TestMTLSCertRosterAuthorization: a node certificate (CN=nodeID) must still be
+// authorized by the CA-signed roster; the ops "all" cert is exempt, and a nil
+// authorizer keeps the legacy chain+CN behavior.
+func TestMTLSCertRosterAuthorization(t *testing.T) {
+	if err := db.Init(filepath.Join(t.TempDir(), "admin-roster-auth.db")); err != nil {
+		t.Fatalf("db init: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.PutMeshConfig(&config.MeshConfig{NodeID: "node1"}); err != nil {
+		t.Fatalf("put mesh config: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/secret", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	raw := []byte("admin-roster-node-cert")
+	fp := fmt.Sprintf("%x", sha256.Sum256(raw))
+	authorized := true
+	s := &AdminServer{config: &config.AdminConfig{AuthEnabled: true}}
+	s.SetRosterAuthorizer(func(nodeID, fingerprint string) bool {
+		return authorized && nodeID == "node1" && fingerprint == fp
+	})
+	handler := s.authMiddleware(mux)
+
+	newReq := func(cn string, der []byte) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/api/secret", nil)
+		r.TLS = &tls.ConnectionState{
+			PeerCertificates: []*x509.Certificate{{Raw: der, Subject: pkix.Name{CommonName: cn}}},
+			VerifiedChains:   [][]*x509.Certificate{{{Subject: pkix.Name{CommonName: cn}}}},
+		}
+		return r
+	}
+
+	// Authorized node cert → 200.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, newReq("node1", raw))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authorized node cert: status %d, want 200", rec.Code)
+	}
+
+	// Roster no longer authorizes the fingerprint (retired/revoked) → 401.
+	authorized = false
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, newReq("node1", raw))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("retired node cert: status %d, want 401", rec.Code)
+	}
+
+	// Ops "all" cert is exempt from the roster check.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, newReq("all", raw))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ops cert: status %d, want 200", rec.Code)
+	}
+
+	// Nil authorizer (mesh not wired) keeps the legacy chain+CN behavior.
+	legacy := &AdminServer{config: &config.AdminConfig{AuthEnabled: true}}
+	rec = httptest.NewRecorder()
+	legacy.authMiddleware(mux).ServeHTTP(rec, newReq("node1", raw))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("legacy node cert: status %d, want 200", rec.Code)
 	}
 }
 

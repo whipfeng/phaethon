@@ -601,6 +601,9 @@ func run(prev *activeResources) (*activeResources, error) {
 			// 节点任务编排（设计 docs/plans/node-task-orchestration-design.md）：
 			// 注册内置 handler、注入控制台通道、启动调度器。仅本进程首次创建 admin 时接线。
 			res.adminServer.SetConsoleMesh(meshMgr)
+			if meshMgr != nil {
+				res.adminServer.SetRosterAuthorizer(meshMgr.PeerAuthorized)
+			}
 			if err := res.adminServer.RegisterTaskHandlers(); err != nil {
 				util.LogModuleError("system", "task handler register fail: %v", err)
 			} else if task.Default() == nil {

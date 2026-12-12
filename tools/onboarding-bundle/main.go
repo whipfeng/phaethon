@@ -20,10 +20,20 @@ import (
 	"sort"
 	"strings"
 
+	"phaethon/config"
 	"phaethon/identity"
 )
 
 const passEnv = "PHAETHON_BUNDLE_PASS"
+
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
 
 func main() {
 	node := flag.String("node", "", "节点 nodeID")
@@ -32,6 +42,9 @@ func main() {
 	policyPath := flag.String("policy", filepath.Join("scripts", ".ca", "policy.json"), "CA 签名 policy")
 	out := flag.String("out", "", "输出文件（缺省 dist/onboarding/<node>-onboarding.zip.enc）")
 	plain := flag.Bool("plain", false, "输出未加密 zip（仅测试/受控通道）")
+	subFile := flag.String("subscriptions", "", "默认订阅清单 JSON（config.Subscription 数组，可含多个）")
+	var subURLs stringList
+	flag.Var(&subURLs, "subscription-url", "默认订阅 URL（可重复，按 default、default-2... 命名）")
 	flag.Parse()
 	if *node == "" {
 		fatalf("--node 必填")
@@ -83,6 +96,11 @@ func main() {
 		fatalf("policy 不包含新节点 %s（先签发并发布新 epoch policy）", *node)
 	}
 
+	bootstrapSubs, err := loadBootstrapSubscriptions(*subFile, subURLs)
+	if err != nil {
+		fatalf("subscriptions: %v", err)
+	}
+
 	tmp, err := os.MkdirTemp("", "phaethon-onboarding-*")
 	if err != nil {
 		fatalf("temp dir: %v", err)
@@ -95,7 +113,10 @@ func main() {
 		"identity/ca.crt":      id.CACertPEM,
 		"identity/roster.json": mustJSON(roster),
 		"identity/policy.json": mustJSON(policy),
-		"README.txt":           []byte(readme(*node, entry.Subnet)),
+		"README.txt":           []byte(readme(*node, entry.Subnet, bootstrapSubs)),
+	}
+	if len(bootstrapSubs) > 0 {
+		files["identity/"+config.BootstrapSubscriptionsFilename] = mustJSON(bootstrapSubs)
 	}
 	names := make([]string, 0, len(files))
 	for name := range files {
@@ -149,8 +170,39 @@ func main() {
 	if err := cmd.Run(); err != nil {
 		fatalf("openssl 加密失败: %v", err)
 	}
-	fmt.Printf("已生成加密入网包：%s\n节点：%s  subnet：%s  roster/policy epoch：%d/%d\n",
-		encPath, *node, entry.Subnet, roster.Epoch, policy.Epoch)
+	fmt.Printf("已生成加密入网包：%s\n节点：%s  subnet：%s  roster/policy epoch：%d/%d  默认订阅：%d\n",
+		encPath, *node, entry.Subnet, roster.Epoch, policy.Epoch, len(bootstrapSubs))
+}
+
+func loadBootstrapSubscriptions(specPath string, urls []string) ([]*config.Subscription, error) {
+	var list []*config.Subscription
+	if specPath != "" {
+		raw, err := os.ReadFile(specPath)
+		if err != nil {
+			return nil, err
+		}
+		subs, err := config.ParseBootstrapSubscriptions(raw)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, subs...)
+	}
+	for i, u := range urls {
+		name := "default"
+		if i > 0 {
+			name = fmt.Sprintf("default-%d", i+1)
+		}
+		list = append(list, &config.Subscription{Name: name, URL: u})
+	}
+	if len(list) == 0 {
+		return nil, nil
+	}
+	// 统一走一次校验/规范化（名称唯一、http(s) URL、默认刷新周期）。
+	raw, err := json.Marshal(list)
+	if err != nil {
+		return nil, err
+	}
+	return config.ParseBootstrapSubscriptions(raw)
 }
 
 func loadRoster(path string, caCert *x509.Certificate) (*identity.RosterLSA, error) {
@@ -228,7 +280,16 @@ func copyFile(src, dst string) error {
 	return os.WriteFile(dst, data, 0600)
 }
 
-func readme(node, subnet string) string {
+func readme(node, subnet string, subs []*config.Subscription) string {
+	var subLines string
+	if len(subs) > 0 {
+		names := make([]string, 0, len(subs))
+		for _, s := range subs {
+			names = append(names, s.Name)
+		}
+		subLines = fmt.Sprintf("\n6. 本包包含 %d 个默认订阅，首次启动会自动导入：%s。\n",
+			len(subs), strings.Join(names, ", "))
+	}
 	return fmt.Sprintf(`phaethon 节点入网包：%s
 
 1. 解压到 phaethon 工作目录根（与 phaethon.exe / data/ 同级）。
@@ -237,8 +298,7 @@ func readme(node, subnet string) string {
    Node identity loaded: nodeID=%s
    subnet from policy ...: %s
 4. 本包包含节点私钥，禁止转发、上传或提交到 git；使用后建议删除。
-5. 该节点的授权 subnet 为 %s；不要手工改成其他网段。
-`, node, node, subnet, subnet)
+5. 该节点的授权 subnet 为 %s；不要手工改成其他网段。%s`, node, node, subnet, subnet, subLines)
 }
 
 func fatalf(format string, args ...any) {

@@ -961,6 +961,12 @@ func main() {
 		util.LogModuleInfo("system", "[STARTUP] admin port overridden to %s", adminConfig.Addr)
 	}
 
+	// First start: import the onboarding bundle's default subscriptions
+	// (identity/subscription.json). Local subscriptions always win.
+	if err := db.ImportBootstrapSubscriptions(identity.Dir(workDir)); err != nil {
+		util.LogModuleWarn("system", "import default subscriptions from identity/ fail: %v", err)
+	}
+
 	// Load subscription caches and configure UDP port range
 	loadSubscriptionCaches()
 	loadUDPPortRange()

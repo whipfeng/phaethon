@@ -92,12 +92,19 @@ go run ./tools/ca-issue policy --ca-dir scripts/.ca \
 
 ```bash
 PHAETHON_BUNDLE_PASS='一次性口令' \
-  go run ./tools/onboarding-bundle --node <nodeID>
+  go run ./tools/onboarding-bundle --node <nodeID> \
+  --subscription-url https://<公网入口>/sub/<token1> \
+  --subscription-url https://<公网入口>/sub/<token2>
 ```
 
 - 输出：`dist/onboarding/<nodeID>-onboarding.zip.enc`（openssl AES-256-CBC/PBKDF2）；
 - 包内布局：`identity/{node.key,node.crt,ca.crt,roster.json,policy.json}` +
-  `README.txt` + `SHA256SUMS`，解压到 phaethon 工作目录根即可；
+  可选 `identity/subscription.json` + `README.txt` + `SHA256SUMS`，解压到 phaethon
+  工作目录根即可；
+- 默认订阅：`--subscription-url` 可重复（自动命名 `default`、`default-2`…），
+  或用 `--subscriptions <file>.json` 提供完整清单（自定义 name/interval）；
+  首次启动且本地无任何订阅时自动导入，本地已有订阅不覆盖；
+- 订阅 URL 必须是入网前可达的 `http(s)` 公网入口；可能含 token，只存在于加密包内；
 - 默认拒绝明文；仅受控通道可用 `--plain`；
 - 口令单独渠道给用户，包和口令不要同一封邮件/同一个会话；
 - 每个节点单独生成，禁止共用一个包；包含私钥，禁止入库/转发。

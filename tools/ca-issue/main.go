@@ -27,10 +27,12 @@ import (
 	"flag"
 	"fmt"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"phaethon/identity"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -56,10 +58,23 @@ type registryEntry struct {
 	IssuedAt    string `json:"issuedAt"`
 	NotAfter    string `json:"notAfter"`
 	Active      bool   `json:"active"`
+	// Retiring 表示换证灰度期的旧证书：不再签发新证，但仍留在 roster 里
+	// 与新指纹并存，直到显式 retire 收窄。与 revoke 的区别是仍被授权。
+	Retiring bool     `json:"retiring,omitempty"`
+	SANs     []string `json:"sans,omitempty"`
 }
 
 type registry struct {
 	Nodes []registryEntry `json:"nodes"`
+}
+
+// stringList 是 flag.Var 的重复参数容器。
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, strings.TrimSpace(v))
+	return nil
 }
 
 func main() {
@@ -72,7 +87,9 @@ func main() {
 	caDir := fs.String("ca-dir", filepath.Join("scripts", ".ca"), "CA 工作目录（ca.key/ca.crt/registry.json）")
 	node := fs.String("node", "", "节点 nodeID")
 	out := fs.String("out", "", "identity 三文件输出目录（issue 用，缺省 dist/identity/<nodeID>）")
-	renew := fs.Bool("renew", false, "允许为已有 active 证书的 nodeID 重签（旧条目自动失效）")
+	renew := fs.Bool("renew", false, "允许为已有 active 证书的 nodeID 重签（旧指纹标记 retiring，收窄前仍参与 roster）")
+	var sans stringList
+	fs.Var(&sans, "san", "证书 SAN（可重复；IP 自动识别为 IP SAN，其余为 DNS SAN）")
 	epoch := fs.Uint64("epoch", defaultRosterEpoch(), "名单/策略 epoch（必须大于全网当前值）")
 	in := fs.String("in", filepath.Join("scripts", ".ca", "policy-src.json"), "策略源文件（policy 用：entries 列表，无签名）")
 	if err := fs.Parse(os.Args[2:]); err != nil {
@@ -92,7 +109,12 @@ func main() {
 		if outDir == "" {
 			outDir = filepath.Join("dist", "identity", *node)
 		}
-		err = cmdIssue(*caDir, *node, outDir, *renew)
+		err = cmdIssue(*caDir, *node, outDir, *renew, sans)
+	case "retire":
+		if *node == "" {
+			fatal("retire 需要 --node <nodeID>")
+		}
+		err = cmdRetire(*caDir, *node)
 	case "revoke":
 		if *node == "" {
 			fatal("revoke 需要 --node <nodeID>")
@@ -114,7 +136,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "用法: ca-issue <init|issue|revoke|list|roster|policy> [--ca-dir DIR] [--node ID] [--out DIR|FILE] [--in FILE] [--renew] [--epoch N]")
+	fmt.Fprintln(os.Stderr, "用法: ca-issue <init|issue|retire|revoke|list|roster|policy> [--ca-dir DIR] [--node ID] [--out DIR|FILE] [--in FILE] [--renew] [--san NAME|IP ...] [--epoch N]")
 }
 
 func fatal(format string, args ...interface{}) {
@@ -176,7 +198,7 @@ func cmdInit(caDir string) error {
 	return nil
 }
 
-func cmdIssue(caDir, nodeID, outDir string, renew bool) error {
+func cmdIssue(caDir, nodeID, outDir string, renew bool, sans []string) error {
 	if err := validateNodeID(nodeID); err != nil {
 		return err
 	}
@@ -194,7 +216,8 @@ func cmdIssue(caDir, nodeID, outDir string, renew bool) error {
 			if !renew {
 				return fmt.Errorf("nodeID %q 已有有效证书（serial %s），换证请加 --renew", nodeID, reg.Nodes[i].Serial)
 			}
-			reg.Nodes[i].Active = false // 换证即吊销旧条目
+			reg.Nodes[i].Active = false
+			reg.Nodes[i].Retiring = true // 灰度期旧指纹继续在 roster 中，retire 后收窄
 		}
 	}
 
@@ -206,6 +229,7 @@ func cmdIssue(caDir, nodeID, outDir string, renew bool) error {
 	if err != nil {
 		return fmt.Errorf("generate serial: %w", err)
 	}
+	dnsNames, ipAddrs := splitSANs(sans)
 	tpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: nodeID, Organization: []string{"phaethon"}},
@@ -213,6 +237,8 @@ func cmdIssue(caDir, nodeID, outDir string, renew bool) error {
 		NotAfter:     time.Now().Add(nodeIDTTL),
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		DNSNames:     dnsNames,
+		IPAddresses:  ipAddrs,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tpl, caCert, &key.PublicKey, caKey)
 	if err != nil {
@@ -248,6 +274,7 @@ func cmdIssue(caDir, nodeID, outDir string, renew bool) error {
 		IssuedAt:    time.Now().UTC().Format(time.RFC3339),
 		NotAfter:    tpl.NotAfter.UTC().Format(time.RFC3339),
 		Active:      true,
+		SANs:        append([]string(nil), sans...),
 	})
 	if err := saveRegistry(caDir, reg); err != nil {
 		return err
@@ -263,8 +290,9 @@ func cmdRevoke(caDir, nodeID string) error {
 	}
 	found := false
 	for i := range reg.Nodes {
-		if reg.Nodes[i].NodeID == nodeID && reg.Nodes[i].Active {
+		if reg.Nodes[i].NodeID == nodeID && (reg.Nodes[i].Active || reg.Nodes[i].Retiring) {
 			reg.Nodes[i].Active = false
+			reg.Nodes[i].Retiring = false
 			found = true
 		}
 	}
@@ -278,7 +306,52 @@ func cmdRevoke(caDir, nodeID string) error {
 	return nil
 }
 
-// cmdRoster 从登记清单的 active 条目生成 CA 签名的名单（identity.RosterLSA），
+// cmdRetire 收窄换证灰度：移除该 nodeID 的 retiring 旧指纹，下次 roster
+// 只保留 active 新证。与 revoke 不同，retiring 条目在收窄前始终被授权。
+func cmdRetire(caDir, nodeID string) error {
+	if err := validateNodeID(nodeID); err != nil {
+		return err
+	}
+	reg, err := loadRegistry(caDir)
+	if err != nil {
+		return err
+	}
+	found := false
+	for i := range reg.Nodes {
+		if reg.Nodes[i].NodeID == nodeID && reg.Nodes[i].Retiring {
+			reg.Nodes[i].Retiring = false
+			found = true
+		}
+	}
+	if !found {
+		return fmt.Errorf("nodeID %q 无 retiring 证书可收窄", nodeID)
+	}
+	if err := saveRegistry(caDir, reg); err != nil {
+		return err
+	}
+	fmt.Printf("已收窄 %s 的历史指纹（下次 roster 不再包含）\n", nodeID)
+	return nil
+}
+
+// splitSANs 把 --san 参数拆成 DNS SAN 与 IP SAN。
+func splitSANs(sans []string) ([]string, []net.IP) {
+	var dns []string
+	var ips []net.IP
+	for _, raw := range sans {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if ip := net.ParseIP(s); ip != nil {
+			ips = append(ips, ip)
+			continue
+		}
+		dns = append(dns, s)
+	}
+	return dns, ips
+}
+
+// cmdRoster 从登记清单的 active/retiring 条目生成 CA 签名的名单（identity.RosterLSA），
 // 输出 JSON（--out 指定文件；缺省打印 stdout）。注入全网走节点 admin API。
 func cmdRoster(caDir string, epoch uint64, outPath string) error {
 	if epoch == 0 {
@@ -294,12 +367,12 @@ func cmdRoster(caDir string, epoch uint64, outPath string) error {
 	}
 	var entries []identity.RosterEntry
 	for _, e := range reg.Nodes {
-		if e.Active {
+		if e.Active || e.Retiring {
 			entries = append(entries, identity.RosterEntry{NodeID: e.NodeID, Fingerprint: e.Fingerprint})
 		}
 	}
 	if len(entries) == 0 {
-		return fmt.Errorf("登记清单无 active 节点，拒绝签发空名单")
+		return fmt.Errorf("登记清单无 active/retiring 节点，拒绝签发空名单")
 	}
 	roster := identity.RosterLSA{
 		Epoch:    epoch,
@@ -373,8 +446,11 @@ func cmdList(caDir string) error {
 		status := "active"
 		if !e.Active {
 			status = "revoked"
+			if e.Retiring {
+				status = "retiring"
+			}
 		}
-		fmt.Printf("%-16s %-8s serial=%s notAfter=%s\n", e.NodeID, status, e.Serial, e.NotAfter)
+		fmt.Printf("%-16s %-8s serial=%s notAfter=%s sans=%v\n", e.NodeID, status, e.Serial, e.NotAfter, e.SANs)
 	}
 	return nil
 }

@@ -111,6 +111,24 @@ func TestLoadValidIdentity(t *testing.T) {
 	}
 }
 
+// TestRootCAsIncludesMeshCA：载体 TLS 的根池必须同时包含系统根与 mesh CA，
+// 否则自建节点证书永远 unknown authority。
+func TestRootCAsIncludesMeshCA(t *testing.T) {
+	caKey, caDER := genCA(t)
+	certPEM, keyPEM := issueNode(t, caKey, caDER, "vm", time.Now().Add(-time.Minute), time.Now().Add(time.Hour))
+	id, err := Parse(certPEM, keyPEM, pemCA(caDER))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	pool := id.RootCAs()
+	if pool == nil {
+		t.Fatal("RootCAs nil")
+	}
+	if _, err := id.Leaf.Verify(x509.VerifyOptions{Roots: pool}); err != nil {
+		t.Fatalf("mesh CA missing from RootCAs: %v", err)
+	}
+}
+
 func TestLoadMissingFiles(t *testing.T) {
 	caKey, caDER := genCA(t)
 	certPEM, keyPEM := issueNode(t, caKey, caDER, "vm", time.Now().Add(-time.Minute), time.Now().Add(time.Hour))

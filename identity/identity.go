@@ -44,9 +44,24 @@ type Identity struct {
 
 	// Certificate 可直接用作 admin TLS 服务端证书（serverAuth）与
 	// 节点间 mTLS 客户端证书（clientAuth）。
-	Certificate tls.Certificate
-	CACertPool  *x509.CertPool
-	Leaf        *x509.Certificate
+	Certificate   tls.Certificate
+	CACertPool    *x509.CertPool
+	CACertificate *x509.Certificate
+	Leaf          *x509.Certificate
+}
+
+// RootCAs returns the system roots merged with the mesh CA. Carrier TLS uses
+// this so both public-CA proxies and mesh-issued certificates verify. Safe to
+// call on a nil identity (falls back to the system pool).
+func (i *Identity) RootCAs() *x509.CertPool {
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if i != nil && i.CACertificate != nil {
+		pool.AddCert(i.CACertificate)
+	}
+	return pool
 }
 
 var current atomic.Pointer[Identity]
@@ -98,6 +113,10 @@ func Parse(certPEM, keyPEM, caPEM []byte) (*Identity, error) {
 	if !caPool.AppendCertsFromPEM(caPEM) {
 		return nil, fmt.Errorf("%w: ca.crt contains no valid certificate", ErrInvalid)
 	}
+	caCert, err := CACertFromPEM(caPEM)
+	if err != nil {
+		return nil, fmt.Errorf("%w: ca.crt: %v", ErrInvalid, err)
+	}
 
 	leaf, chain, err := parseCertChain(certPEM)
 	if err != nil {
@@ -131,8 +150,9 @@ func Parse(certPEM, keyPEM, caPEM []byte) (*Identity, error) {
 			PrivateKey:  key,
 			Leaf:        leaf,
 		},
-		CACertPool: caPool,
-		Leaf:       leaf,
+		CACertPool:    caPool,
+		CACertificate: caCert,
+		Leaf:          leaf,
 	}, nil
 }
 

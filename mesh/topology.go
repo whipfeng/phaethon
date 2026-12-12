@@ -593,20 +593,25 @@ func (t *Topology) setPeerCertLocked(nodeID string, certDER []byte) error {
 	if t.identityRequired && (rosterLSA == nil || rosterLSA.Roster == nil || len(rosterLSA.Roster.Entries) == 0) {
 		return fmt.Errorf("required 模式缺少有效 roster，拒绝节点证书")
 	}
-	// 名单在场 → nodeID 必须在名单且指纹一致（换证 = 名单先行更新）。
+	// 名单在场 → nodeID 必须在名单且指纹一致。同一 nodeID 允许多个指纹
+	// 并存（换证灰度期旧证与新证同时有效），任一匹配即通过。
 	if rosterLSA != nil && rosterLSA.Roster != nil && len(rosterLSA.Roster.Entries) > 0 {
-		found := false
+		foundNode, foundFP := false, false
 		for _, e := range rosterLSA.Roster.Entries {
-			if strings.EqualFold(e.NodeID, nodeID) {
-				if !strings.EqualFold(e.Fingerprint, fp) {
-					return fmt.Errorf("cert fingerprint mismatch for %s（名单 epoch %d）: 证书 %s ≠ 名单 %s",
-						nodeID, rosterLSA.Roster.Epoch, fp, e.Fingerprint)
-				}
-				found = true
+			if !strings.EqualFold(e.NodeID, nodeID) {
+				continue
+			}
+			foundNode = true
+			if strings.EqualFold(e.Fingerprint, fp) {
+				foundFP = true
 				break
 			}
 		}
-		if !found {
+		if !foundFP {
+			if foundNode {
+				return fmt.Errorf("cert fingerprint mismatch for %s（名单 epoch %d）: 证书 %s 不在该 nodeID 的授权指纹中",
+					nodeID, rosterLSA.Roster.Epoch, fp)
+			}
 			return fmt.Errorf("node %s 不在名单（epoch %d），证书拒收", nodeID, rosterLSA.Roster.Epoch)
 		}
 	}
@@ -665,8 +670,8 @@ func (t *Topology) PeerAuthorized(nodeID, fingerprint string) bool {
 		return false
 	}
 	for _, e := range rosterLSA.Roster.Entries {
-		if strings.EqualFold(e.NodeID, nodeID) {
-			return strings.EqualFold(e.Fingerprint, fingerprint)
+		if strings.EqualFold(e.NodeID, nodeID) && strings.EqualFold(e.Fingerprint, fingerprint) {
+			return true
 		}
 	}
 	return false
@@ -736,14 +741,18 @@ func (t *Topology) reconcileCertsLocked() bool {
 		}
 		return changed
 	}
-	allowed := make(map[string]string, len(rosterLSA.Roster.Entries))
+	allowed := make(map[string]map[string]bool, len(rosterLSA.Roster.Entries))
 	for _, e := range rosterLSA.Roster.Entries {
-		allowed[strings.ToLower(e.NodeID)] = strings.ToLower(e.Fingerprint)
+		id := strings.ToLower(e.NodeID)
+		if allowed[id] == nil {
+			allowed[id] = make(map[string]bool)
+		}
+		allowed[id][strings.ToLower(e.Fingerprint)] = true
 	}
 	changed := false
 	for nodeID, cert := range t.certTable {
 		fp := certFingerprint(cert.Raw)
-		if want, ok := allowed[strings.ToLower(nodeID)]; ok && want == strings.ToLower(fp) {
+		if set, ok := allowed[strings.ToLower(nodeID)]; ok && set[strings.ToLower(fp)] {
 			continue
 		}
 		if t.evictCertLocked(nodeID) {

@@ -138,6 +138,36 @@ func TestRenderPublishYAMLEmptyEntries(t *testing.T) {
 	}
 }
 
+func TestRenderPublishYAMLSkipCertVerify(t *testing.T) {
+	src := PublishSources{
+		Mappings: []*Mapping{{Name: "m1", Type: "trojan", Port: 443}},
+		NodesBySubscription: map[string]map[string]*Proxy{
+			"sub": {"node": {Name: "node", Type: "trojan", Server: "1.1.1.1", Port: 443}},
+		},
+	}
+	tok := &PublishToken{Entries: []PublishEntry{
+		{Name: "m", SourceKind: PublishSourceMapping, SourceRef: "m1", SkipCertVerify: true},
+		{Name: "s", SourceKind: PublishSourceSubscription, SourceRef: "sub", NodeRef: "node", SkipCertVerify: true},
+		{Name: "s0", SourceKind: PublishSourceSubscription, SourceRef: "sub", NodeRef: "node"},
+	}}
+	data, err := RenderPublishYAML(tok, src)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	proxies := parsePublishYAML(t, data)
+	if len(proxies) != 3 {
+		t.Fatalf("proxies = %d, want 3\n%s", len(proxies), data)
+	}
+	want := map[string]bool{"m": true, "s": true, "s0": false}
+	for _, p := range proxies {
+		name, _ := p["name"].(string)
+		got, _ := p["skip-cert-verify"].(bool)
+		if got != want[name] {
+			t.Fatalf("proxy %s skip-cert-verify = %v, want %v\n%s", name, got, want[name], data)
+		}
+	}
+}
+
 func TestRenderPublishYAMLMappingPortOverride(t *testing.T) {
 	src := PublishSources{Mappings: []*Mapping{{Name: "m1", Type: "trojan", Port: 443}}}
 	tok := &PublishToken{Entries: []PublishEntry{{

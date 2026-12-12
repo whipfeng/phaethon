@@ -89,6 +89,10 @@ type PublishEntry struct {
     P2P        bool   `json:"p2p"`
     P2PUDP     bool   `json:"p2p-udp"`
     V2         bool   `json:"v2"`
+    UDP        bool   `json:"udp"`
+    // 载体 TLS 不自验（mapping 的 trojan 监听用自签/mesh CA 证书）；
+    // 节点身份仍由 P2P 内层 mTLS 认证。
+    SkipCertVerify bool `json:"skip-cert-verify,omitempty"`
     Server     string `json:"server,omitempty"` // 覆盖对外地址；空 = <nodeid>.phn
     Port       int    `json:"port,omitempty"`   // 覆盖对外端口；空 = 源端口
 }
@@ -99,6 +103,7 @@ type PublishEntry struct {
 - 不存 `path-mtu`。
 - `SourceKind=mapping` 时，类型/凭据/端口从 `config.Mapping` 实时读取；mapping 改了，订阅自动跟随。
 - `SourceKind=subscription` 时，从该订阅节点池实时读取节点；节点消失则该条目渲染时跳过并记日志。
+- `skip-cert-verify` 只影响载体 TLS 校验：mapping 来源按条目值渲染，subscription 来源保留节点自身值、条目置 true 时强制打开。P2P 身份认证不受影响。
 - 同一个源节点可被多个 token 引用，互不影响。
 
 ## 5. 发布端 HTTP 接口

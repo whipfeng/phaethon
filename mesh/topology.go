@@ -142,6 +142,9 @@ type GossipClaimedSubnet struct {
 	// 转发者必须原样保留 SignedV3；接收方只接受通过 v3 验签的 LSA。
 	SignedV3 json.RawMessage `json:"signedV3,omitempty"`
 	SigV3    []byte          `json:"sigV3,omitempty"`
+	// Caps 是发送方声明的节点能力（非签名，只用于传输格式选择，不参与
+	// SignedV3）。旧节点忽略；伪造该字段最多导致格式选择错误/建链失败。
+	Caps []string `json:"caps,omitempty"`
 }
 
 // GossipTopologyEdge represents a topology edge in gossip messages.
@@ -205,6 +208,10 @@ const (
 	// Only peers declaring it receive event-driven incremental floods; others
 	// keep receiving the full LSDB.
 	CapabilityGossipIncremental = "gossip-incremental-v1"
+	// CapabilityE2EPlaintextBootstrap is a NODE capability (advertised in the
+	// topology LSA, not the link hello): the node can receive plaintext
+	// bootstrap frames on the E2E envelope instead of legacy IPIP.
+	CapabilityE2EPlaintextBootstrap = "e2e-bootstrap-plaintext-v1"
 )
 
 // CertDigest is an unauthenticated cache hint; the DER itself is still checked
@@ -320,6 +327,9 @@ type NodeLSA struct {
 	Routes    []string
 	Domains   []string
 	LastSeen  time.Time
+
+	// Caps 是 origin 声明的节点能力（非签名，见 GossipClaimedSubnet.Caps）。
+	Caps []string
 
 	// Roster 是 type=LSATypeRoster 的负载：CA 签发的 nodeID→指纹名单。
 	Roster *RosterLSA
@@ -1166,6 +1176,49 @@ func (t *Topology) checkPolicyLocked(nodeID, subnet string) error {
 	return nil
 }
 
+// HasCapability reports whether the origin advertised cap in its topology LSA.
+func (t *Topology) HasCapability(nodeID, cap string) bool {
+	if nodeID == "" || cap == "" {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	l := t.lsaTable[lsaKey{typ: LSATypeTopology, origin: nodeID}]
+	if l == nil {
+		return false
+	}
+	for _, c := range l.Caps {
+		if c == cap {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeCaps bounds and canonicalizes capability hints from the wire.
+// Capabilities are unsigned hints used only for transport-format selection, so
+// this is about resource bounds and determinism, not trust.
+func normalizeCaps(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, c := range in {
+		c = strings.TrimSpace(c)
+		if c == "" || len(c) > 64 || seen[c] {
+			continue
+		}
+		seen[c] = true
+		out = append(out, c)
+		if len(out) >= 16 {
+			break
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // SubnetForNode returns the subnet an origin advertised, or nil when unknown.
 // The LSDB is the sole authority for node → subnet; the returned pointer is the
 // immutable cached form and must not be mutated by callers.
@@ -1250,6 +1303,9 @@ func lsaContentEqual(a, b *NodeLSA) bool {
 	if a.Subnet != b.Subnet {
 		return false
 	}
+	if !stringSetEqual(a.Caps, b.Caps) {
+		return false
+	}
 	if !stringSetEqual(a.Routes, b.Routes) || !stringSetEqual(a.Domains, b.Domains) {
 		return false
 	}
@@ -1276,8 +1332,8 @@ func claimContentEqual(a, b *GossipClaimedSubnet) bool {
 		return a == b
 	}
 	return lsaContentEqual(
-		&NodeLSA{Subnet: a.Subnet, Routes: a.Routes, Domains: a.Domains, Neighbors: a.Neighbors},
-		&NodeLSA{Subnet: b.Subnet, Routes: b.Routes, Domains: b.Domains, Neighbors: b.Neighbors},
+		&NodeLSA{Subnet: a.Subnet, Caps: a.Caps, Routes: a.Routes, Domains: a.Domains, Neighbors: a.Neighbors},
+		&NodeLSA{Subnet: b.Subnet, Caps: b.Caps, Routes: b.Routes, Domains: b.Domains, Neighbors: b.Neighbors},
 	)
 }
 
@@ -1576,6 +1632,7 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 			Neighbors:  cs.Neighbors,
 			Routes:     routes,
 			Domains:    domains,
+			Caps:       normalizeCaps(cs.Caps),
 			SignedV3:   cs.SignedV3,
 			SigV3:      cs.SigV3,
 			V3Verified: verifiedV3,

@@ -97,6 +97,10 @@ func (m *MeshManager) EnableE2E(required bool) error {
 	}
 	m.e2eStore = e2e.NewStore()
 	m.e2eReasm = make(map[string]*e2e.Reassembler)
+	m.e2ePlaintextSession = uint32(time.Now().UnixNano())
+	if m.e2ePlaintextSession == 0 {
+		m.e2ePlaintextSession = 1
+	}
 	m.e2eMgr = e2e.NewManager(e2e.ManagerConfig{
 		Dial: m.dialE2E,
 		ConfigForPeer: func(peer string) (e2e.HandshakeConfig, error) {
@@ -257,8 +261,14 @@ func (m *MeshManager) sealE2E(egressEIP tcpip.Address, inner []byte, maxPayload 
 	}
 	// The E2E handshake itself runs over a normal TCP connection to the peer's
 	// control port. Sealing it would recursively require the session it is
-	// trying to create, so control traffic deliberately falls back to IPIP.
+	// trying to create, so control traffic cannot be sealed. If the peer
+	// advertises the plaintext-bootstrap capability we still use the E2E
+	// envelope (fragmentation/FlowID/DRR); otherwise legacy IPIP remains.
 	if isE2EControlPacket(inner) {
+		if peer := m.NodeIDForEIP(net.IP(egressEIP.AsSlice())); peer != "" &&
+			m.topology.HasCapability(peer, CapabilityE2EPlaintextBootstrap) {
+			return m.sealPlaintextBootstrap(inner, maxPayload)
+		}
 		m.e2eSealFallback.Add(1)
 		return nil, false, false
 	}
@@ -339,6 +349,53 @@ func (m *MeshManager) sealWithSession(sess *e2e.Session, inner []byte, maxPayloa
 	}
 	m.e2eSealed.Add(1)
 	return []stack.E2ESealed{{Payload: sealed, Proto: e2e.ProtocolNumber}}, true, false
+}
+
+// sealPlaintextBootstrap builds an unsealed bootstrap frame (no AEAD) for the
+// handshake control flow, reusing E2E fragmentation and FlowID. The pseudo
+// session index only demultiplexes fragments on the receiver.
+func (m *MeshManager) sealPlaintextBootstrap(inner []byte, maxPayload uint32) ([]stack.E2ESealed, bool, bool) {
+	flowID := flowIDFromIP(inner)
+	pn := m.e2ePlaintextPN.Add(1)
+	header := func(frag *e2e.Fragment) e2e.Header {
+		return e2e.Header{
+			Version:      e2e.Version,
+			SessionIndex: m.e2ePlaintextSession,
+			FlowID:       flowID,
+			PacketNumber: pn,
+			Frag:         frag,
+		}
+	}
+	if maxPayload > 0 && uint32(len(inner)) > maxPayload {
+		chunk := fragmentChunkSize(maxPayload)
+		pieces, err := e2e.SplitPayload(m.e2eFragID.Add(1), inner, chunk)
+		if err != nil {
+			m.e2eSealDrop.Add(1)
+			util.LogModuleWarn("e2e", "[E2E] plaintext bootstrap split failed: %v", err)
+			return nil, false, true
+		}
+		parts := make([]stack.E2ESealed, 0, len(pieces))
+		for _, p := range pieces {
+			frag := p.Frag
+			frame, err := e2e.SealPlaintext(header(&frag), p.Payload)
+			if err != nil {
+				m.e2eSealDrop.Add(1)
+				util.LogModuleWarn("e2e", "[E2E] plaintext bootstrap seal failed: %v", err)
+				return nil, false, true
+			}
+			parts = append(parts, stack.E2ESealed{Payload: frame, Proto: e2e.ProtocolNumber})
+		}
+		m.e2ePlaintextSent.Add(uint64(len(parts)))
+		return parts, true, false
+	}
+	frame, err := e2e.SealPlaintext(header(nil), inner)
+	if err != nil {
+		m.e2eSealDrop.Add(1)
+		util.LogModuleWarn("e2e", "[E2E] plaintext bootstrap seal failed: %v", err)
+		return nil, false, true
+	}
+	m.e2ePlaintextSent.Add(1)
+	return []stack.E2ESealed{{Payload: frame, Proto: e2e.ProtocolNumber}}, true, false
 }
 
 func (m *MeshManager) enqueueE2E(peer string, egressEIP tcpip.Address, inner []byte, maxPayload uint32) bool {
@@ -575,10 +632,13 @@ func (m *MeshManager) openE2E(srcEIP tcpip.Address, payload []byte) ([]byte, boo
 		m.e2eOpenFail.Add(1)
 		return nil, false
 	}
-	h, _, err := e2e.ParseHeader(payload)
+	h, consumed, err := e2e.ParseHeader(payload)
 	if err != nil {
 		m.e2eOpenFail.Add(1)
 		return nil, false
+	}
+	if h.IsPlaintext() {
+		return m.openPlaintextBootstrap(peer, h, payload[consumed:])
 	}
 	sess, ok := m.e2eStore.Lookup(peer, h.SessionIndex)
 	if !ok && m.e2eMgr != nil {
@@ -609,6 +669,32 @@ func (m *MeshManager) openE2E(srcEIP tcpip.Address, payload []byte) ([]byte, boo
 		return inner, true
 	}
 	return pt, true
+}
+
+// openPlaintextBootstrap accepts an unsealed bootstrap frame. Admission is
+// strict: after reassembly the inner packet must be the E2E handshake TCP flow
+// (ControlPort); anything else is rejected and counted.
+func (m *MeshManager) openPlaintextBootstrap(peer string, h e2e.Header, payload []byte) ([]byte, bool) {
+	inner := payload
+	if h.Frag != nil {
+		r := m.reassemblerFor(peer)
+		got, done, err := r.Add(h, payload)
+		if err != nil {
+			m.e2ePlaintextRejected.Add(1)
+			return nil, false
+		}
+		if !done {
+			return nil, true // partial fragment: consume, wait for the rest
+		}
+		inner = got
+	}
+	if !isE2EControlPacket(inner) {
+		m.e2ePlaintextRejected.Add(1)
+		util.LogModuleWarn("e2e", "[E2E] plaintext bootstrap frame from %s rejected: inner is not the control flow", peer)
+		return nil, false
+	}
+	m.e2ePlaintextOpened.Add(1)
+	return inner, true
 }
 
 // e2eRehandshakeMinGap bounds recovery handshakes per peer: an unknown session

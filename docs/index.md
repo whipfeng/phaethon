@@ -47,6 +47,7 @@
 | [tun_route_and_fakeip_fixes.md](plans/tun_route_and_fakeip_fixes.md) | TUN 路由清理顺序与 Fake-IP 注册/释放一致性修复 | v0.1.0 | DRAFT |
 | [mesh-fakeip-local-dst-disambiguation.md](plans/mesh-fakeip-local-dst-disambiguation.md) | fake-IP 入站被误判为本地 mesh 服务：根因（IsMeshIP 归属化）与修复 | v0.1.0 | ACTIVE |
 | [code-review-20261211-hardening.md](plans/code-review-20261211-hardening.md) | 2026-12-11 评审遗留 5 项修复：身份懒加载、策略校验、E2E 分片预算、回退分片、引用释放 | v0.1.0 | ACTIVE |
+| [e2e-plaintext-bootstrap-design.md](plans/e2e-plaintext-bootstrap-design.md) | E2E 明文引导帧替代 IPIP：信封明文类型 + 非签名能力位 + 逐 peer 选择 | v0.1.0 | ACTIVE |
 | [tun_watchdog_http_probe_design.md](plans/tun_watchdog_http_probe_design.md) | TUN watchdog HTTP 真实连通性探测改造 | v0.1.0 | ACTIVE |
 | [mesh_multi_vip_design.md](plans/mesh_multi_vip_design.md) | Mesh 多 VIP 支持与源 IP 选择机制 | v0.4.1 | DRAFT |
 | [mesh_network_improvements.md](plans/mesh_network_improvements.md) | Mesh 网络改进：src IP 重写、Auto P2P、地址空间扩大、Mode B 路由 | v0.3.0 | DRAFT |

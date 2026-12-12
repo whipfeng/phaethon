@@ -20,6 +20,12 @@ func (s *AdminServer) SetConsoleMesh(m *mesh.MeshManager) {
 	s.consoleMesh = m
 }
 
+// SetRosterAuthorizer 注入节点证书的 roster 校验（admin mTLS 的 CN=nodeID
+// 分支）。"all" 运维证书不经过此校验；nil 时保持旧的链+CN 行为。
+func (s *AdminServer) SetRosterAuthorizer(f func(nodeID, fingerprint string) bool) {
+	s.rosterAuthorizer = f
+}
+
 // consoleClient 控制面 HTTP 客户端：TLS-only + 对端链验/CN 核对（S4 加固）。
 func (s *AdminServer) consoleClient(nodeID string) (*http.Client, error) {
 	if s.consoleMesh == nil {

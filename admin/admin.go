@@ -1325,9 +1325,22 @@ func (s *AdminServer) authMiddleware(next http.Handler) http.Handler {
 			// matching when the node has no mesh identity configured.
 			switch {
 			case cn == "all":
-				util.LogModuleInfo("admin", "mTLS auth success: global cert, cn=%s", cn)
-				next.ServeHTTP(w, r)
-				return
+				// Ops certs are authorized by the same roster under the reserved
+				// nodeID "all", so revocation is a roster update rather than a CA
+				// rotation. nil authorizer keeps legacy behavior (mesh disabled).
+				allowed := true
+				if s.rosterAuthorizer != nil {
+					fp := fmt.Sprintf("%x", sha256.Sum256(r.TLS.PeerCertificates[0].Raw))
+					allowed = s.rosterAuthorizer("all", fp)
+					if !allowed {
+						util.LogModuleWarn("admin", "mTLS auth failed: ops cert fingerprint %s not authorized by roster", fp)
+					}
+				}
+				if allowed {
+					util.LogModuleInfo("admin", "mTLS auth success: global cert, cn=%s", cn)
+					next.ServeHTTP(w, r)
+					return
+				}
 			case nodeID != "" && cn == nodeID:
 				allowed := true
 				if s.rosterAuthorizer != nil {

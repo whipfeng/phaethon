@@ -40,6 +40,9 @@ const (
 	caKeyFile  = "ca.key"
 	caCertFile = "ca.crt"
 	regFile    = "registry.json"
+	// opsFile 保存运维证书（如全局 CN=all）的授权指纹，roster 生成时自动并入。
+	// 与节点身份分开维护，避免把运维证书混进节点注册表。
+	opsFile = "ops.json"
 	// nodeIDTTL 证书有效期；轮换走 issue --renew（旧证书登记层面失效）。
 	nodeIDTTL = 365 * 24 * time.Hour
 )
@@ -68,6 +71,13 @@ type registry struct {
 	Nodes []registryEntry `json:"nodes"`
 }
 
+// opsRegistry 是运维证书授权表：nodeID 固定为 "all"（或调用方指定），
+// fingerprint 为证书 DER 的 SHA-256。roster 生成时并入，admin mTLS 据此
+// 授权/吊销运维证书。
+type opsRegistry struct {
+	Entries []identity.RosterEntry `json:"entries"`
+}
+
 // stringList 是 flag.Var 的重复参数容器。
 type stringList []string
 
@@ -92,6 +102,7 @@ func main() {
 	fs.Var(&sans, "san", "证书 SAN（可重复；IP 自动识别为 IP SAN，其余为 DNS SAN）")
 	epoch := fs.Uint64("epoch", defaultRosterEpoch(), "名单/策略 epoch（必须大于全网当前值）")
 	in := fs.String("in", filepath.Join("scripts", ".ca", "policy-src.json"), "策略源文件（policy 用：entries 列表，无签名）")
+	certPath := fs.String("cert", "", "运维证书路径（ops 用）")
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		usage()
 		os.Exit(2)
@@ -115,6 +126,15 @@ func main() {
 			fatal("retire 需要 --node <nodeID>")
 		}
 		err = cmdRetire(*caDir, *node)
+	case "ops":
+		if *certPath == "" {
+			fatal("ops 需要 --cert <证书路径>")
+		}
+		nodeID := *node
+		if nodeID == "" {
+			nodeID = "all"
+		}
+		err = cmdOps(*caDir, nodeID, *certPath)
 	case "revoke":
 		if *node == "" {
 			fatal("revoke 需要 --node <nodeID>")
@@ -136,7 +156,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "用法: ca-issue <init|issue|retire|revoke|list|roster|policy> [--ca-dir DIR] [--node ID] [--out DIR|FILE] [--in FILE] [--renew] [--san NAME|IP ...] [--epoch N]")
+	fmt.Fprintln(os.Stderr, "用法: ca-issue <init|issue|retire|revoke|list|roster|policy|ops> [--ca-dir DIR] [--node ID] [--out DIR|FILE] [--in FILE] [--cert FILE] [--renew] [--san NAME|IP ...] [--epoch N]")
 }
 
 func fatal(format string, args ...interface{}) {
@@ -333,6 +353,78 @@ func cmdRetire(caDir, nodeID string) error {
 	return nil
 }
 
+// cmdOps 登记一张运维证书（默认 nodeID="all"）到 ops.json；roster 生成时
+// 自动并入，admin mTLS 的 CN=all 分支据此授权，吊销只需从 ops.json 移除。
+func cmdOps(caDir, nodeID, certPath string) error {
+	raw, err := os.ReadFile(certPath)
+	if err != nil {
+		return fmt.Errorf("读取运维证书: %w", err)
+	}
+	rest := raw
+	var der []byte
+	for {
+		block, r := pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type == "CERTIFICATE" {
+			der = block.Bytes
+			break
+		}
+		rest = r
+	}
+	if der == nil {
+		return fmt.Errorf("证书文件无 CERTIFICATE PEM: %s", certPath)
+	}
+	if _, err := x509.ParseCertificate(der); err != nil {
+		return fmt.Errorf("解析运维证书: %w", err)
+	}
+	fp := fmt.Sprintf("%x", sha256.Sum256(der))
+	ops, err := loadOps(caDir)
+	if err != nil {
+		return err
+	}
+	replaced := false
+	for i := range ops.Entries {
+		if ops.Entries[i].NodeID == nodeID {
+			ops.Entries[i].Fingerprint = fp
+			replaced = true
+		}
+	}
+	if !replaced {
+		ops.Entries = append(ops.Entries, identity.RosterEntry{NodeID: nodeID, Fingerprint: fp})
+	}
+	if err := saveOps(caDir, ops); err != nil {
+		return err
+	}
+	fmt.Printf("已登记运维证书 %s → %s（node=%s fp=%s）\n", certPath, opsFile, nodeID, fp)
+	return nil
+}
+
+func loadOps(caDir string) (*opsRegistry, error) {
+	path := filepath.Join(caDir, opsFile)
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return &opsRegistry{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取 %s: %w", opsFile, err)
+	}
+	var ops opsRegistry
+	if err := json.Unmarshal(raw, &ops); err != nil {
+		return nil, fmt.Errorf("解析 %s: %w", opsFile, err)
+	}
+	return &ops, nil
+}
+
+func saveOps(caDir string, ops *opsRegistry) error {
+	data, err := json.MarshalIndent(ops, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(caDir, opsFile), append(data, '\n'), 0600)
+}
+
 // splitSANs 把 --san 参数拆成 DNS SAN 与 IP SAN。
 func splitSANs(sans []string) ([]string, []net.IP) {
 	var dns []string
@@ -370,6 +462,16 @@ func cmdRoster(caDir string, epoch uint64, outPath string) error {
 		if e.Active || e.Retiring {
 			entries = append(entries, identity.RosterEntry{NodeID: e.NodeID, Fingerprint: e.Fingerprint})
 		}
+	}
+	ops, err := loadOps(caDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range ops.Entries {
+		if e.NodeID == "" || e.Fingerprint == "" {
+			continue
+		}
+		entries = append(entries, e)
 	}
 	if len(entries) == 0 {
 		return fmt.Errorf("登记清单无 active/retiring 节点，拒绝签发空名单")

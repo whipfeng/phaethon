@@ -9,6 +9,7 @@ import (
 
 	"phaethon/config"
 	"phaethon/frame"
+	"phaethon/identity"
 	"phaethon/reverse"
 )
 
@@ -98,6 +99,11 @@ func init() {
 func trojanTLSHandshake(conn net.Conn, p *config.Proxy) (*tls.Conn, error) {
 	tlsConf := &tls.Config{
 		InsecureSkipVerify: p.SkipCertVerify,
+	}
+	if !p.SkipCertVerify {
+		if id := identity.Current(); id != nil {
+			tlsConf.RootCAs = id.RootCAs()
+		}
 	}
 	sni := p.Sni
 	if sni == "" {

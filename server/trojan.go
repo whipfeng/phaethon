@@ -491,19 +491,32 @@ func StartTrojanSNI(mappings []*config.Mapping, port int) (net.Listener, error) 
 	var defaultCert *tls.Certificate
 	var defaultMapping *config.Mapping
 
+	// All self-hosted listeners share the node identity certificate so there is
+	// one CA (mesh CA) behind every locally served TLS endpoint. The identity
+	// cert has no SAN yet, so clients still dial with skip-cert-verify; node
+	// authenticity is enforced by the inner P2P mTLS.
+	identityCert, hasIdentity := localTLSCert()
+	if !hasIdentity {
+		util.LogModuleWarn("trojan", "identity/ not deployed; trojan SNI listener on :%d falls back to ephemeral self-signed certs", port)
+	}
+
 	for _, m := range mappings {
-		cert, err := util.GenerateSelfSignedCertForHosts(m.Sni)
-		if err != nil {
-			return nil, fmt.Errorf("trojan-sni: generate cert fail: %w", err)
+		cert := &identityCert
+		if !hasIdentity {
+			generated, err := util.GenerateSelfSignedCertForHosts(m.Sni)
+			if err != nil {
+				return nil, fmt.Errorf("trojan-sni: generate cert fail: %w", err)
+			}
+			cert = &generated
 		}
 		if key := normalizeSNI(m.Sni); key != "" {
 			if prev, dup := sniMappings[key]; dup {
 				util.LogModuleWarn("trojan", "duplicate SNI %q on port %d: mapping %q overrides %q", key, port, m.Name, prev.Name)
 			}
-			sniCerts[key] = &cert
+			sniCerts[key] = cert
 			sniMappings[key] = m
 		} else {
-			defaultCert = &cert
+			defaultCert = cert
 			defaultMapping = m
 		}
 	}

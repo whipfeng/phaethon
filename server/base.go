@@ -140,10 +140,18 @@ func startTCP(listenAddr string, port int, srv Server) (net.Listener, error) {
 }
 
 // startTLS creates a TLS listener on the given address/port and starts serving.
+// The listener presents the node identity certificate (mesh CA-issued) when it
+// is deployed; only bootstrap runs without identity/ fall back to an ephemeral
+// self-signed certificate.
 func startTLS(listenAddr string, port int, srv Server) (net.Listener, error) {
-	cert, err := util.GenerateSelfSignedCert()
-	if err != nil {
-		return nil, err
+	cert, ok := localTLSCert()
+	if !ok {
+		var err error
+		cert, err = util.GenerateSelfSignedCert()
+		if err != nil {
+			return nil, err
+		}
+		util.LogModuleWarn("base", "identity/ not deployed; TLS listener on :%d uses an ephemeral self-signed cert", port)
 	}
 	ln, err := tls.Listen("tcp", net.JoinHostPort(normalizeListenAddr(listenAddr), fmt.Sprintf("%d", port)), &tls.Config{Certificates: []tls.Certificate{cert}})
 	if err != nil {

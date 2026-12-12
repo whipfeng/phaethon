@@ -1,8 +1,11 @@
 package main
 
 import (
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -213,6 +216,56 @@ func TestRenewWithSANKeepsRetiringUntilRetire(t *testing.T) {
 	}
 	if len(narrowed.Entries) != 1 {
 		t.Fatalf("narrowed roster entries = %d, want 1", len(narrowed.Entries))
+	}
+}
+
+// TestOpsEntryInRoster: an ops certificate registered via ops gets merged into
+// the roster under nodeID "all" with its DER fingerprint.
+func TestOpsEntryInRoster(t *testing.T) {
+	caDir := setupCA(t)
+	out := t.TempDir()
+	if err := cmdIssue(caDir, "clientop", out, false, nil); err != nil {
+		t.Fatalf("issue ops cert: %v", err)
+	}
+	certPath := filepath.Join(out, "node.crt")
+	if err := cmdOps(caDir, "all", certPath); err != nil {
+		t.Fatalf("ops: %v", err)
+	}
+	rosterFile := filepath.Join(t.TempDir(), "roster.json")
+	if err := cmdRoster(caDir, 55, rosterFile); err != nil {
+		t.Fatalf("roster: %v", err)
+	}
+	data, err := os.ReadFile(rosterFile)
+	if err != nil {
+		t.Fatalf("read roster: %v", err)
+	}
+	var roster identity.RosterLSA
+	if err := json.Unmarshal(data, &roster); err != nil {
+		t.Fatalf("unmarshal roster: %v", err)
+	}
+
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		t.Fatalf("read ops cert: %v", err)
+	}
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		t.Fatal("decode ops cert")
+	}
+	want := fmt.Sprintf("%x", sha256.Sum256(block.Bytes))
+
+	found := false
+	for _, e := range roster.Entries {
+		if e.NodeID != "all" {
+			continue
+		}
+		found = true
+		if e.Fingerprint != want {
+			t.Fatalf("ops fingerprint = %s, want %s", e.Fingerprint, want)
+		}
+	}
+	if !found {
+		t.Fatal("ops entry missing from roster")
 	}
 }
 

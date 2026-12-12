@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"phaethon/frame"
+	"phaethon/identity"
 	"phaethon/util"
 )
 
@@ -140,6 +141,11 @@ func (d *TrojanDialer) DialPacket() (net.PacketConn, error) {
 func (d *TrojanDialer) TLSHandshake(conn net.Conn) (*tls.Conn, error) {
 	tlsConf := &tls.Config{
 		InsecureSkipVerify: d.Proxy.SkipCertVerify,
+	}
+	if !d.Proxy.SkipCertVerify {
+		if id := identity.Current(); id != nil {
+			tlsConf.RootCAs = id.RootCAs()
+		}
 	}
 	sni := d.Proxy.Sni
 	if sni == "" {

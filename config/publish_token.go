@@ -22,8 +22,13 @@ type PublishEntry struct {
 	P2PUDP     bool   `json:"p2p-udp"`
 	V2         bool   `json:"v2"`
 	UDP        bool   `json:"udp"`
-	Server     string `json:"server,omitempty"` // override advertised host; empty = <nodeid>.phn
-	Port       int    `json:"port,omitempty"`   // override advertised port; 0 = source port
+	// SkipCertVerify publishes a carrier without verifying its TLS certificate.
+	// Mapping-sourced trojan listeners use a self-signed/mesh-CA certificate, so
+	// consumers need this to dial them at all; P2P identity mTLS still
+	// authenticates the node.
+	SkipCertVerify bool   `json:"skip-cert-verify,omitempty"`
+	Server         string `json:"server,omitempty"` // override advertised host; empty = <nodeid>.phn
+	Port           int    `json:"port,omitempty"`   // override advertised port; 0 = source port
 }
 
 // PublishToken is both the credential and the publish configuration: one token

@@ -114,13 +114,14 @@ func renderEntry(e PublishEntry, src PublishSources) *Proxy {
 			name = m.Name
 		}
 		return &Proxy{
-			Name:     name,
-			Type:     m.Type,
-			Server:   server,
-			Port:     port,
-			Username: m.Username,
-			Password: m.Password,
-			Sni:      m.Sni,
+			Name:           name,
+			Type:           m.Type,
+			Server:         server,
+			Port:           port,
+			Username:       m.Username,
+			Password:       m.Password,
+			Sni:            m.Sni,
+			SkipCertVerify: e.SkipCertVerify,
 		}
 
 	case PublishSourceSubscription:
@@ -138,6 +139,10 @@ func renderEntry(e PublishEntry, src PublishSources) *Proxy {
 		}
 		if e.Name != "" {
 			clone.Name = e.Name
+		}
+		// Keep the source node's value unless the entry explicitly opts in.
+		if e.SkipCertVerify {
+			clone.SkipCertVerify = true
 		}
 		return &clone
 	}

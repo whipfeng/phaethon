@@ -23,7 +23,7 @@ func setupCA(t *testing.T) string {
 func TestIssueProducesLoadableIdentity(t *testing.T) {
 	caDir := setupCA(t)
 	out := filepath.Join(t.TempDir(), "identity")
-	if err := cmdIssue(caDir, "vm", out, false); err != nil {
+	if err := cmdIssue(caDir, "vm", out, false, nil); err != nil {
 		t.Fatalf("issue: %v", err)
 	}
 	certPEM, err := os.ReadFile(filepath.Join(out, "node.crt"))
@@ -63,13 +63,13 @@ func TestIssueProducesLoadableIdentity(t *testing.T) {
 func TestIssueDuplicateRejected(t *testing.T) {
 	caDir := setupCA(t)
 	out := t.TempDir()
-	if err := cmdIssue(caDir, "qg", out, false); err != nil {
+	if err := cmdIssue(caDir, "qg", out, false, nil); err != nil {
 		t.Fatalf("issue 1: %v", err)
 	}
-	if err := cmdIssue(caDir, "qg", out, false); err == nil {
+	if err := cmdIssue(caDir, "qg", out, false, nil); err == nil {
 		t.Fatal("duplicate issue without renew must fail")
 	}
-	if err := cmdIssue(caDir, "qg", out, true); err != nil {
+	if err := cmdIssue(caDir, "qg", out, true, nil); err != nil {
 		t.Fatalf("renew issue: %v", err)
 	}
 	reg, err := loadRegistry(caDir)
@@ -83,7 +83,16 @@ func TestIssueDuplicateRejected(t *testing.T) {
 		}
 	}
 	if active != 1 {
-		t.Fatalf("active entries for qg = %d, want 1（换证即吊销旧条目）", active)
+		t.Fatalf("active entries for qg = %d, want 1", active)
+	}
+	retiring := 0
+	for _, e := range reg.Nodes {
+		if e.NodeID == "qg" && e.Retiring {
+			retiring++
+		}
+	}
+	if retiring != 1 {
+		t.Fatalf("retiring entries for qg = %d, want 1（换证旧指纹保留到 retire）", retiring)
 	}
 }
 
@@ -105,7 +114,7 @@ func TestNamespaceValidation(t *testing.T) {
 func TestRosterCmdProducesVerifiableRoster(t *testing.T) {
 	caDir := setupCA(t)
 	out := t.TempDir()
-	if err := cmdIssue(caDir, "vm", out, false); err != nil {
+	if err := cmdIssue(caDir, "vm", out, false, nil); err != nil {
 		t.Fatalf("issue: %v", err)
 	}
 	rosterFile := filepath.Join(t.TempDir(), "roster.json")
@@ -142,10 +151,75 @@ func TestRosterCmdProducesVerifiableRoster(t *testing.T) {
 	}
 }
 
+func TestSplitSANs(t *testing.T) {
+	dns, ips := splitSANs([]string{"api.example.com", "100.64.0.9", " ylaio.phn ", ""})
+	if len(dns) != 2 || dns[0] != "api.example.com" || dns[1] != "ylaio.phn" {
+		t.Fatalf("dns SANs = %v", dns)
+	}
+	if len(ips) != 1 || ips[0].String() != "100.64.0.9" {
+		t.Fatalf("ip SANs = %v", ips)
+	}
+}
+
+// TestRenewWithSANKeepsRetiringUntilRetire：换证带 SAN 时，旧指纹在
+// retire 前必须继续出现在 roster 里（多指纹灰度），retire 后收窄为单指纹。
+func TestRenewWithSANKeepsRetiringUntilRetire(t *testing.T) {
+	caDir := setupCA(t)
+	if err := cmdIssue(caDir, "ylaio", filepath.Join(t.TempDir(), "id1"), false, nil); err != nil {
+		t.Fatalf("issue old: %v", err)
+	}
+	out2 := filepath.Join(t.TempDir(), "id2")
+	if err := cmdIssue(caDir, "ylaio", out2, true, []string{"api.example.com", "100.64.0.9"}); err != nil {
+		t.Fatalf("issue new: %v", err)
+	}
+
+	certPEM, _ := os.ReadFile(filepath.Join(out2, "node.crt"))
+	keyPEM, _ := os.ReadFile(filepath.Join(out2, "node.key"))
+	caPEM, _ := os.ReadFile(filepath.Join(out2, "ca.crt"))
+	id, err := identity.Parse(certPEM, keyPEM, caPEM)
+	if err != nil {
+		t.Fatalf("parse renewed identity: %v", err)
+	}
+	if len(id.Leaf.DNSNames) != 1 || id.Leaf.DNSNames[0] != "api.example.com" {
+		t.Fatalf("DNS SANs = %v", id.Leaf.DNSNames)
+	}
+	if len(id.Leaf.IPAddresses) != 1 || id.Leaf.IPAddresses[0].String() != "100.64.0.9" {
+		t.Fatalf("IP SANs = %v", id.Leaf.IPAddresses)
+	}
+
+	rosterFile := filepath.Join(t.TempDir(), "roster.json")
+	if err := cmdRoster(caDir, 100, rosterFile); err != nil {
+		t.Fatalf("roster before retire: %v", err)
+	}
+	data, _ := os.ReadFile(rosterFile)
+	var roster identity.RosterLSA
+	if err := json.Unmarshal(data, &roster); err != nil {
+		t.Fatalf("unmarshal roster: %v", err)
+	}
+	if len(roster.Entries) != 2 {
+		t.Fatalf("rotation roster entries = %d, want 2（旧+新）", len(roster.Entries))
+	}
+
+	if err := cmdRetire(caDir, "ylaio"); err != nil {
+		t.Fatalf("retire: %v", err)
+	}
+	if err := cmdRoster(caDir, 101, rosterFile); err != nil {
+		t.Fatalf("roster after retire: %v", err)
+	}
+	data, _ = os.ReadFile(rosterFile)
+	var narrowed identity.RosterLSA
+	if err := json.Unmarshal(data, &narrowed); err != nil {
+		t.Fatalf("unmarshal narrowed roster: %v", err)
+	}
+	if len(narrowed.Entries) != 1 {
+		t.Fatalf("narrowed roster entries = %d, want 1", len(narrowed.Entries))
+	}
+}
+
 func TestRevokeAllowsReissue(t *testing.T) {
 	caDir := setupCA(t)
 	out := t.TempDir()
-	if err := cmdIssue(caDir, "gg", out, false); err != nil {
+	if err := cmdIssue(caDir, "gg", out, false, nil); err != nil {
 		t.Fatalf("issue: %v", err)
 	}
 	if err := cmdRevoke(caDir, "gg"); err != nil {
@@ -156,7 +230,7 @@ func TestRevokeAllowsReissue(t *testing.T) {
 		t.Fatal("revoke without active cert must fail")
 	}
 	// 吊销后允许重新签发（身份恢复 = 新密钥重签）。
-	if err := cmdIssue(caDir, "gg", out, false); err != nil {
+	if err := cmdIssue(caDir, "gg", out, false, nil); err != nil {
 		t.Fatalf("reissue after revoke: %v", err)
 	}
 	reg, err := loadRegistry(caDir)

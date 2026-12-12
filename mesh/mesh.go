@@ -530,6 +530,16 @@ type MeshManager struct {
 	e2eOpenFail     atomic.Uint64
 	e2eRehandshake  atomic.Uint64
 
+	// Plaintext bootstrap frames (E2E envelope without AEAD) used for the
+	// handshake control flow when the peer advertises the capability.
+	e2ePlaintextSent     atomic.Uint64
+	e2ePlaintextOpened   atomic.Uint64
+	e2ePlaintextRejected atomic.Uint64
+	// e2ePlaintextSession is a per-process pseudo session index used only to
+	// demultiplex plaintext fragments in the reassembler; it has no key meaning.
+	e2ePlaintextSession uint32
+	e2ePlaintextPN      atomic.Uint64
+
 	// First-packet queue: required mode holds the first packets per peer while
 	// the handshake completes instead of dropping them (WireGuard-style).
 	e2eQueueMu       sync.Mutex
@@ -1685,6 +1695,7 @@ func (m *MeshManager) GetStatus() map[string]interface{} {
 		"domainSuffixes":              domainSuffixes,
 		"advertise":                   advertise,
 		"signatureCoverage":           m.topology.SignatureCoverage(),
+		"caps":                        nodeCapabilities(),
 		"duplicateIdentityDetections": m.dupIdentityDetections.Load(),
 		"duplicateIdentityLastSeen":   dupLastSeen,
 		"policy":                      m.policyStatus(),
@@ -1695,20 +1706,23 @@ func (m *MeshManager) GetStatus() map[string]interface{} {
 		"transitMTUBypass":            m.transitMTUBypass.Load(),
 		"transitIpipReframe":          m.transitIpipReframe.Load(),
 		"e2e": map[string]interface{}{
-			"enabled":      m.E2EEnabled(),
-			"mode":         m.E2EMode(),
-			"required":     m.E2ERequired(),
-			"sealed":       m.e2eSealed.Load(),
-			"opened":       m.e2eOpened.Load(),
-			"sealFallback": m.e2eSealFallback.Load(),
-			"sealDrop":     m.e2eSealDrop.Load(),
-			"openFail":     m.e2eOpenFail.Load(),
-			"rehandshake":  m.e2eRehandshake.Load(),
-			"queued":       m.e2eQueued.Load(),
-			"queueFlushed": m.e2eQueueFlushed.Load(),
-			"queueDropped": m.e2eQueueDropped.Load(),
-			"keepalive":    m.e2eKeepalives.Load(),
-			"replayed":     m.e2eReplayed.Load(),
+			"enabled":           m.E2EEnabled(),
+			"mode":              m.E2EMode(),
+			"required":          m.E2ERequired(),
+			"sealed":            m.e2eSealed.Load(),
+			"opened":            m.e2eOpened.Load(),
+			"sealFallback":      m.e2eSealFallback.Load(),
+			"sealDrop":          m.e2eSealDrop.Load(),
+			"openFail":          m.e2eOpenFail.Load(),
+			"rehandshake":       m.e2eRehandshake.Load(),
+			"queued":            m.e2eQueued.Load(),
+			"queueFlushed":      m.e2eQueueFlushed.Load(),
+			"queueDropped":      m.e2eQueueDropped.Load(),
+			"keepalive":         m.e2eKeepalives.Load(),
+			"replayed":          m.e2eReplayed.Load(),
+			"plaintextSent":     m.e2ePlaintextSent.Load(),
+			"plaintextOpened":   m.e2ePlaintextOpened.Load(),
+			"plaintextRejected": m.e2ePlaintextRejected.Load(),
 		},
 	}
 }
@@ -1785,11 +1799,15 @@ func (m *MeshManager) GetTopology() map[string]interface{} {
 			if l.Origin == nodeID {
 				hop = 0
 			}
-			claimEntries = append(claimEntries, map[string]interface{}{
+			claim := map[string]interface{}{
 				"subnet": l.Subnet,
 				"nodeId": l.Origin,
 				"hop":    hop,
-			})
+			}
+			if len(l.Caps) > 0 {
+				claim["caps"] = l.Caps
+			}
+			claimEntries = append(claimEntries, claim)
 		}
 		if len(claimEntries) > 0 {
 			entry["claimedSubnets"] = claimEntries
@@ -3081,6 +3099,7 @@ func (m *MeshManager) handleDigestSync(sender PeerSender, digests []LSADigest) {
 				Neighbors: l.Neighbors,
 				Routes:    l.Routes,
 				Domains:   l.Domains,
+				Caps:      l.Caps,
 				SignedV3:  l.SignedV3,
 				SigV3:     l.SigV3,
 			})
@@ -3355,6 +3374,7 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 					Neighbors: l.Neighbors,
 					Routes:    l.Routes,
 					Domains:   l.Domains,
+					Caps:      l.Caps,
 					SignedV3:  l.SignedV3,
 					SigV3:     l.SigV3,
 				})
@@ -3559,6 +3579,7 @@ func (m *MeshManager) floodLSDBIncremental() {
 				Neighbors: l.Neighbors,
 				Routes:    l.Routes,
 				Domains:   l.Domains,
+				Caps:      l.Caps,
 				SignedV3:  l.SignedV3,
 				SigV3:     l.SigV3,
 			})
@@ -3710,7 +3731,14 @@ func (m *MeshManager) buildOwnLSA(allPeers []*PeerInfo, advertise, domainSuffixe
 		Neighbors: neighbors,
 		Routes:    routes,
 		Domains:   append([]string(nil), domainSuffixes...),
+		Caps:      nodeCapabilities(),
 	}
+}
+
+// nodeCapabilities lists this node's advertised capabilities (unsigned hints
+// carried in the topology LSA for transport-format selection).
+func nodeCapabilities() []string {
+	return []string{CapabilityE2EPlaintextBootstrap}
 }
 
 // bumpOwnLSAVersion returns a strictly increasing version seeded from the wall
@@ -4308,6 +4336,7 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 			Neighbors: l.Neighbors,
 			Routes:    l.Routes,
 			Domains:   l.Domains,
+			Caps:      l.Caps,
 			SignedV3:  l.SignedV3,
 			SigV3:     l.SigV3,
 		})

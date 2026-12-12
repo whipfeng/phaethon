@@ -41,6 +41,10 @@ const (
 	FlagFragmented = 1 << 0
 	FlagControl    = 1 << 1
 	FlagExtensions = 1 << 2
+	// FlagPlaintext marks an unsealed bootstrap frame: same header and
+	// fragmentation as sealed E2E, but the payload is plaintext and has no
+	// AEAD tag. Only the TCP handshake flow (ControlPort) may use it.
+	FlagPlaintext = 1 << 3
 
 	// ExtCritical marks an extension that a parser must understand. Bits below
 	// are available for the extension type.
@@ -91,6 +95,11 @@ type Header struct {
 	Extensions   []Extension
 }
 
+// IsPlaintext reports whether this is an unsealed bootstrap frame.
+func (h Header) IsPlaintext() bool {
+	return h.Flags&FlagPlaintext != 0
+}
+
 // Marshal encodes the header. The fragment header and extension TLV area are
 // appended when present.
 func (h Header) Marshal() ([]byte, error) {
@@ -114,7 +123,7 @@ func (h Header) Marshal() ([]byte, error) {
 	} else if flags&FlagExtensions != 0 {
 		return nil, ErrExtension
 	}
-	if flags&^(FlagFragmented|FlagControl|FlagExtensions) != 0 {
+	if flags&^(FlagFragmented|FlagControl|FlagExtensions|FlagPlaintext) != 0 {
 		return nil, ErrFlags
 	}
 
@@ -169,7 +178,7 @@ func ParseHeader(b []byte) (Header, int, error) {
 		return Header{}, 0, ErrVersion
 	}
 	flags := b[1]
-	if flags&^(FlagFragmented|FlagControl|FlagExtensions) != 0 {
+	if flags&^(FlagFragmented|FlagControl|FlagExtensions|FlagPlaintext) != 0 {
 		return Header{}, 0, ErrFlags
 	}
 	hdrLen := int(b[2])

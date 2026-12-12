@@ -57,6 +57,9 @@ func nonceFor(pn uint64) [12]byte {
 // packet). The returned packet is header||ciphertext||tag; the header is the
 // AEAD additional data.
 func Seal(aead cipher.AEAD, h Header, plaintext []byte) ([]byte, error) {
+	if h.IsPlaintext() {
+		return nil, fmt.Errorf("%w: plaintext frame cannot be sealed", ErrFlags)
+	}
 	hdr, err := h.Marshal()
 	if err != nil {
 		return nil, err
@@ -67,12 +70,28 @@ func Seal(aead cipher.AEAD, h Header, plaintext []byte) ([]byte, error) {
 	return aead.Seal(out, nonce[:], plaintext, hdr), nil
 }
 
+// SealPlaintext builds a plaintext bootstrap frame: header + plaintext, no tag.
+func SealPlaintext(h Header, plaintext []byte) ([]byte, error) {
+	h.Flags |= FlagPlaintext
+	hdr, err := h.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, len(hdr)+len(plaintext))
+	out = append(out, hdr...)
+	out = append(out, plaintext...)
+	return out, nil
+}
+
 // Open parses and authenticates a sealed packet, returning its header and the
 // decrypted original IP packet.
 func Open(aead cipher.AEAD, packet []byte) (Header, []byte, error) {
 	h, consumed, err := ParseHeader(packet)
 	if err != nil {
 		return Header{}, nil, err
+	}
+	if h.IsPlaintext() {
+		return Header{}, nil, fmt.Errorf("%w: plaintext frame requires the bootstrap path", ErrFlags)
 	}
 	if len(packet) < consumed+aead.Overhead() {
 		return Header{}, nil, ErrBadPacket

@@ -18,11 +18,11 @@ func installBinary(exe, newPath, backupPath string) error {
 	if err := os.Link(exe, backupPath); err != nil {
 		// Filesystems without hardlink support: fall back to a copy.
 		if err := copyBinaryFile(exe, backupPath); err != nil {
-			return fmt.Errorf("preserve backup: %w", err)
+			return &installError{err: fmt.Errorf("preserve backup: %w", err), stableUnchanged: true}
 		}
 	}
 	if err := os.Rename(newPath, exe); err != nil {
-		return fmt.Errorf("atomic replace: %w", err)
+		return &installError{err: fmt.Errorf("atomic replace: %w", err), stableUnchanged: true}
 	}
 	return nil
 }

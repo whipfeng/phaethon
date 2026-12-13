@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -245,4 +247,45 @@ func mustGetwd(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return wd
+}
+
+func TestRollbackNeedsRestore(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"untouched stable path", &installError{err: errors.New("sharing violation"), stableUnchanged: true}, false},
+		{"unknown stable path", &installError{err: errors.New("partial swap"), stableUnchanged: false}, true},
+		{"wrapped untouched", fmt.Errorf("swap: %w", &installError{err: errors.New("busy"), stableUnchanged: true}), false},
+		{"non-install failure", errors.New("handoff failed"), true},
+		{"nil reason", nil, true},
+	}
+	for _, tc := range cases {
+		if got := rollbackNeedsRestore(tc.err); got != tc.want {
+			t.Errorf("%s: rollbackNeedsRestore = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestRollbackKeepsCurrentWhenSwapUntouched reproduces the win incident:
+// a v79 -> v80 swap failed before touching the executable, the only remaining
+// backup was the stale v78 .old2, and rollback installed it. The stable binary
+// must be left alone.
+func TestRollbackKeepsCurrentWhenSwapUntouched(t *testing.T) {
+	t.Chdir(t.TempDir())
+	exe := filepath.Join(mustGetwd(t), "phaethon")
+	writeFile(t, exe, "current-v79")
+	writeFile(t, exe+".old2", "stale-v78")
+
+	req := &upgrade.Request{Version: "v80"}
+	reason := &installError{err: errors.New("sharing violation"), stableUnchanged: true}
+	rollbackUpgrade(exe, nil, "v79", req, exe+".old", reason)
+
+	if got := readFile(t, exe); got != "current-v79" {
+		t.Fatalf("stable binary = %q, want current-v79 (must not downgrade)", got)
+	}
+	if _, err := os.Stat(exe + ".failed"); !os.IsNotExist(err) {
+		t.Fatalf("stable binary was moved aside: %v", err)
+	}
 }

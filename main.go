@@ -472,6 +472,10 @@ func run(prev *activeResources) (*activeResources, error) {
 		go p2p.GlobalP2PManager.StartPeer(proxy)
 	}
 
+	// Subscription nodes are peers too, but they have no proxy record for the
+	// watcher above. Reconcile them from the stored subscription pools.
+	go reconcileSubscriptionPeers()
+
 	// Load mappings from database
 	mappings, err := db.ListMappings()
 	if err != nil {
@@ -701,6 +705,138 @@ func loadSubscriptionCaches() {
 			// Members 是按需计算的，不需要预构建
 			util.LogModuleInfo("system", "group %s (sub=%s): loaded %d nodes from db, members %d", g.Name, sub.Name, len(sub.SubProxies), len(g.GetMembers()))
 		}
+	}
+}
+
+// Subscription peers reuse the node name: v2 route lookup and mesh link naming
+// resolve peers by proxy.Name, so a synthetic name would never match the proxy
+// the dialer selected. Ownership is tracked in memory instead of by name.
+var (
+	subscriptionPeerMu    sync.Mutex
+	subscriptionPeerOwned = make(map[string]bool)
+)
+
+// proxyEndpointKey identifies a dial target so a subscription node already
+// carried by a local proxy (or an earlier subscription) is not started twice.
+func proxyEndpointKey(p *config.Proxy) string {
+	if p == nil || p.Server == "" {
+		return ""
+	}
+	return strings.ToLower(p.Type + "|" + p.Server + "|" + strconv.Itoa(p.Port) + "|" + p.Password + "|" + p.Sni)
+}
+
+// desiredSubscriptionPeers builds the peer set for every enabled subscription,
+// keyed by the node name the matcher/dialer will use. localNames reports which
+// names are already owned by an enabled P2P local proxy, so a subscription node
+// can never steal that identity.
+func desiredSubscriptionPeers() (desired map[string]*config.Proxy, localNames map[string]bool) {
+	desired = make(map[string]*config.Proxy)
+	localNames = make(map[string]bool)
+	seen := make(map[string]bool)
+
+	// Local proxies win an endpoint: their lifecycle belongs to the user and
+	// the proxy watcher, so a subscription node to the same target must not
+	// open a second P2P session.
+	if locals, err := db.ListProxies(); err == nil {
+		for _, p := range locals {
+			if p == nil || !p.IsEnabled() || !p.IsP2P() {
+				continue
+			}
+			if p.Name != "" {
+				localNames[p.Name] = true
+			}
+			if k := proxyEndpointKey(p); k != "" {
+				seen[k] = true
+			}
+		}
+	}
+
+	subs, err := db.ListSubscriptions()
+	if err != nil {
+		util.LogModuleWarn("system", "[P2P] list subscriptions for peers failed: %v", err)
+		return desired, localNames
+	}
+	for _, sub := range subs {
+		if sub == nil || !sub.IsEnabled() {
+			continue
+		}
+		nodes, err := db.GetSubscriptionNodes(sub.Name)
+		if err != nil || len(nodes) == 0 {
+			continue
+		}
+		list := make([]*config.Proxy, 0, len(nodes))
+		for _, p := range nodes {
+			list = append(list, p)
+		}
+		// SetNodes applies local overrides (including a forced p2p switch) and
+		// keeps the node name that the matcher/dialer resolves.
+		sub.SetNodes(list)
+		for name, p := range sub.SubProxies {
+			if p == nil || name == "" || !p.IsEnabled() || !p.IsP2P() {
+				continue
+			}
+			if localNames[name] {
+				continue
+			}
+			key := proxyEndpointKey(p)
+			if key != "" && seen[key] {
+				continue
+			}
+			if key != "" {
+				seen[key] = true
+			}
+			cp := *p
+			desired[name] = &cp
+		}
+	}
+	return desired, localNames
+}
+
+// reconcileSubscriptionPeers converges running peers to the desired set. It is
+// serialized because startup, subscription writes and proxy writes can all
+// trigger it.
+func reconcileSubscriptionPeers() {
+	mgr := p2p.GlobalP2PManager
+	if mgr == nil {
+		return
+	}
+	subscriptionPeerMu.Lock()
+	defer subscriptionPeerMu.Unlock()
+
+	desired, localNames := desiredSubscriptionPeers()
+	active := mgr.ActivePeerProxyNames()
+
+	for name := range active {
+		if !subscriptionPeerOwned[name] {
+			continue
+		}
+		_, wanted := desired[name]
+		if wanted && !localNames[name] {
+			continue
+		}
+		util.LogModuleInfo("main", "[P2P] stopping subscription peer %s (no longer desired)", name)
+		mgr.StopPeerByProxyName(name)
+		delete(subscriptionPeerOwned, name)
+	}
+	for name, proxy := range desired {
+		if localNames[name] {
+			continue
+		}
+		if !active[name] {
+			util.LogModuleInfo("main", "[P2P] starting subscription peer %s", name)
+			subscriptionPeerOwned[name] = true
+			go mgr.StartPeer(proxy)
+			continue
+		}
+		if !subscriptionPeerOwned[name] {
+			// A local proxy already owns this name; local config wins.
+			continue
+		}
+		if running := mgr.GetPeerProxy(name); running != nil && running.SameP2PSession(proxy) {
+			continue
+		}
+		util.LogModuleInfo("main", "[P2P] restarting subscription peer %s due to config change", name)
+		mgr.RestartPeer(proxy)
 	}
 }
 
@@ -2469,9 +2605,35 @@ func wireAdminCallbacks(resources *activeResources) {
 			for _, n := range names {
 				syncProxyPeer(n)
 			}
+			// A local proxy may have appeared or gone, which changes which
+			// endpoints subscription peers may own.
+			reconcileSubscriptionPeers()
 		})
 		peerSyncMu.Unlock()
 	})
+	// Subscription config and node-pool writes drive "sub:" peers. Both buckets
+	// emit on save; debounce bursts (a refresh rewrites the whole pool) into one
+	// reconcile against the latest DB state.
+	var (
+		subPeerSyncMu    sync.Mutex
+		subPeerSyncTimer *time.Timer
+	)
+	scheduleSubscriptionPeerSync := func() {
+		subPeerSyncMu.Lock()
+		defer subPeerSyncMu.Unlock()
+		if subPeerSyncTimer != nil {
+			subPeerSyncTimer.Stop()
+		}
+		subPeerSyncTimer = time.AfterFunc(300*time.Millisecond, func() {
+			subPeerSyncMu.Lock()
+			subPeerSyncTimer = nil
+			subPeerSyncMu.Unlock()
+			reconcileSubscriptionPeers()
+		})
+	}
+	db.Subscribe(db.BucketSubscriptions, func(db.ChangeEvent) { scheduleSubscriptionPeerSync() })
+	db.Subscribe(db.BucketSubscriptionNodes, func(db.ChangeEvent) { scheduleSubscriptionPeerSync() })
+
 	util.LogModuleInfo("main", "[MESH] About to register OnMeshConfigUpdate callback, adminSrv=%v", adminSrv != nil)
 	adminSrv.OnMeshConfigUpdate = func() error {
 		util.LogModuleInfo("main", "[MESH] OnMeshConfigUpdate called, updating mesh config")

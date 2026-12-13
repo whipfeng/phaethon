@@ -1,0 +1,543 @@
+package main
+
+// 一键入网客户端（设计 §4.4）：拉 manifest → 校验 → 解密 → 安全解压 →
+// 校验身份/roster/policy → 原子安装 identity/ → 请求 watchdog 重启。
+//
+// 口令只从终端（不回显）或 stdin 读取，不接受命令行/URL 携带。
+
+import (
+	"archive/zip"
+	"bufio"
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/pbkdf2"
+	"golang.org/x/term"
+
+	"phaethon/identity"
+)
+
+const (
+	onboardManifestMax = 1 << 20
+	onboardBundleMax   = 512 << 20
+	onboardZipMax      = 64 << 20
+	onboardZipEntries  = 128
+	onboardPassEnv     = "PHAETHON_ONBOARD_PASS"
+	restartRequestPath = "data/state/restart-request"
+)
+
+type onboardManifest struct {
+	NodeID string `json:"node_id"`
+	Bundle struct {
+		Name   string `json:"name"`
+		SHA256 string `json:"sha256"`
+		Size   int64  `json:"size"`
+	} `json:"bundle"`
+	CASHA256  string     `json:"ca_sha256"`
+	ExpiresAt *time.Time `json:"expires_at"`
+}
+
+var sha256HexPattern = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
+// runOnboard 实现 `phaethon onboard`。返回退出码。
+func runOnboard(args []string) int {
+	fs := flag.NewFlagSet("onboard", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	server := fs.String("server", "", "入网入口，如 https://node.phn:443")
+	token := fs.String("token", "", "入网 token（pho_<holder>~<secret>）")
+	pin := fs.String("server-fingerprint", "", "入口服务端证书 DER sha256（hex）")
+	workdir := fs.String("workdir", "", "phaethon 工作目录（缺省当前目录）")
+	noRestart := fs.Bool("no-restart", false, "安装后不请求重启")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *server == "" || *token == "" || *pin == "" {
+		fmt.Fprintln(os.Stderr, "onboard: --server / --token / --server-fingerprint 必填")
+		return 2
+	}
+	if *workdir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "onboard: 获取工作目录失败: %v\n", err)
+			return 1
+		}
+		*workdir = wd
+	}
+	if err := performOnboard(*server, *token, *pin, *workdir, *noRestart); err != nil {
+		fmt.Fprintf(os.Stderr, "onboard 失败: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func performOnboard(server, token, pin, workdir string, noRestart bool) error {
+	base, err := normalizeOnboardServer(server)
+	if err != nil {
+		return err
+	}
+	if !sha256HexPattern.MatchString(pin) {
+		return fmt.Errorf("--server-fingerprint 必须是 sha256 hex")
+	}
+	holder, _, ok := strings.Cut(strings.TrimPrefix(token, "pho_"), "~")
+	if !strings.HasPrefix(token, "pho_") || !ok || holder == "" {
+		return fmt.Errorf("token 格式非法")
+	}
+	client := pinnedHTTPClient(pin)
+
+	m, err := fetchOnboardManifest(client, base, token)
+	if err != nil {
+		return err
+	}
+	if m.NodeID != holder {
+		return fmt.Errorf("manifest node_id=%s 与 token holder=%s 不一致", m.NodeID, holder)
+	}
+	if m.ExpiresAt != nil && time.Now().After(*m.ExpiresAt) {
+		return fmt.Errorf("入网 token 已过期（%s）", m.ExpiresAt.Format(time.RFC3339))
+	}
+	if !sha256HexPattern.MatchString(m.Bundle.SHA256) || m.Bundle.Size <= 0 || m.Bundle.Size > onboardBundleMax {
+		return fmt.Errorf("manifest bundle 字段非法")
+	}
+
+	enc, err := fetchOnboardBundle(client, base, token, m)
+	if err != nil {
+		return err
+	}
+	pass, err := readOnboardPassphrase()
+	if err != nil {
+		return err
+	}
+	plain, err := opensslDecrypt(enc, pass)
+	if err != nil {
+		return err
+	}
+	files, err := readOnboardZip(plain)
+	if err != nil {
+		return err
+	}
+	staging, err := writeOnboardStaging(workdir, files)
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(filepath.Dir(staging))
+
+	if err := validateOnboardIdentity(staging, m); err != nil {
+		return err
+	}
+	if err := installOnboardIdentity(workdir, staging); err != nil {
+		return err
+	}
+	fmt.Printf("onboard: 身份已安装到 %s（node=%s）\n", filepath.Join(workdir, "identity"), m.NodeID)
+	if noRestart {
+		fmt.Println("onboard: --no-restart，未请求重启")
+		return nil
+	}
+	if err := requestOnboardRestart(workdir, m.NodeID); err != nil {
+		return fmt.Errorf("写入重启请求失败: %w", err)
+	}
+	fmt.Println("onboard: 已请求 agent 重启以加载新身份")
+	return nil
+}
+
+func normalizeOnboardServer(server string) (string, error) {
+	u, err := url.Parse(server)
+	if err != nil {
+		return "", fmt.Errorf("server URL 非法: %w", err)
+	}
+	if u.Scheme != "https" || u.Host == "" {
+		return "", fmt.Errorf("server 必须是 https://host[:port]")
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func pinnedHTTPClient(pinHex string) *http.Client {
+	pin, _ := hex.DecodeString(strings.ToLower(pinHex))
+	return &http.Client{
+		Timeout: 0,
+		Transport: &http.Transport{
+			Proxy: nil,
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				// 信任不来自公共 CA，而来自带外给出的证书指纹（pin）。
+				InsecureSkipVerify: true,
+				VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+					if len(rawCerts) == 0 {
+						return errors.New("对端未提供证书")
+					}
+					sum := sha256.Sum256(rawCerts[0])
+					if subtle.ConstantTimeCompare(sum[:], pin) != 1 {
+						return errors.New("入口证书指纹不匹配")
+					}
+					return nil
+				},
+			},
+		},
+	}
+}
+
+func fetchOnboardManifest(client *http.Client, base, token string) (*onboardManifest, error) {
+	resp, err := client.Get(base + "/sub/" + url.PathEscape(token) + "/manifest.json")
+	if err != nil {
+		return nil, fmt.Errorf("拉取 manifest 失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("manifest HTTP %d（token 无效/过期/已吊销）", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, onboardManifestMax+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > onboardManifestMax {
+		return nil, errors.New("manifest 过大")
+	}
+	var m onboardManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fmt.Errorf("manifest 解析失败: %w", err)
+	}
+	return &m, nil
+}
+
+func fetchOnboardBundle(client *http.Client, base, token string, m *onboardManifest) ([]byte, error) {
+	name := m.Bundle.Name
+	if name == "" {
+		name = "bundle.enc"
+	}
+	resp, err := client.Get(base + "/sub/" + url.PathEscape(token) + "/" + url.PathEscape(name))
+	if err != nil {
+		return nil, fmt.Errorf("下载入网包失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("入网包 HTTP %d", resp.StatusCode)
+	}
+	buf, err := io.ReadAll(io.LimitReader(resp.Body, m.Bundle.Size+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(buf)) != m.Bundle.Size {
+		return nil, fmt.Errorf("入网包大小不符：得到 %d，期望 %d", len(buf), m.Bundle.Size)
+	}
+	sum := sha256.Sum256(buf)
+	if !strings.EqualFold(hex.EncodeToString(sum[:]), m.Bundle.SHA256) {
+		return nil, errors.New("入网包 sha256 不匹配")
+	}
+	return buf, nil
+}
+
+func readOnboardPassphrase() ([]byte, error) {
+	if v := os.Getenv(onboardPassEnv); v != "" {
+		return []byte(v), nil
+	}
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Fprint(os.Stderr, "入网包口令: ")
+		p, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return nil, fmt.Errorf("读取口令失败: %w", err)
+		}
+		if len(p) == 0 {
+			return nil, errors.New("口令为空")
+		}
+		return p, nil
+	}
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("读取 stdin 口令失败: %w", err)
+	}
+	line = strings.TrimRight(line, "\r\n")
+	if line == "" {
+		return nil, errors.New("stdin 未提供口令")
+	}
+	return []byte(line), nil
+}
+
+// opensslDecrypt 解码 openssl `enc -aes-256-cbc -pbkdf2 -iter 200000 -salt` 输出。
+func opensslDecrypt(ciphertext, pass []byte) ([]byte, error) {
+	const magic = "Salted__"
+	if len(ciphertext) < len(magic)+8 || string(ciphertext[:len(magic)]) != magic {
+		return nil, errors.New("入网包不是 OpenSSL 加密格式")
+	}
+	salt := ciphertext[len(magic) : len(magic)+8]
+	body := ciphertext[len(magic)+8:]
+	if len(body) == 0 || len(body)%aes.BlockSize != 0 {
+		return nil, errors.New("入网包密文长度非法")
+	}
+	keyiv := pbkdf2.Key(pass, salt, 200000, 48, sha256.New)
+	block, err := aes.NewCipher(keyiv[:32])
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(body))
+	cipher.NewCBCDecrypter(block, keyiv[32:48]).CryptBlocks(out, body)
+	return pkcs7Unpad(out, aes.BlockSize)
+}
+
+func pkcs7Unpad(b []byte, blockSize int) ([]byte, error) {
+	if len(b) == 0 || len(b)%blockSize != 0 {
+		return nil, errors.New("PKCS#7 填充非法")
+	}
+	pad := int(b[len(b)-1])
+	if pad == 0 || pad > blockSize || pad > len(b) {
+		return nil, errors.New("PKCS#7 填充非法")
+	}
+	for _, c := range b[len(b)-pad:] {
+		if int(c) != pad {
+			return nil, errors.New("PKCS#7 填充非法")
+		}
+	}
+	return b[:len(b)-pad], nil
+}
+
+var (
+	winDrivePattern = regexp.MustCompile(`^[A-Za-z]:`)
+	sha256SumLine   = regexp.MustCompile(`^([0-9a-fA-F]{64})\s+\*?(.+)$`)
+)
+
+// readOnboardZip 安全解压：只允许 identity/ 下的扁平文件 + README.txt + SHA256SUMS。
+func readOnboardZip(plain []byte) (map[string][]byte, error) {
+	zr, err := zip.NewReader(bytes.NewReader(plain), int64(len(plain)))
+	if err != nil {
+		return nil, fmt.Errorf("入网包不是有效 zip: %w", err)
+	}
+	if len(zr.File) > onboardZipEntries {
+		return nil, errors.New("入网包条目过多")
+	}
+	files := make(map[string][]byte)
+	var total int64
+	for _, f := range zr.File {
+		name, err := safeOnboardEntryName(f.Name)
+		if err != nil {
+			return nil, err
+		}
+		if name == "" || f.FileInfo().IsDir() {
+			continue
+		}
+		if f.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("入网包包含符号链接: %s", name)
+		}
+		if _, dup := files[name]; dup {
+			return nil, fmt.Errorf("入网包重复条目: %s", name)
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, err
+		}
+		data, err := io.ReadAll(io.LimitReader(rc, onboardZipMax+1))
+		rc.Close()
+		if err != nil {
+			return nil, err
+		}
+		total += int64(len(data))
+		if total > onboardZipMax {
+			return nil, errors.New("入网包解压后超限")
+		}
+		files[name] = data
+	}
+	if err := verifyOnboardSums(files); err != nil {
+		return nil, err
+	}
+	for _, required := range []string{
+		"identity/node.key", "identity/node.crt", "identity/ca.crt",
+		"identity/roster.json", "identity/policy.json",
+	} {
+		if _, ok := files[required]; !ok {
+			return nil, fmt.Errorf("入网包缺少 %s", required)
+		}
+	}
+	return files, nil
+}
+
+func safeOnboardEntryName(raw string) (string, error) {
+	name := strings.ReplaceAll(raw, "\\", "/")
+	if name == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(name, "/") || winDrivePattern.MatchString(name) || path.IsAbs(name) {
+		return "", fmt.Errorf("入网包条目使用绝对路径: %q", raw)
+	}
+	for _, part := range strings.Split(name, "/") {
+		if part == ".." || part == "." {
+			return "", fmt.Errorf("入网包条目包含路径穿越: %q", raw)
+		}
+	}
+	clean := path.Clean(name)
+	if clean == "." || strings.HasPrefix(clean, "../") {
+		return "", fmt.Errorf("入网包条目非法: %q", raw)
+	}
+	switch {
+	case clean == "README.txt", clean == "SHA256SUMS":
+		return clean, nil
+	case strings.HasPrefix(clean, "identity/"):
+		rest := strings.TrimPrefix(clean, "identity/")
+		if rest == "" || strings.Contains(rest, "/") {
+			return "", fmt.Errorf("入网包 identity 目录只允许扁平文件: %q", raw)
+		}
+		return clean, nil
+	default:
+		return "", fmt.Errorf("入网包包含未授权条目: %q", raw)
+	}
+}
+
+func verifyOnboardSums(files map[string][]byte) error {
+	raw, ok := files["SHA256SUMS"]
+	if !ok {
+		return errors.New("入网包缺少 SHA256SUMS")
+	}
+	listed := make(map[string]bool)
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		m := sha256SumLine.FindStringSubmatch(line)
+		if m == nil {
+			return fmt.Errorf("SHA256SUMS 行非法: %q", line)
+		}
+		name := m[2]
+		data, ok := files[name]
+		if !ok {
+			return fmt.Errorf("SHA256SUMS 引用了不存在的条目: %s", name)
+		}
+		sum := sha256.Sum256(data)
+		if !strings.EqualFold(hex.EncodeToString(sum[:]), m[1]) {
+			return fmt.Errorf("SHA256SUMS 校验失败: %s", name)
+		}
+		listed[name] = true
+	}
+	for name := range files {
+		if name == "SHA256SUMS" {
+			continue
+		}
+		if !listed[name] {
+			return fmt.Errorf("SHA256SUMS 未覆盖条目: %s", name)
+		}
+	}
+	return nil
+}
+
+func writeOnboardStaging(workdir string, files map[string][]byte) (string, error) {
+	root, err := os.MkdirTemp(workdir, ".onboard-staging-")
+	if err != nil {
+		return "", fmt.Errorf("创建临时目录失败: %w", err)
+	}
+	idDir := filepath.Join(root, "identity")
+	if err := os.MkdirAll(idDir, 0700); err != nil {
+		os.RemoveAll(root)
+		return "", err
+	}
+	for name, data := range files {
+		if !strings.HasPrefix(name, "identity/") {
+			continue
+		}
+		rel := strings.TrimPrefix(name, "identity/")
+		if err := os.WriteFile(filepath.Join(idDir, filepath.FromSlash(rel)), data, 0600); err != nil {
+			os.RemoveAll(root)
+			return "", err
+		}
+	}
+	return idDir, nil
+}
+
+func validateOnboardIdentity(idDir string, m *onboardManifest) error {
+	id, err := identity.Load(idDir)
+	if err != nil {
+		return fmt.Errorf("身份校验失败: %w", err)
+	}
+	if id.NodeID != m.NodeID {
+		return fmt.Errorf("证书 CN=%s 与 manifest node_id=%s 不一致", id.NodeID, m.NodeID)
+	}
+	if len(id.CACertificates) != 1 {
+		return fmt.Errorf("ca.crt 必须且只能包含根证书（当前 %d 张）", len(id.CACertificates))
+	}
+	sum := sha256.Sum256(id.CACertificates[0].Raw)
+	if !strings.EqualFold(hex.EncodeToString(sum[:]), m.CASHA256) {
+		return fmt.Errorf("ca.crt 指纹与 manifest ca_sha256 不一致")
+	}
+	roster, err := identity.LoadRosterFile(idDir, id.MessageTrustCAs()...)
+	if err != nil {
+		return fmt.Errorf("roster 校验失败: %w", err)
+	}
+	if _, err := identity.LoadPolicyFile(idDir, id.MessageTrustCAs()...); err != nil {
+		return fmt.Errorf("policy 校验失败: %w", err)
+	}
+	leafSum := sha256.Sum256(id.Leaf.Raw)
+	want := hex.EncodeToString(leafSum[:])
+	found := false
+	for _, e := range roster.Entries {
+		if strings.EqualFold(e.NodeID, m.NodeID) {
+			if !strings.EqualFold(e.Fingerprint, want) {
+				return fmt.Errorf("roster 中 %s 指纹与证书不一致", m.NodeID)
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("roster 不包含节点 %s", m.NodeID)
+	}
+	return nil
+}
+
+func installOnboardIdentity(workdir, staging string) error {
+	dst := filepath.Join(workdir, "identity")
+	backup := ""
+	if _, err := os.Stat(dst); err == nil {
+		backup = fmt.Sprintf("%s.bak-%s", dst, time.Now().Format("20060102-150405"))
+		if err := os.Rename(dst, backup); err != nil {
+			return fmt.Errorf("备份旧 identity 失败: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Rename(staging, dst); err != nil {
+		if backup != "" {
+			if rerr := os.Rename(backup, dst); rerr != nil {
+				return fmt.Errorf("安装失败且恢复旧 identity 失败: %v（备份在 %s）", rerr, backup)
+			}
+		}
+		return fmt.Errorf("安装新 identity 失败: %w", err)
+	}
+	if backup != "" {
+		fmt.Printf("onboard: 旧 identity 已备份到 %s\n", backup)
+	}
+	return nil
+}
+
+func requestOnboardRestart(workdir, nodeID string) error {
+	stateDir := filepath.Join(workdir, "data", "state")
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		return err
+	}
+	payload := fmt.Sprintf("node=%s time=%s\n", nodeID, time.Now().UTC().Format(time.RFC3339))
+	return os.WriteFile(filepath.Join(stateDir, "restart-request"), []byte(payload), 0600)
+}
+
+// consumeRestartRequest 由 watchdog 轮询调用：存在即删除并返回 true。
+func consumeRestartRequest() bool {
+	if _, err := os.Stat(restartRequestPath); err != nil {
+		return false
+	}
+	if err := os.Remove(restartRequestPath); err != nil {
+		return false
+	}
+	return true
+}

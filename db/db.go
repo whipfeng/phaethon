@@ -33,6 +33,7 @@ var (
 	BucketCertificates      = []byte("certificates")       // TLS 证书
 	BucketAPIKeys           = []byte("api-keys")           // API 密钥
 	BucketPublishTokens     = []byte("publish-tokens")     // 订阅发布 token
+	BucketOnboardingTokens  = []byte("onboarding-tokens")  // 一键入网 token
 	BucketWebhooks          = []byte("webhooks")           // Webhook 配置
 	BucketLogs              = []byte("logs")               // 日志配置
 
@@ -102,7 +103,7 @@ func Init(dbPath string) error {
 				return fmt.Errorf("创建 bucket %s 失败: %w", string(bucket), err)
 			}
 		}
-		for _, bucket := range [][]byte{BucketFakeIP, BucketPackages, BucketSubscriptionNodes, BucketRuntimeState, BucketVersions, BucketSSH, BucketSSHKeys, BucketBatchJobs, BucketPeerTokens, BucketNodeTasks, BucketNodeTaskIdem, BucketNodeCertCache, BucketMeshRoster, BucketMeshPolicy} {
+		for _, bucket := range [][]byte{BucketFakeIP, BucketPackages, BucketSubscriptionNodes, BucketRuntimeState, BucketVersions, BucketSSH, BucketSSHKeys, BucketBatchJobs, BucketPeerTokens, BucketNodeTasks, BucketNodeTaskIdem, BucketNodeCertCache, BucketMeshRoster, BucketMeshPolicy, BucketOnboardingTokens} {
 			if _, err := tx.CreateBucketIfNotExists(bucket); err != nil {
 				return fmt.Errorf("创建 bucket %s 失败: %w", string(bucket), err)
 			}

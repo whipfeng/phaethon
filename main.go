@@ -762,6 +762,12 @@ func assignSeqToReverseConfigs(configs []*config.ReverseConfig, start int) {
 }
 
 func main() {
+	// `phaethon onboard` is a one-shot CLI action, not a service process: it
+	// must not spawn a watchdog/worker while the node is not yet onboarded.
+	if len(os.Args) > 1 && os.Args[1] == "onboard" {
+		os.Exit(runOnboard(os.Args[2:]))
+	}
+
 	// Handle --version before anything else: a CLI version query must not
 	// spawn a watchdog or worker process (also used by admin package probe).
 	if len(os.Args) > 1 && os.Args[1] == "--version" {
@@ -1789,6 +1795,21 @@ func runWatchdogMode() {
 			// process has published ready. Processing it here would clear the
 			// request before the old watchdog can confirm the handoff.
 			if handoffMode && !handoffReadySent {
+				continue
+			}
+			// 一键入网安装完成后由 onboard 客户端写入 data/state/restart-request；
+			// watchdog 消费后复用普通重启路径，让 worker 重新加载 identity/。
+			if consumeRestartRequest() {
+				util.LogModuleInfo("main", "watchdog: restart-request consumed, restarting worker %d", pid)
+				oldPid := pid
+				cp = restartChild(cp, pid, "restart-request", false, cp.ready.Load())
+				if cp == nil || cp.proc.Pid == oldPid {
+					util.LogModuleError("main", "watchdog: restart-request restart failed, waiting 30s before retry")
+					time.Sleep(30 * time.Second)
+					continue
+				}
+				pid = cp.proc.Pid
+				spawnTime = time.Now()
 				continue
 			}
 			// Apply a pending admin activation. handled=false means no request.

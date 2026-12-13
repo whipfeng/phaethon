@@ -57,6 +57,41 @@ PLACEHOLDER_WORDS = (
 )
 CODE_CHARS = re.compile(r"[()\[\].?$+{}<>]")
 
+# CA/trust material must never be tracked, even when content scanning cannot see
+# it (binary PKCS#12, DER, or a public cert that is not itself a secret).
+FORBIDDEN_PATH_RE = re.compile(
+    r"""(?ix)
+    (^|/)
+    (?:
+        ca\.(?:key|crt) |
+        node\.(?:key|crt) |
+        client-all\.(?:crt|p12) |
+        client\.(?:crt|p12) |
+        admin\.pub |
+        roster\.json | policy\.json | registry\.json | ops\.json |
+        \.env
+    )$
+    | \.(?:p12|pfx|jks|pem|crt|key|csr|srl)$
+    """
+)
+FORBIDDEN_DIR_RE = re.compile(r"(?i)^(?:dist|archive|data)/")
+
+
+def forbidden_path(path):
+    p = path.replace("\\", "/")
+    if FORBIDDEN_DIR_RE.match(p):
+        return "敏感目录"
+    if FORBIDDEN_PATH_RE.search(p):
+        return "敏感路径"
+    return None
+
+
+def scan_paths(paths, findings, kind):
+    for path in paths:
+        label = forbidden_path(path)
+        if label:
+            findings.append((kind, path, 0, [label]))
+
 
 def cred_labels(line):
     """识别真实凭据；占位符、代码表达式、标识符一律不报，避免 pre-commit 噪音。"""
@@ -285,6 +320,8 @@ def main():
     ap.add_argument("--tree", action="store_true")
     ap.add_argument("--history", action="store_true")
     ap.add_argument("--messages", action="store_true")
+    ap.add_argument("--stdin-lines", action="store_true",
+                    help="scan lines from stdin (e.g. git log --format=%%B for a commit range)")
     ap.add_argument("--add-ip")
     ap.add_argument("--add-prefix24")
     ap.add_argument("--add-prefix16")
@@ -316,13 +353,27 @@ def main():
 
     findings = []
     if args.staged:
+        staged_paths = subprocess.check_output(
+            ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"], text=True
+        ).splitlines()
+        scan_paths(staged_paths, findings, "staged")
         scan_added_lines(staged_iter(), hashes, findings, "staged")
     elif args.tree:
+        tree_paths = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+        scan_paths(tree_paths, findings, "tree")
         scan_added_lines(tree_iter(), hashes, findings, "tree")
     elif args.history:
+        # 历史模式只扫内容：已知的旧泄露对象需要人工清理，不能让它永久卡住 CI。
         scan_added_lines(history_iter(), hashes, findings, "history")
     elif args.messages:
         scan_added_lines(messages_iter(), hashes, findings, "messages")
+    elif args.stdin_lines:
+        scan_added_lines(
+            (("<stdin>", 0, line.rstrip("\n")) for line in sys.stdin),
+            hashes,
+            findings,
+            "messages",
+        )
     else:
         ap.print_help()
         return 2

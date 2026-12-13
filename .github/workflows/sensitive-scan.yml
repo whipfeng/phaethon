@@ -1,0 +1,22 @@
+name: sensitive-scan
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan tracked tree and forbidden CA paths
+        run: python3 scripts/sensitive-scan.py --tree
+
+      # 提交信息不做门禁：本仓库的 AI attribution trailer 与旧历史会稳定命中
+      # 环境特征串，属于已知噪音；文件/路径与 GitHub secret scanning 才是红线。

@@ -402,6 +402,16 @@ func (s *AdminServer) handlePublishSub(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 
+	// 静态入网安装脚本：无 token、无入口信息，信任锚在 out-of-band 命令里。
+	if r.URL.Path == "/sub/install.ps1" || r.URL.Path == "/sub/install.sh" {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		s.serveOnboardingInstallScript(w, strings.TrimPrefix(r.URL.Path, "/sub/"))
+		return
+	}
+
 	if r.Method != http.MethodGet {
 		// 入网分发统一 404（不泄露端点存在），订阅发布保留 405。
 		if !strings.HasPrefix(strings.TrimPrefix(r.URL.Path, "/sub/"), onboardingTokenPrefix) {

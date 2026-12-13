@@ -76,20 +76,27 @@ token 格式：`pho_<holderNodeID>~<secret>`（nodeID 字符集不含 `~`）。h
 
 ### 4.2 公开端点
 
-`GET /sub/<pho_token>/<file>`，file 仅限：
+固定路径（与 token 无关，静态）：
 
-- `manifest.json`：node_id、bundle{name,sha256,size}、ca_sha256、binary{name,os,arch,version,sha256,size,meta_base64,signature_base64,assets[]}、expires_at。
-- `bootstrap.ps1` / `bootstrap.sh`：**由当前入口节点生成**（客户端 pin 的是入口证书），内嵌入口 URL、token、入口证书指纹。
+- `GET /sub/install.ps1` / `GET /sub/install.sh`：安装脚本**编译进二进制**，不含 token、入口 URL、证书指纹等任何一次性数据。
+  其 SHA-256 由带外安装命令携带，入口因此只是不可信镜像。
+
+token 路径 `GET /sub/<pho_token>/<file>`，file 仅限：
+
+- `manifest.json`：node_id、bundle{name,sha256,size}、ca_sha256、binary{name,os,arch,version,sha256,size,meta_base64,signature_base64}、expires_at。
 - `bundle.enc`：加密 identity 包。
 - `<binary 文件名>`（Windows `phaethon.exe`，其它 `phaethon`）：从签名 `.pkg` 的 `binary` 成员流式取出。
 - `assets/<name>`：从同一 `.pkg` 的白名单资产成员流式取出（`winpty.dll`、`winpty-agent.exe`）。
 
 统一规则：未知/过期/禁用一律 404；按 token 限流；`no-store`。
-非 holder 入口对 `manifest.json`/`bundle.enc`/二进制/资产经 mesh 反代到 holder；引导脚本在入口本地生成，
-用入口自己的证书指纹，避免“脚本 pin holder 证书、客户端却连入口”的必然失败。
+非 holder 入口对 `manifest.json`/`bundle.enc`/二进制/资产经 mesh 反代到 holder；静态安装脚本各入口本地直出。
+
+信任锚只来自带外下发的安装命令：命令内嵌 `script_sha256` 与 `binary_sha256`，
+脚本安装前先校验自身的哈希、再校验二进制的哈希；随后 `onboard` 用运行中的自身字节 + 已签名 `meta` 自证。
+入口被换成恶意脚本/二进制都会在哈希校验处失败——不需要 pin 任何入口证书。
 
 二进制与资产**不单独落盘**：`/sub` 在请求时按 token 的 OS/Arch/版本钉子解析最新已发布签名 `.pkg`，
-`manifest.json` 中的二进制/资产清单与随后的成员下载都取自同一个 `.pkg`，保证一致。
+`manifest.json` 的二进制段与随后的成员下载都取自同一个 `.pkg`；资产清单只信任已验签的 `meta.Assets`，不信任入口提供的 manifest 列表。
 
 ### 4.3 管理 API（mTLS）
 
@@ -103,13 +110,24 @@ token 格式：`pho_<holderNodeID>~<secret>`（nodeID 字符集不含 `~`）。h
 
 ### 4.4 客户端
 
-`phaethon onboard --server <url> --token <pho_...> --server-fingerprint <sha256hex> [--workdir <dir>] [--no-restart]`
+安装命令由带外渠道（控制台 / OS SSH）给出，形如：
+
+```
+# Windows
+$s='https://<entry>'; $t='pho_<holder>~<secret>'; $h='<script_sha256>'; $e='<binary_sha256>'; ...
+# Unix
+s='https://<entry>'; t='pho_...'; h='<script_sha256>'; e='<binary_sha256>'; ...
+```
+
+命令下载静态脚本并校验 `script_sha256`，再以 `--server/--token/--exe-sha256` 调用脚本；
+脚本下载二进制并校验 `binary_sha256` 后执行 `phaethon onboard --server <url> --token <pho_...> [--workdir <dir>] [--no-restart]`。
+`onboard` 使用系统标准 TLS（不 pin 入口证书）；入口若是私网 `.phn`，走 §4.6 冷启动 OS 通道。
 
 1. 拉 `manifest.json`，校验字段与过期。
 2. 二进制自证：读取**当前正在运行的可执行文件**，要求其 sha256/size 等于 manifest `binary`；
    用自身字节 + `binary.meta_base64` 重算 `sha256(binary||meta)`，用内置 `signing.PublicKeys` 校验
    `binary.signature_base64`。任一处不符即失败（引导脚本安装的二进制与 pkg 必须逐字节一致）。
-3. 下载 `binary.assets[]`（如 `winpty.dll`），逐个校验 sha256/size 后暂存内存。
+3. 从**已验签的 meta** 取资产清单，下载 `meta.Assets`（如 `winpty.dll`），逐个校验 sha256/size 后暂存内存。
 4. 下载 `bundle.enc`，校验 sha256/size。
 5. 口令交互输入（不回显、不走命令行/URL），也支持 stdin。
 6. OpenSSL 兼容解密：`Salted__` + PBKDF2-HMAC-SHA256(200k) + AES-256-CBC + 严格 PKCS#7。

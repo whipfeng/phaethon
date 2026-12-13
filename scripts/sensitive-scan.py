@@ -13,6 +13,7 @@
 用法：
   python3 scripts/sensitive-scan.py --staged        # pre-commit：扫描暂存区新增行
   python3 scripts/sensitive-scan.py --tree          # 扫描当前 HEAD 全量文件
+  python3 scripts/sensitive-scan.py --commit <rev>  # 扫描某个提交新增/修改的文件
   python3 scripts/sensitive-scan.py --history       # 扫描全部历史新增行（慢）
   python3 scripts/sensitive-scan.py --messages      # 扫描全部提交信息（含 tag）
   python3 scripts/sensitive-scan.py --add-ip 1.2.3.4
@@ -260,6 +261,35 @@ def tree_iter():
             yield (path, i, line)
 
 
+def commit_paths(rev):
+    """Files added/modified by rev; merge commits fall back to the full tree."""
+    out = subprocess.check_output(
+        ["git", "diff-tree", "--root", "--no-commit-id", "-r", "--name-only",
+         "--diff-filter=ACMR", "-z", rev]
+    )
+    paths = [p.decode("utf-8", "replace") for p in out.split(b"\0") if p]
+    if not paths:
+        out = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "-z", rev])
+        paths = [p.decode("utf-8", "replace") for p in out.split(b"\0") if p]
+    return paths
+
+
+def commit_iter(rev, paths):
+    """Read each path's blob at rev and yield its text lines (skip binary/large)."""
+    for path in paths:
+        try:
+            data = subprocess.check_output(
+                ["git", "cat-file", "blob", "%s:%s" % (rev, path)],
+                stderr=subprocess.DEVNULL,
+            )
+        except subprocess.CalledProcessError:
+            continue
+        if len(data) > 4 * 1024 * 1024 or is_binary_data(data):
+            continue
+        for i, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+            yield (path, i, line)
+
+
 def history_iter():
     proc = subprocess.Popen(
         ["git", "log", "-p", "--all", "--no-color", "--format=commit %H"],
@@ -314,10 +344,22 @@ def print_findings(findings):
     return False
 
 
+def force_utf8_stdio():
+    """Windows 中文控制台默认 GBK，输出 ✓/✗ 会 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main():
+    force_utf8_stdio()
     ap = argparse.ArgumentParser()
     ap.add_argument("--staged", action="store_true")
     ap.add_argument("--tree", action="store_true")
+    ap.add_argument("--commit", metavar="REV",
+                    help="scan files added/modified by REV")
     ap.add_argument("--history", action="store_true")
     ap.add_argument("--messages", action="store_true")
     ap.add_argument("--stdin-lines", action="store_true",
@@ -362,6 +404,10 @@ def main():
         tree_paths = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
         scan_paths(tree_paths, findings, "tree")
         scan_added_lines(tree_iter(), hashes, findings, "tree")
+    elif args.commit:
+        paths = commit_paths(args.commit)
+        scan_paths(paths, findings, "commit")
+        scan_added_lines(commit_iter(args.commit, paths), hashes, findings, "commit")
     elif args.history:
         # 历史模式只扫内容：已知的旧泄露对象需要人工清理，不能让它永久卡住 CI。
         scan_added_lines(history_iter(), hashes, findings, "history")

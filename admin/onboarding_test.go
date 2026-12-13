@@ -2,7 +2,10 @@ package admin
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
+
+	"phaethon/db"
 )
 
 func TestParseOnboardingToken(t *testing.T) {
@@ -41,5 +44,70 @@ func TestNewOnboardingSecret(t *testing.T) {
 	}
 	if other == secret {
 		t.Fatal("secret repeated")
+	}
+}
+
+// Windows PowerShell 5.1 的脚本块证书回调会在 TLS 线程上抛 "no runspace"，
+// 引导脚本必须用 .NET 原生委托做 pin，否则下载必挂。
+func TestOnboardingBootstrapPowerShellUsesNativePinCallback(t *testing.T) {
+	script := onboardingBootstrapPowerShellScript("https://entry:39998", "pho_holder~secretsecretsecret", "aabbcc", "phaethon.exe")
+	for _, want := range []string{
+		"[PhaethonPin]::Download(",
+		"req.ServerCertificateValidationCallback = Check;",
+		"cert.GetRawCertData()",
+		"--server-fingerprint $pin",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("bootstrap script missing %q", want)
+		}
+	}
+	if strings.Contains(script, "ServerCertificateValidationCallback={") ||
+		strings.Contains(script, "ServerCertificateValidationCallback = {") {
+		t.Error("bootstrap script still uses a PowerShell scriptblock certificate callback")
+	}
+	if strings.Contains(script, "Invoke-WebRequest") {
+		t.Error("bootstrap script still relies on Invoke-WebRequest for the pinned download")
+	}
+}
+
+func pkg(id, version, platform, arch string, published bool) *db.PackageMeta {
+	return &db.PackageMeta{ID: id, Version: version, Platform: platform, Arch: arch, Published: published}
+}
+
+func TestPickOnboardingPackage(t *testing.T) {
+	pkgs := []*db.PackageMeta{
+		pkg("old", "v1.0.0", "windows", "amd64", true),
+		pkg("new", "v1.2.0", "windows", "amd64", true),
+		pkg("mid", "v1.1.0", "windows", "amd64", true),
+		pkg("unpub", "v9.9.9", "windows", "amd64", false),
+		pkg("linux", "v9.0.0", "linux", "amd64", true),
+		pkg("arm", "v9.0.0", "windows", "arm64", true),
+	}
+	if got := pickOnboardingPackage(pkgs, "windows", "amd64", ""); got == nil || got.ID != "new" {
+		t.Fatalf("latest published = %+v, want new", got)
+	}
+	if got := pickOnboardingPackage(pkgs, "windows", "amd64", "v1.1.0"); got == nil || got.ID != "mid" {
+		t.Fatalf("pinned version = %+v, want mid", got)
+	}
+	if got := pickOnboardingPackage(pkgs, "windows", "amd64", "v9.9.9"); got != nil {
+		t.Fatalf("unpublished pinned version selected: %+v", got)
+	}
+	if got := pickOnboardingPackage(pkgs, "darwin", "amd64", ""); got != nil {
+		t.Fatalf("mismatched platform selected: %+v", got)
+	}
+}
+
+func TestOnboardingBinaryName(t *testing.T) {
+	cases := map[string]string{
+		"windows":  "phaethon.exe",
+		"Windows":  "phaethon.exe",
+		"windows7": "phaethon.exe",
+		"linux":    "phaethon",
+		"darwin":   "phaethon",
+	}
+	for osName, want := range cases {
+		if got := onboardingBinaryName(osName); got != want {
+			t.Errorf("onboardingBinaryName(%q) = %q, want %q", osName, got, want)
+		}
 	}
 }

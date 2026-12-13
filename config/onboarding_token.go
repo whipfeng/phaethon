@@ -25,13 +25,11 @@ type OnboardingToken struct {
 	// CASHA256 是包内根证书的 DER SHA-256，客户端据此校验信任锚。
 	CASHA256 string `json:"ca_sha256,omitempty"`
 
-	// Binary 可选：随入网分发的本平台二进制。
-	BinaryName    string `json:"binary_name,omitempty"`
+	// 入网二进制来自已验签的 .pkg：按 OS/Arch 解析最新已发布版本；
+	// BinaryVersion 非空时钉住该版本（回滚/灰度用）。
 	BinaryOS      string `json:"binary_os,omitempty"`
 	BinaryArch    string `json:"binary_arch,omitempty"`
 	BinaryVersion string `json:"binary_version,omitempty"`
-	BinarySHA256  string `json:"binary_sha256,omitempty"`
-	BinarySize    int64  `json:"binary_size,omitempty"`
 }
 
 // Expired reports whether the token is past its expiry at now.

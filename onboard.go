@@ -11,10 +11,12 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -34,15 +36,18 @@ import (
 	"golang.org/x/term"
 
 	"phaethon/identity"
+	"phaethon/pkg/signing"
 )
 
 const (
-	onboardManifestMax = 1 << 20
-	onboardBundleMax   = 512 << 20
-	onboardZipMax      = 64 << 20
-	onboardZipEntries  = 128
-	onboardPassEnv     = "PHAETHON_ONBOARD_PASS"
-	restartRequestPath = "data/state/restart-request"
+	onboardManifestMax  = 1 << 20
+	onboardBundleMax    = 512 << 20
+	onboardZipMax       = 64 << 20
+	onboardZipEntries   = 128
+	onboardAssetMax     = 16 << 20
+	onboardAssetsTotal  = 32 << 20
+	onboardPassEnv      = "PHAETHON_ONBOARD_PASS"
+	restartRequestPath  = "data/state/restart-request"
 )
 
 type onboardManifest struct {
@@ -52,8 +57,27 @@ type onboardManifest struct {
 		SHA256 string `json:"sha256"`
 		Size   int64  `json:"size"`
 	} `json:"bundle"`
-	CASHA256  string     `json:"ca_sha256"`
-	ExpiresAt *time.Time `json:"expires_at"`
+	CASHA256  string                 `json:"ca_sha256"`
+	Binary    *onboardManifestBinary `json:"binary,omitempty"`
+	ExpiresAt *time.Time             `json:"expires_at"`
+}
+
+type onboardManifestBinary struct {
+	Name            string                 `json:"name"`
+	OS              string                 `json:"os"`
+	Arch            string                 `json:"arch"`
+	Version         string                 `json:"version"`
+	SHA256          string                 `json:"sha256"`
+	Size            int64                  `json:"size"`
+	MetaBase64      string                 `json:"meta_base64"`
+	SignatureBase64 string                 `json:"signature_base64"`
+	Assets          []onboardManifestAsset `json:"assets,omitempty"`
+}
+
+type onboardManifestAsset struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
 }
 
 var sha256HexPattern = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
@@ -113,6 +137,13 @@ func performOnboard(server, token, pin, workdir string, noRestart bool) error {
 	if !sha256HexPattern.MatchString(m.Bundle.SHA256) || m.Bundle.Size <= 0 || m.Bundle.Size > onboardBundleMax {
 		return fmt.Errorf("manifest bundle 字段非法")
 	}
+	if err := verifyOnboardBinary(m.Binary); err != nil {
+		return err
+	}
+	assets, err := fetchOnboardAssets(client, base, token, m)
+	if err != nil {
+		return err
+	}
 
 	enc, err := fetchOnboardBundle(client, base, token, m)
 	if err != nil {
@@ -142,12 +173,45 @@ func performOnboard(server, token, pin, workdir string, noRestart bool) error {
 	if err := installOnboardIdentity(workdir, staging); err != nil {
 		return err
 	}
+	if err := writeOnboardAssets(workdir, assets); err != nil {
+		return err
+	}
 	fmt.Printf("onboard: 身份已安装到 %s（node=%s）\n", filepath.Join(workdir, "identity"), m.NodeID)
+	return finishOnboard(workdir, m.NodeID, noRestart)
+}
+
+// 测试可替换，避免在单测里真的探测锁/拉起进程。
+var (
+	probeOnboardInstanceLock = probeInstanceLock
+	startOnboardService      = startDetachedService
+)
+
+// finishOnboard 收尾安装：该工作目录已有实例时交给 watchdog 消费重启请求；
+// 首次安装没有实例，restart-request 无人消费，必须直接拉起服务，
+// 否则一键安装只落地文件而不会真正运行。
+func finishOnboard(workdir, nodeID string, noRestart bool) error {
 	if noRestart {
-		fmt.Println("onboard: --no-restart，未请求重启")
+		fmt.Println("onboard: --no-restart，未请求重启也未启动服务")
 		return nil
 	}
-	if err := requestOnboardRestart(workdir, m.NodeID); err != nil {
+	dataDir := filepath.Join(workdir, "data")
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		return fmt.Errorf("创建 data 目录失败: %w", err)
+	}
+	if probeOnboardInstanceLock(dataDir) {
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("定位可执行文件失败: %w", err)
+		}
+		// 清掉可能残留的旧请求，避免刚拉起的 watchdog 立即再重启一次。
+		_ = os.Remove(filepath.Join(workdir, "data", "state", "restart-request"))
+		if err := startOnboardService(exe, workdir); err != nil {
+			return fmt.Errorf("启动服务失败: %w", err)
+		}
+		fmt.Println("onboard: 已启动 phaethon 服务")
+		return nil
+	}
+	if err := requestOnboardRestart(workdir, nodeID); err != nil {
 		return fmt.Errorf("写入重启请求失败: %w", err)
 	}
 	fmt.Println("onboard: 已请求 agent 重启以加载新身份")
@@ -238,6 +302,120 @@ func fetchOnboardBundle(client *http.Client, base, token string, m *onboardManif
 		return nil, errors.New("入网包 sha256 不匹配")
 	}
 	return buf, nil
+}
+
+// verifyOnboardBinary 自证：本地可执行文件必须与 pkg 分发的字节完全一致，
+// 且该哈希连同 meta.json 能通过内置公钥的签名校验。链路换包会在这里失败。
+func verifyOnboardBinary(b *onboardManifestBinary) error {
+	if b == nil {
+		return errors.New("manifest 缺少 binary 段")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("定位可执行文件失败: %w", err)
+	}
+	self, err := os.ReadFile(exe)
+	if err != nil {
+		return fmt.Errorf("读取可执行文件失败: %w", err)
+	}
+	return verifyOnboardBytes(self, b, signing.PublicKeys)
+}
+
+func verifyOnboardBytes(self []byte, b *onboardManifestBinary, keys []ed25519.PublicKey) error {
+	if b == nil {
+		return errors.New("manifest 缺少 binary 段")
+	}
+	if !sha256HexPattern.MatchString(b.SHA256) || b.Size <= 0 {
+		return errors.New("manifest binary 字段非法")
+	}
+	if int64(len(self)) != b.Size {
+		return fmt.Errorf("本地二进制大小 %d 与 pkg %d 不一致", len(self), b.Size)
+	}
+	sum := sha256.Sum256(self)
+	if !strings.EqualFold(hex.EncodeToString(sum[:]), b.SHA256) {
+		return errors.New("本地二进制与 pkg 不一致（请通过引导脚本安装）")
+	}
+	metaRaw, err := base64.StdEncoding.DecodeString(b.MetaBase64)
+	if err != nil || len(metaRaw) == 0 {
+		return errors.New("manifest meta_base64 非法")
+	}
+	sig, err := base64.StdEncoding.DecodeString(b.SignatureBase64)
+	if err != nil || len(sig) == 0 {
+		return errors.New("manifest signature_base64 非法")
+	}
+	h := sha256.New()
+	h.Write(self)
+	h.Write(metaRaw)
+	digest := h.Sum(nil)
+	for _, key := range keys {
+		if ed25519.Verify(key, digest, sig) {
+			return nil
+		}
+	}
+	return errors.New("安装包签名校验失败")
+}
+
+func safeOnboardAssetName(name string) bool {
+	return name != "" && name != "." && name != ".." &&
+		!strings.ContainsAny(name, `/\`) && filepath.Base(name) == name
+}
+
+func fetchOnboardAssets(client *http.Client, base, token string, m *onboardManifest) (map[string][]byte, error) {
+	if m.Binary == nil || len(m.Binary.Assets) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]byte, len(m.Binary.Assets))
+	var total int64
+	for _, a := range m.Binary.Assets {
+		if !safeOnboardAssetName(a.Name) {
+			return nil, fmt.Errorf("manifest asset 名称非法: %q", a.Name)
+		}
+		if !sha256HexPattern.MatchString(a.SHA256) || a.Size <= 0 || a.Size > onboardAssetMax {
+			return nil, fmt.Errorf("manifest asset %s 字段非法", a.Name)
+		}
+		total += a.Size
+		if total > onboardAssetsTotal {
+			return nil, errors.New("manifest assets 总量超限")
+		}
+		u := base + "/sub/" + url.PathEscape(token) + "/assets/" + url.PathEscape(a.Name)
+		resp, err := client.Get(u)
+		if err != nil {
+			return nil, fmt.Errorf("下载 %s 失败: %w", a.Name, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			return nil, fmt.Errorf("%s HTTP %d", a.Name, resp.StatusCode)
+		}
+		buf, rerr := io.ReadAll(io.LimitReader(resp.Body, a.Size+1))
+		resp.Body.Close()
+		if rerr != nil {
+			return nil, fmt.Errorf("读取 %s 失败: %w", a.Name, rerr)
+		}
+		if int64(len(buf)) != a.Size {
+			return nil, fmt.Errorf("%s 大小不符：得到 %d，期望 %d", a.Name, len(buf), a.Size)
+		}
+		sum := sha256.Sum256(buf)
+		if !strings.EqualFold(hex.EncodeToString(sum[:]), a.SHA256) {
+			return nil, fmt.Errorf("%s sha256 不匹配", a.Name)
+		}
+		out[a.Name] = buf
+	}
+	return out, nil
+}
+
+func writeOnboardAssets(workdir string, assets map[string][]byte) error {
+	for name, data := range assets {
+		dst := filepath.Join(workdir, name)
+		tmp := dst + ".tmp"
+		if err := os.WriteFile(tmp, data, 0644); err != nil {
+			return fmt.Errorf("写入 %s 失败: %w", name, err)
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			os.Remove(tmp)
+			return fmt.Errorf("安装 %s 失败: %w", name, err)
+		}
+	}
+	return nil
 }
 
 func readOnboardPassphrase() ([]byte, error) {

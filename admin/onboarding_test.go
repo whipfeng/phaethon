@@ -47,26 +47,52 @@ func TestNewOnboardingSecret(t *testing.T) {
 	}
 }
 
-// Windows PowerShell 5.1 的脚本块证书回调会在 TLS 线程上抛 "no runspace"，
-// 引导脚本必须用 .NET 原生委托做 pin，否则下载必挂。
-func TestOnboardingBootstrapPowerShellUsesNativePinCallback(t *testing.T) {
-	script := onboardingBootstrapPowerShellScript("https://entry:39998", "pho_holder~secretsecretsecret", "aabbcc", "phaethon.exe")
-	for _, want := range []string{
-		"[PhaethonPin]::Download(",
-		"req.ServerCertificateValidationCallback = Check;",
-		"cert.GetRawCertData()",
-		"--server-fingerprint $pin",
+// install.ps1/install.sh 必须是与 token/入口无关的静态脚本：信任锚来自
+// out-of-band 安装命令里的 sha256，而不是脚本内嵌的 pin 或一次性数据。
+func TestOnboardingInstallScriptsAreStatic(t *testing.T) {
+	for name, script := range map[string]string{
+		"install.ps1": onboardingInstallPowerShell,
+		"install.sh":  onboardingInstallShell,
 	} {
-		if !strings.Contains(script, want) {
-			t.Errorf("bootstrap script missing %q", want)
+		if script == "" {
+			t.Fatalf("%s is empty", name)
+		}
+		for _, banned := range []string{"pho_", "https://", "server-fingerprint", "ServerCertificateValidationCallback"} {
+			if strings.Contains(script, banned) {
+				t.Errorf("%s embeds %q; install scripts must stay static", name, banned)
+			}
 		}
 	}
-	if strings.Contains(script, "ServerCertificateValidationCallback={") ||
-		strings.Contains(script, "ServerCertificateValidationCallback = {") {
-		t.Error("bootstrap script still uses a PowerShell scriptblock certificate callback")
+	if !strings.Contains(onboardingInstallPowerShell, "Get-FileHash") ||
+		!strings.Contains(onboardingInstallPowerShell, "$ExeSha256") {
+		t.Error("install.ps1 must verify the downloaded binary against -ExeSha256")
 	}
-	if strings.Contains(script, "Invoke-WebRequest") {
-		t.Error("bootstrap script still relies on Invoke-WebRequest for the pinned download")
+	if !strings.Contains(onboardingInstallShell, "sha256sum") ||
+		!strings.Contains(onboardingInstallShell, "--exe-sha256") {
+		t.Error("install.sh must verify the downloaded binary against --exe-sha256")
+	}
+}
+
+func TestOnboardingInstallCommandEmbedsHashes(t *testing.T) {
+	scriptSHA := onboardingInstallScriptSHA256("windows")
+	if !validSHA256Hex(scriptSHA) {
+		t.Fatalf("script sha256 = %q", scriptSHA)
+	}
+	if onboardingInstallScriptSHA256("linux") == scriptSHA {
+		t.Fatal("windows and unix targets must use different install scripts")
+	}
+	binSHA := strings.Repeat("a", 64)
+	ps := onboardingInstallCommand("windows", "https://entry.example", "pho_h~secretsecretsecret", scriptSHA, binSHA)
+	for _, want := range []string{"install.ps1", scriptSHA, binSHA, "-ExeSha256"} {
+		if !strings.Contains(ps, want) {
+			t.Errorf("powershell command missing %q", want)
+		}
+	}
+	sh := onboardingInstallCommand("linux", "https://entry.example", "pho_h~secretsecretsecret", scriptSHA, binSHA)
+	for _, want := range []string{"install.sh", scriptSHA, binSHA, "--exe-sha256"} {
+		if !strings.Contains(sh, want) {
+			t.Errorf("shell command missing %q", want)
+		}
 	}
 }
 

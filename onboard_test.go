@@ -215,9 +215,12 @@ func TestOnboardTokenHolderIsNotTargetNode(t *testing.T) {
 		http.NotFound(w, r)
 	}))
 	defer srv.Close()
-	pin := sha256.Sum256(srv.Certificate().Raw)
+	oldClient := newOnboardHTTPClient
+	newOnboardHTTPClient = func() *http.Client { return srv.Client() }
+	t.Cleanup(func() { newOnboardHTTPClient = oldClient })
+
 	token := "pho_ylaio~" + strings.Repeat("k", 32)
-	err := performOnboard(srv.URL, token, hex.EncodeToString(pin[:]), t.TempDir(), true)
+	err := performOnboard(srv.URL, token, t.TempDir(), true)
 	if err == nil {
 		t.Fatal("expected failure after manifest")
 	}
@@ -336,30 +339,34 @@ func signedOnboardBinary(t *testing.T, self []byte) (*onboardManifestBinary, ed2
 func TestVerifyOnboardBytes(t *testing.T) {
 	self := []byte("the-running-executable-bytes")
 	b, pub := signedOnboardBinary(t, self)
-	if err := verifyOnboardBytes(self, b, []ed25519.PublicKey{pub}); err != nil {
+	meta, err := verifyOnboardBytes(self, b, []ed25519.PublicKey{pub})
+	if err != nil {
 		t.Fatalf("valid binary rejected: %v", err)
+	}
+	if meta == nil || meta.Version != "v-test" {
+		t.Fatalf("verified meta = %+v, want signed meta", meta)
 	}
 
 	tampered := append([]byte(nil), self...)
 	tampered[0] ^= 0xff
-	if err := verifyOnboardBytes(tampered, b, []ed25519.PublicKey{pub}); err == nil {
+	if _, err := verifyOnboardBytes(tampered, b, []ed25519.PublicKey{pub}); err == nil {
 		t.Fatal("tampered binary accepted")
 	}
-	if err := verifyOnboardBytes(self[:len(self)-1], b, []ed25519.PublicKey{pub}); err == nil {
+	if _, err := verifyOnboardBytes(self[:len(self)-1], b, []ed25519.PublicKey{pub}); err == nil {
 		t.Fatal("size mismatch accepted")
 	}
 
 	badMeta := *b
 	badMeta.MetaBase64 = base64.StdEncoding.EncodeToString([]byte(`{"version":"evil"}`))
-	if err := verifyOnboardBytes(self, &badMeta, []ed25519.PublicKey{pub}); err == nil {
+	if _, err := verifyOnboardBytes(self, &badMeta, []ed25519.PublicKey{pub}); err == nil {
 		t.Fatal("tampered meta accepted")
 	}
 	missing := *b
 	missing.MetaBase64 = ""
-	if err := verifyOnboardBytes(self, &missing, []ed25519.PublicKey{pub}); err == nil {
+	if _, err := verifyOnboardBytes(self, &missing, []ed25519.PublicKey{pub}); err == nil {
 		t.Fatal("missing meta accepted")
 	}
-	if err := verifyOnboardBytes(self, nil, []ed25519.PublicKey{pub}); err == nil {
+	if _, err := verifyOnboardBytes(self, nil, []ed25519.PublicKey{pub}); err == nil {
 		t.Fatal("nil binary section accepted")
 	}
 
@@ -367,8 +374,42 @@ func TestVerifyOnboardBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyOnboardBytes(self, b, []ed25519.PublicKey{otherPub}); err == nil {
+	if _, err := verifyOnboardBytes(self, b, []ed25519.PublicKey{otherPub}); err == nil {
 		t.Fatal("wrong key accepted")
+	}
+}
+
+// 资产清单必须来自已验签的 meta，而不是入口可篡改的 manifest 字段。
+func TestVerifyOnboardBytesReturnsSignedAssets(t *testing.T) {
+	self := []byte("exe-with-assets")
+	pub, priv := signing.GenerateTestKeyPair()
+	asset := []byte("dll-bytes")
+	assetSum := sha256.Sum256(asset)
+	meta := signing.PackageMeta{
+		Version: "v-assets", Platform: "windows", Arch: "amd64",
+		Assets: []signing.AssetMeta{{
+			Name: "winpty.dll", Size: int64(len(asset)), SHA256: hex.EncodeToString(assetSum[:]),
+		}},
+	}
+	metaJSON, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfSum := sha256.Sum256(self)
+	b := &onboardManifestBinary{
+		Name:            "phaethon.exe",
+		SHA256:          hex.EncodeToString(selfSum[:]),
+		Size:            int64(len(self)),
+		MetaBase64:      base64.StdEncoding.EncodeToString(metaJSON),
+		SignatureBase64: base64.StdEncoding.EncodeToString(signing.SignData(self, metaJSON, priv)),
+	}
+	got, err := verifyOnboardBytes(self, b, []ed25519.PublicKey{pub})
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if len(got.Assets) != 1 || got.Assets[0].Name != "winpty.dll" ||
+		!strings.EqualFold(got.Assets[0].SHA256, hex.EncodeToString(assetSum[:])) {
+		t.Fatalf("verified assets = %+v", got.Assets)
 	}
 }
 
@@ -385,9 +426,9 @@ func TestFetchOnboardAssets(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ok := &onboardManifest{Binary: &onboardManifestBinary{Assets: []onboardManifestAsset{
+	ok := []signing.AssetMeta{
 		{Name: "winpty.dll", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(data))},
-	}}}
+	}
 	got, err := fetchOnboardAssets(srv.Client(), srv.URL, token, ok)
 	if err != nil {
 		t.Fatalf("fetch assets: %v", err)
@@ -396,23 +437,23 @@ func TestFetchOnboardAssets(t *testing.T) {
 		t.Fatal("asset content mismatch")
 	}
 
-	badSum := &onboardManifest{Binary: &onboardManifestBinary{Assets: []onboardManifestAsset{
+	badSum := []signing.AssetMeta{
 		{Name: "winpty.dll", SHA256: strings.Repeat("0", 64), Size: int64(len(data))},
-	}}}
+	}
 	if _, err := fetchOnboardAssets(srv.Client(), srv.URL, token, badSum); err == nil {
 		t.Fatal("sha mismatch accepted")
 	}
 
-	badSize := &onboardManifest{Binary: &onboardManifestBinary{Assets: []onboardManifestAsset{
+	badSize := []signing.AssetMeta{
 		{Name: "winpty.dll", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(data)) + 1},
-	}}}
+	}
 	if _, err := fetchOnboardAssets(srv.Client(), srv.URL, token, badSize); err == nil {
 		t.Fatal("size mismatch accepted")
 	}
 
-	badName := &onboardManifest{Binary: &onboardManifestBinary{Assets: []onboardManifestAsset{
+	badName := []signing.AssetMeta{
 		{Name: "../evil", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(data))},
-	}}}
+	}
 	if _, err := fetchOnboardAssets(srv.Client(), srv.URL, token, badName); err == nil {
 		t.Fatal("path traversal asset name accepted")
 	}

@@ -3,7 +3,6 @@ package admin
 import (
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -11,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httputil"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -183,12 +181,12 @@ func (s *AdminServer) apiOnboardingTokens(w http.ResponseWriter, r *http.Request
 			httpError(w, "name already exists", http.StatusConflict)
 			return
 		}
-		bundlePath := filepath.Join(onboardingBundlesDir(), req.BundleSHA256)
 		if !validSHA256Hex(req.BundleSHA256) {
 			httpError(w, "invalid bundle_sha256", http.StatusBadRequest)
 			return
 		}
-		info, err := os.Stat(bundlePath)
+		bundlePath := filepath.Join(onboardingBundlesDir(), req.BundleSHA256)
+		bundleInfo, err := os.Stat(bundlePath)
 		if err != nil {
 			httpError(w, "bundle not found; upload it first", http.StatusBadRequest)
 			return
@@ -197,9 +195,20 @@ func (s *AdminServer) apiOnboardingTokens(w http.ResponseWriter, r *http.Request
 			httpError(w, "binary_os and binary_arch are required", http.StatusBadRequest)
 			return
 		}
-		if _, _, err := s.resolveOnboardingPackage(req.BinaryOS, req.BinaryArch, req.BinaryVersion); err != nil {
+		pkg, pkgPath, err := s.resolveOnboardingPackage(req.BinaryOS, req.BinaryArch, req.BinaryVersion)
+		if err != nil {
 			httpError(w, err.Error(), http.StatusBadRequest)
 			return
+		}
+		// 创建时就把版本与二进制哈希钉死：安装命令在 out-of-band 渠道下发，
+		// 命令里的哈希是客户端唯一信任锚，之后入口换什么都不能改。
+		pkgInfo, err := signing.VerifyPkgMetaInfoWithKeys(pkgPath, signing.PublicKeys)
+		if err != nil {
+			httpError(w, "安装包验签失败: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if req.BinaryVersion == "" {
+			req.BinaryVersion = pkg.Version
 		}
 		if req.CASHA256 != "" && !validSHA256Hex(req.CASHA256) {
 			httpError(w, "invalid ca_sha256", http.StatusBadRequest)
@@ -233,7 +242,7 @@ func (s *AdminServer) apiOnboardingTokens(w http.ResponseWriter, r *http.Request
 			CreatedAt:     time.Now(),
 			ExpiresAt:     &expires,
 			BundleSHA256:  req.BundleSHA256,
-			BundleSize:    info.Size(),
+			BundleSize:    bundleInfo.Size(),
 			CASHA256:      req.CASHA256,
 			BinaryOS:      req.BinaryOS,
 			BinaryArch:    req.BinaryArch,
@@ -248,13 +257,15 @@ func (s *AdminServer) apiOnboardingTokens(w http.ResponseWriter, r *http.Request
 		if base == "" {
 			base = requestBaseURL(r)
 		}
-		util.LogModuleInfo("admin", "onboarding token created: name=%s node=%s prefix=%s", t.Name, t.NodeID, t.Prefix)
+		scriptSHA := onboardingInstallScriptSHA256(t.BinaryOS)
+		util.LogModuleInfo("admin", "onboarding token created: name=%s node=%s prefix=%s version=%s", t.Name, t.NodeID, t.Prefix, t.BinaryVersion)
 		jsonResponse(w, map[string]interface{}{
-			"token":         raw,
-			"record":        t,
-			"install_url":   base + "/sub/" + raw,
-			"server_sha256": s.serverCertSHA256(),
-			"server_spki":   s.serverSPKISHA256(),
+			"token":           raw,
+			"record":          t,
+			"install_command": onboardingInstallCommand(t.BinaryOS, base, raw, scriptSHA, pkgInfo.BinarySHA256),
+			"script_sha256":   scriptSHA,
+			"binary_sha256":   pkgInfo.BinarySHA256,
+			"binary_version":  t.BinaryVersion,
 		})
 
 	default:
@@ -369,40 +380,6 @@ func requestBaseURL(r *http.Request) string {
 	return scheme + "://" + r.Host
 }
 
-// serverLeaf 返回当前 admin TLS 叶证书；无 TLS 时返回 nil。
-func (s *AdminServer) serverLeaf() *x509.Certificate {
-	if s.tlsConfig == nil || len(s.tlsConfig.Certificates) == 0 || len(s.tlsConfig.Certificates[0].Certificate) == 0 {
-		return nil
-	}
-	leaf, err := x509.ParseCertificate(s.tlsConfig.Certificates[0].Certificate[0])
-	if err != nil {
-		return nil
-	}
-	return leaf
-}
-
-func (s *AdminServer) serverCertSHA256() string {
-	leaf := s.serverLeaf()
-	if leaf == nil {
-		return ""
-	}
-	return sha256Hex(leaf.Raw)
-}
-
-// serverSPKISHA256 返回 SPKI 的 SHA-256（base64），供 curl --pinnedpubkey 使用。
-func (s *AdminServer) serverSPKISHA256() string {
-	leaf := s.serverLeaf()
-	if leaf == nil {
-		return ""
-	}
-	der, err := x509.MarshalPKIXPublicKey(leaf.PublicKey)
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(der)
-	return base64.StdEncoding.EncodeToString(sum[:])
-}
-
 type onboardingManifest struct {
 	NodeID string `json:"node_id"`
 	Bundle struct {
@@ -410,12 +387,10 @@ type onboardingManifest struct {
 		SHA256 string `json:"sha256"`
 		Size   int64  `json:"size"`
 	} `json:"bundle"`
-	CASHA256     string                    `json:"ca_sha256,omitempty"`
-	Binary       *onboardingManifestBinary `json:"binary,omitempty"`
-	ExpiresAt    *time.Time                `json:"expires_at,omitempty"`
-	GeneratedAt  time.Time                 `json:"generated_at"`
-	Server       string                    `json:"server,omitempty"`
-	ServerSHA256 string                    `json:"server_sha256,omitempty"`
+	CASHA256    string                    `json:"ca_sha256,omitempty"`
+	Binary      *onboardingManifestBinary `json:"binary,omitempty"`
+	ExpiresAt   *time.Time                `json:"expires_at,omitempty"`
+	GeneratedAt time.Time                 `json:"generated_at"`
 }
 
 type onboardingManifestBinary struct {
@@ -426,16 +401,10 @@ type onboardingManifestBinary struct {
 	SHA256  string `json:"sha256"`
 	Size    int64  `json:"size"`
 	// MetaBase64/SignatureBase64 是 pkg 内 meta.json 与签名的原样内容，
-	// 客户端用自身可执行文件哈希重算 sha256(binary+meta) 独立验签。
-	MetaBase64      string                    `json:"meta_base64"`
-	SignatureBase64 string                    `json:"signature_base64"`
-	Assets          []onboardingManifestAsset `json:"assets,omitempty"`
-}
-
-type onboardingManifestAsset struct {
-	Name   string `json:"name"`
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
+	// 客户端用自身可执行文件哈希重算 sha256(binary+meta) 独立验签；
+	// 资产的清单与哈希也只能取自验签后的 meta，而不是本 manifest。
+	MetaBase64      string `json:"meta_base64"`
+	SignatureBase64 string `json:"signature_base64"`
 }
 
 // onboardingBinaryName 是分发给目标机的文件名；pkg 内的成员名固定为 "binary"。
@@ -500,9 +469,6 @@ func (s *AdminServer) onboardingBinaryManifest(t *config.OnboardingToken) (*onbo
 		MetaBase64:      base64.StdEncoding.EncodeToString(info.MetaRaw),
 		SignatureBase64: base64.StdEncoding.EncodeToString(info.Signature),
 	}
-	for _, a := range info.Meta.Assets {
-		b.Assets = append(b.Assets, onboardingManifestAsset{Name: a.Name, SHA256: a.SHA256, Size: a.Size})
-	}
 	return b, nil
 }
 
@@ -546,23 +512,8 @@ func (s *AdminServer) handleOnboardingSub(w http.ResponseWriter, r *http.Request
 		return
 	}
 	// 非 holder 节点按 holder 路由提示经 mesh 反代；holder 自己本地服务。
-	// 引导脚本必须由当前入口生成：客户端 TLS pin 的是入口证书，不是 holder 的。
+	// install.ps1/install.sh 是静态脚本，在 /sub/ 顶层由任入口本地提供。
 	if s.selfNodeID != "" && holder != s.selfNodeID {
-		if file == "bootstrap.ps1" || file == "bootstrap.sh" {
-			t, err := s.fetchOnboardingManifest(holder, token)
-			if err != nil {
-				w.WriteHeader(http.StatusNotFound)
-				return
-			}
-			if file == "bootstrap.ps1" {
-				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-				fmt.Fprint(w, s.onboardingBootstrapPowerShell(requestBaseURL(r), token, t))
-			} else {
-				w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
-				fmt.Fprint(w, s.onboardingBootstrapShell(requestBaseURL(r), token, t))
-			}
-			return
-		}
 		s.proxyOnboarding(w, r, holder, token, file)
 		return
 	}
@@ -575,14 +526,11 @@ func (s *AdminServer) handleOnboardingSub(w http.ResponseWriter, r *http.Request
 
 	switch {
 	case file == "manifest.json":
-		base := requestBaseURL(r)
 		m := onboardingManifest{
-			NodeID:       t.NodeID,
-			CASHA256:     t.CASHA256,
-			ExpiresAt:    t.ExpiresAt,
-			GeneratedAt:  time.Now().UTC(),
-			Server:       base,
-			ServerSHA256: s.serverCertSHA256(),
+			NodeID:      t.NodeID,
+			CASHA256:    t.CASHA256,
+			ExpiresAt:   t.ExpiresAt,
+			GeneratedAt: time.Now().UTC(),
 		}
 		m.Bundle.Name = "bundle.enc"
 		m.Bundle.SHA256 = t.BundleSHA256
@@ -596,14 +544,6 @@ func (s *AdminServer) handleOnboardingSub(w http.ResponseWriter, r *http.Request
 		m.Binary = bin
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(m)
-
-	case file == "bootstrap.ps1":
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		fmt.Fprint(w, s.onboardingBootstrapPowerShell(requestBaseURL(r), token, t))
-
-	case file == "bootstrap.sh":
-		w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
-		fmt.Fprint(w, s.onboardingBootstrapShell(requestBaseURL(r), token, t))
 
 	case file == "bundle.enc":
 		s.serveOnboardingArtifact(w, filepath.Join(onboardingBundlesDir(), t.BundleSHA256), "bundle.enc")
@@ -659,38 +599,6 @@ func (s *AdminServer) serveOnboardingArtifact(w http.ResponseWriter, path, name 
 }
 
 // proxyOnboarding 经 mesh mTLS 控制台把请求转到 holder；失败统一 404。
-// fetchOnboardingManifest 经 mesh 向 holder 取 manifest，仅用于入口生成引导
-// 脚本时确定 node_id 与二进制名；token 有效性仍由 holder 判定（404 即失败）。
-func (s *AdminServer) fetchOnboardingManifest(holder, token string) (*config.OnboardingToken, error) {
-	svcHost, transport, err := s.meshProxyTarget(holder)
-	if err != nil {
-		return nil, err
-	}
-	client := &http.Client{Transport: transport, Timeout: 15 * time.Second}
-	resp, err := client.Get("https://" + svcHost + "/sub/" + url.PathEscape(token) + "/manifest.json")
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("manifest HTTP %d", resp.StatusCode)
-	}
-	var m onboardingManifest
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&m); err != nil {
-		return nil, err
-	}
-	if m.NodeID == "" {
-		return nil, fmt.Errorf("manifest node_id 为空")
-	}
-	t := &config.OnboardingToken{NodeID: m.NodeID, Holder: holder}
-	if m.Binary != nil {
-		t.BinaryOS = m.Binary.OS
-		t.BinaryArch = m.Binary.Arch
-		t.BinaryVersion = m.Binary.Version
-	}
-	return t, nil
-}
-
 func (s *AdminServer) proxyOnboarding(w http.ResponseWriter, r *http.Request, holder, token, file string) {
 	svcHost, transport, err := s.meshProxyTarget(holder)
 	if err != nil {
@@ -717,82 +625,116 @@ func (s *AdminServer) proxyOnboarding(w http.ResponseWriter, r *http.Request, ho
 	proxy.ServeHTTP(w, r)
 }
 
-func (s *AdminServer) onboardingBootstrapPowerShell(server, token string, t *config.OnboardingToken) string {
-	return onboardingBootstrapPowerShellScript(server, token, s.serverCertSHA256(), onboardingBinaryName(t.BinaryOS))
+// install.ps1 / install.sh 是编译进二进制的静态脚本：不含 token、入口、pin
+// 等任何一次性数据，因此可以按固定路径分发，信任锚由 out-of-band 安装命令里的
+// sha256 提供。改动它们会改变 SHA-256，使旧命令失效——请当作稳定协议产物对待。
+const onboardingInstallPowerShell = `param(
+  [Parameter(Mandatory=$true)][string]$Server,
+  [Parameter(Mandatory=$true)][string]$Token,
+  [Parameter(Mandatory=$true)][string]$ExeSha256,
+  [string]$Workdir = (Join-Path $env:LOCALAPPDATA 'phaethon')
+)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$Server = $Server.TrimEnd('/')
+New-Item -ItemType Directory -Force -Path $Workdir | Out-Null
+$exe = Join-Path $Workdir 'phaethon.exe'
+Invoke-WebRequest -UseBasicParsing -Uri "$Server/sub/$Token/phaethon.exe" -OutFile $exe
+$got = (Get-FileHash -Algorithm SHA256 -Path $exe).Hash.ToLowerInvariant()
+if ($got -ne $ExeSha256.ToLowerInvariant()) {
+  Remove-Item $exe -Force
+  throw 'binary sha256 mismatch'
 }
+& $exe onboard --server $Server --token $Token --workdir $Workdir
+exit $LASTEXITCODE
+`
 
-// onboardingBootstrapPowerShellScript 生成 Windows 引导脚本。
-// 证书 pin 必须在 .NET 原生回调里做：Windows PowerShell 5.1 用脚本块回调会在
-// TLS 握手线程上抛 "no runspace"，表现为连接被意外关闭。
-func onboardingBootstrapPowerShellScript(server, token, pin, binName string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, `$ErrorActionPreference='Stop'
-$server=%q
-$token=%q
-$pin=%q
-$bin=%q
-$workdir=Join-Path $env:LOCALAPPDATA 'phaethon'
-New-Item -ItemType Directory -Force -Path $workdir | Out-Null
-Add-Type -TypeDefinition @"
-using System;
-using System.IO;
-using System.Net;
-using System.Security.Cryptography;
-using System.Text;
-public static class PhaethonPin {
-  public static string Pin;
-  static bool Check(object s, System.Security.Cryptography.X509Certificates.X509Certificate cert, System.Security.Cryptography.X509Certificates.X509Chain chain, System.Net.Security.SslPolicyErrors errors) {
-    if (cert == null) return false;
-    using (var sha = SHA256.Create()) {
-      var h = sha.ComputeHash(cert.GetRawCertData());
-      var sb = new StringBuilder();
-      foreach (var x in h) sb.Append(x.ToString("x2"));
-      return string.Equals(sb.ToString(), Pin, StringComparison.OrdinalIgnoreCase);
-    }
-  }
-  public static void Download(string url, string pinHex, string path) {
-    Pin = pinHex;
-    var req = (HttpWebRequest)WebRequest.Create(url);
-    req.ServerCertificateValidationCallback = Check;
-    req.Timeout = 600000;
-    req.ReadWriteTimeout = 600000;
-    using (var resp = req.GetResponse())
-    using (var rs = resp.GetResponseStream())
-    using (var fs = File.Create(path)) {
-      var buf = new byte[81920];
-      int n;
-      while ((n = rs.Read(buf, 0, buf.Length)) > 0) fs.Write(buf, 0, n);
-    }
-  }
-}
-"@
-$exe=Join-Path $workdir $bin
-[PhaethonPin]::Download("$server/sub/$token/$bin", $pin, $exe)
-& $exe onboard --server $server --token $token --server-fingerprint $pin --workdir $workdir
-`, server, token, pin, binName)
-	return b.String()
-}
-
-func (s *AdminServer) onboardingBootstrapShell(server, token string, t *config.OnboardingToken) string {
-	spki := s.serverSPKISHA256()
-	binName := onboardingBinaryName(t.BinaryOS)
-	var b strings.Builder
-	fmt.Fprintf(&b, `#!/bin/sh
+const onboardingInstallShell = `#!/bin/sh
 set -eu
-server=%q
-token=%q
-spki=%q
-bin=%q
+server=''
+token=''
+exe_sha=''
 workdir="${HOME}/phaethon"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --server) server=$2; shift 2 ;;
+    --token) token=$2; shift 2 ;;
+    --exe-sha256) exe_sha=$2; shift 2 ;;
+    --workdir) workdir=$2; shift 2 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+if [ -z "$server" ] || [ -z "$token" ] || [ -z "$exe_sha" ]; then
+  echo "--server, --token and --exe-sha256 are required" >&2
+  exit 2
+fi
+hash_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | cut -d' ' -f1
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | sed 's/^.*= //'
+  else
+    echo "sha256sum, shasum or openssl is required" >&2
+    exit 1
+  fi
+}
+server=${server%/}
 mkdir -p "$workdir"
+exe="$workdir/phaethon"
 if command -v curl >/dev/null 2>&1; then
-  curl -fsSL --pinnedpubkey "sha256//$spki" "$server/sub/$token/$bin" -o "$workdir/phaethon"
+  curl -fsSL "$server/sub/$token/phaethon" -o "$exe"
+elif command -v wget >/dev/null 2>&1; then
+  wget -qO "$exe" "$server/sub/$token/phaethon"
 else
-  echo "curl with --pinnedpubkey is required" >&2
+  echo "curl or wget is required" >&2
   exit 1
 fi
-chmod +x "$workdir/phaethon"
-"$workdir/phaethon" onboard --server "$server" --token "$token" --server-fingerprint %q --workdir "$workdir"
-`, server, token, spki, binName, s.serverCertSHA256())
-	return b.String()
+got=$(hash_file "$exe")
+if [ "$got" != "$exe_sha" ]; then
+  rm -f "$exe"
+  echo "binary sha256 mismatch" >&2
+  exit 1
+fi
+chmod +x "$exe"
+exec "$exe" onboard --server "$server" --token "$token" --workdir "$workdir"
+`
+
+func isWindowsPlatform(osName string) bool {
+	return strings.HasPrefix(strings.ToLower(osName), "windows")
+}
+
+func onboardingInstallScript(osName string) string {
+	if isWindowsPlatform(osName) {
+		return onboardingInstallPowerShell
+	}
+	return onboardingInstallShell
+}
+
+func onboardingInstallScriptSHA256(osName string) string {
+	return sha256Hex([]byte(onboardingInstallScript(osName)))
+}
+
+// onboardingInstallCommand 生成带外下发的安装命令：把脚本哈希与二进制哈希
+// 直接写进命令，客户端据此校验从入口拿到的一切，入口因此只是不可信镜像。
+func onboardingInstallCommand(osName, base, token, scriptSHA, binarySHA string) string {
+	if isWindowsPlatform(osName) {
+		return fmt.Sprintf(`$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $s='%s'; $t='%s'; $h='%s'; $e='%s'; $p=Join-Path $env:TEMP ('phaethon-install-'+[Guid]::NewGuid().ToString('N')+'.ps1'); Invoke-WebRequest -UseBasicParsing -Uri "$s/sub/install.ps1" -OutFile $p; if(((Get-FileHash -Algorithm SHA256 $p).Hash.ToLowerInvariant()) -ne $h){Remove-Item $p -Force; throw 'install script hash mismatch'}; & $p -Server $s -Token $t -ExeSha256 $e`, base, token, scriptSHA, binarySHA)
+	}
+	return fmt.Sprintf(`set -eu; s='%s'; t='%s'; h='%s'; e='%s'; d=$(mktemp -d); dl(){ if command -v curl >/dev/null 2>&1; then curl -fsSL "$1" -o "$2"; else wget -qO "$2" "$1"; fi; }; hf(){ if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1; else openssl dgst -sha256 "$1" | sed 's/^.*= //'; fi; }; dl "$s/sub/install.sh" "$d/install.sh"; got=$(hf "$d/install.sh"); if [ "$got" != "$h" ]; then rm -rf "$d"; echo 'install script hash mismatch' >&2; exit 1; fi; sh "$d/install.sh" --server "$s" --token "$t" --exe-sha256 "$e"`, base, token, scriptSHA, binarySHA)
+}
+
+// serveOnboardingInstallScript 返回静态安装脚本；与 token 无关。
+func (s *AdminServer) serveOnboardingInstallScript(w http.ResponseWriter, name string) {
+	switch name {
+	case "install.ps1":
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		io.WriteString(w, onboardingInstallPowerShell)
+	case "install.sh":
+		w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
+		io.WriteString(w, onboardingInstallShell)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
 }

@@ -663,7 +663,7 @@ func (s *AdminServer) pullPackageFromPeer(source, version, platform, arch string
 		return "", nil, fmt.Errorf("write package: %w", err)
 	}
 
-	meta, err := signing.VerifyPkgMeta(tmpName, signing.PublicKey)
+	meta, err := signing.VerifyPkgMetaWithKeys(tmpName, signing.PublicKeys)
 	if err != nil {
 		return "", nil, fmt.Errorf("verify failed: %w", err)
 	}
@@ -790,7 +790,7 @@ func (s *AdminServer) apiPackageValidateActivate(w http.ResponseWriter, r *http.
 		jsonResponse(w, map[string]interface{}{"ok": false, "reason": "package missing (not pulled yet)"})
 		return
 	}
-	if _, err := signing.VerifyPkgMeta(pkgPath, signing.PublicKey); err != nil {
+	if _, err := signing.VerifyPkgMetaWithKeys(pkgPath, signing.PublicKeys); err != nil {
 		jsonResponse(w, map[string]interface{}{"ok": false, "reason": "package verify failed"})
 		return
 	}

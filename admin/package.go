@@ -259,7 +259,7 @@ func (s *AdminServer) apiPackageUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify signature (streaming; the binary is not retained in memory).
-	meta, err := signing.VerifyPkgMeta(tmpPath, signing.PublicKey)
+	meta, err := signing.VerifyPkgMetaWithKeys(tmpPath, signing.PublicKeys)
 	if err != nil {
 		os.Remove(tmpPath)
 		httpError(w, "signature verification failed: "+err.Error(), http.StatusBadRequest)
@@ -693,7 +693,7 @@ func (s *AdminServer) syncFromPeer(nodeID string) {
 		}
 
 		// Verify and save
-		contents, err := signing.VerifyPkgBytes(pkgData, signing.PublicKey)
+		contents, err := signing.VerifyPkgBytesWithKeys(pkgData, signing.PublicKeys)
 		if err != nil {
 			util.LogModuleDebug("admin", "download package %s from %s verify failed: %v", pkg.ID, nodeID, err)
 			downloadSuccess = false

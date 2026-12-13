@@ -26,6 +26,21 @@ var PublicKey = func() ed25519.PublicKey {
 	return ed25519.PublicKey(pubBytes)
 }()
 
+// PublicKeys is the accepted package-signing key set. The first entry is the
+// current key; additional entries let a release rotate signing keys without a
+// flag day. Signing always uses one private key; verification accepts any.
+var PublicKeys = []ed25519.PublicKey{PublicKey}
+
+// verifyAny reports whether sig is a valid signature over message under any key.
+func verifyAny(keys []ed25519.PublicKey, message, sig []byte) bool {
+	for _, k := range keys {
+		if len(k) == ed25519.PublicKeySize && ed25519.Verify(k, message, sig) {
+			return true
+		}
+	}
+	return false
+}
+
 // PackageMeta represents the metadata in a .pkg file.
 type PackageMeta struct {
 	Version   string      `json:"version"`
@@ -139,6 +154,11 @@ func verifyAssetManifest(declared []AssetMeta, present map[string]AssetMeta) err
 // VerifyPkg extracts and verifies a .pkg file.
 // Returns the contents if signature is valid, error otherwise.
 func VerifyPkg(pkgPath string, publicKey ed25519.PublicKey) (*PkgContents, error) {
+	return VerifyPkgWithKeys(pkgPath, []ed25519.PublicKey{publicKey})
+}
+
+// VerifyPkgWithKeys verifies a package against any of the supplied keys.
+func VerifyPkgWithKeys(pkgPath string, publicKeys []ed25519.PublicKey) (*PkgContents, error) {
 	// Open zip file
 	r, err := zip.OpenReader(pkgPath)
 	if err != nil {
@@ -219,7 +239,7 @@ func VerifyPkg(pkgPath string, publicKey ed25519.PublicKey) (*PkgContents, error
 	hasher.Write(metaRaw)
 	hash := hasher.Sum(nil)
 
-	if !ed25519.Verify(publicKey, hash, signature) {
+	if !verifyAny(publicKeys, hash, signature) {
 		return nil, fmt.Errorf("signature verification failed")
 	}
 	if err := verifyAssetManifest(meta.Assets, assetMeta); err != nil {
@@ -239,6 +259,11 @@ func VerifyPkg(pkgPath string, publicKey ed25519.PublicKey) (*PkgContents, error
 // Used by upload/receive paths where the package stays on disk and is verified
 // again by the watchdog before installation.
 func VerifyPkgMeta(pkgPath string, publicKey ed25519.PublicKey) (*PackageMeta, error) {
+	return VerifyPkgMetaWithKeys(pkgPath, []ed25519.PublicKey{publicKey})
+}
+
+// VerifyPkgMetaWithKeys verifies metadata against any of the supplied keys.
+func VerifyPkgMetaWithKeys(pkgPath string, publicKeys []ed25519.PublicKey) (*PackageMeta, error) {
 	r, err := zip.OpenReader(pkgPath)
 	if err != nil {
 		return nil, fmt.Errorf("open pkg: %w", err)
@@ -322,7 +347,7 @@ func VerifyPkgMeta(pkgPath string, publicKey ed25519.PublicKey) (*PackageMeta, e
 	// Signature covers sha256(binary + meta.json); the binary was streamed into
 	// the hasher first, so append the exact meta bytes now.
 	hasher.Write(metaRaw)
-	if !ed25519.Verify(publicKey, hasher.Sum(nil), signature) {
+	if !verifyAny(publicKeys, hasher.Sum(nil), signature) {
 		return nil, fmt.Errorf("signature verification failed")
 	}
 	if err := verifyAssetManifest(meta.Assets, assetMeta); err != nil {
@@ -464,6 +489,11 @@ func GenerateTestKeyPair() (ed25519.PublicKey, ed25519.PrivateKey) {
 
 // VerifyPkgBytes verifies a .pkg file from memory (not from disk).
 func VerifyPkgBytes(pkgData []byte, publicKey ed25519.PublicKey) (*PkgContents, error) {
+	return VerifyPkgBytesWithKeys(pkgData, []ed25519.PublicKey{publicKey})
+}
+
+// VerifyPkgBytesWithKeys verifies in-memory package bytes against any key.
+func VerifyPkgBytesWithKeys(pkgData []byte, publicKeys []ed25519.PublicKey) (*PkgContents, error) {
 	r, err := zip.NewReader(bytes.NewReader(pkgData), int64(len(pkgData)))
 	if err != nil {
 		return nil, fmt.Errorf("open pkg: %w", err)
@@ -539,7 +569,7 @@ func VerifyPkgBytes(pkgData []byte, publicKey ed25519.PublicKey) (*PkgContents, 
 	hasher.Write(metaRaw)
 	hash := hasher.Sum(nil)
 
-	if !ed25519.Verify(publicKey, hash, signature) {
+	if !verifyAny(publicKeys, hash, signature) {
 		return nil, fmt.Errorf("signature verification failed")
 	}
 	if err := verifyAssetManifest(meta.Assets, assetMeta); err != nil {

@@ -38,12 +38,12 @@ func ResolveOwnSubnet(nodeID, configured, policyMode string) (SubnetResolution, 
 		}
 		return res, nil
 	}
-	caCerts, err := identity.CACertsFromPEM(id.CACertPEM)
-	if err != nil {
+	caCerts := id.MessageTrustCAs()
+	if len(caCerts) == 0 {
 		if required {
-			return res, fmt.Errorf("解析本地 CA 证书: %w", err)
+			return res, fmt.Errorf("policy-mode=required 但本地无 roster/policy 验签 CA")
 		}
-		util.LogModuleWarn("mesh", "policy bootstrap: parse CA: %v", err)
+		util.LogModuleWarn("mesh", "policy bootstrap: no message CA")
 		return res, nil
 	}
 

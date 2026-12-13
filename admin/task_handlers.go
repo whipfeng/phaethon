@@ -204,7 +204,7 @@ func (s *AdminServer) taskDeps() TaskDeps {
 			return upgrade.WriteRequest(upgrade.Request{Version: version, PackageID: packageID})
 		},
 		VerifyPackage: func(pkgPath string) error {
-			_, err := signing.VerifyPkgMeta(pkgPath, signing.PublicKey)
+			_, err := signing.VerifyPkgMetaWithKeys(pkgPath, signing.PublicKeys)
 			return err
 		},
 	}

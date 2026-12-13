@@ -129,6 +129,31 @@ func TestRootCAsIncludesMeshCA(t *testing.T) {
 	}
 }
 
+// TestRootCAsIncludesAllMeshCAs：ca.crt 含新旧两张 CA 时，载体 TLS 的根池
+// 必须两张都包含；节点证书由其中任一张签发都应能验链。
+func TestRootCAsIncludesAllMeshCAs(t *testing.T) {
+	key1, der1 := genCA(t)
+	key2, der2 := genCA(t)
+	certPEM, keyPEM := issueNode(t, key1, der1, "vm", time.Now().Add(-time.Minute), time.Now().Add(time.Hour))
+	caPEM := append(pemCA(der1), pemCA(der2)...)
+	id, err := Parse(certPEM, keyPEM, caPEM)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(id.CACertificates) != 2 {
+		t.Fatalf("CACertificates = %d, want 2", len(id.CACertificates))
+	}
+	otherPEM, _ := issueNode(t, key2, der2, "other", time.Now().Add(-time.Minute), time.Now().Add(time.Hour))
+	block, _ := pem.Decode(otherPEM)
+	other, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("parse other cert: %v", err)
+	}
+	if _, err := other.Verify(x509.VerifyOptions{Roots: id.RootCAs()}); err != nil {
+		t.Fatalf("second CA missing from RootCAs: %v", err)
+	}
+}
+
 func TestLoadMissingFiles(t *testing.T) {
 	caKey, caDER := genCA(t)
 	certPEM, keyPEM := issueNode(t, caKey, caDER, "vm", time.Now().Add(-time.Minute), time.Now().Add(time.Hour))

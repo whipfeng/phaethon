@@ -14,7 +14,7 @@ import (
 // 文件缺失不是错误：已有 DB 的节点照常从持久化副本恢复。
 
 // LoadRosterFile 读取并验证 dir/roster.json。
-func LoadRosterFile(dir string, caCert *x509.Certificate) (*RosterLSA, error) {
+func LoadRosterFile(dir string, caCerts ...*x509.Certificate) (*RosterLSA, error) {
 	raw, err := os.ReadFile(filepath.Join(dir, "roster.json"))
 	if err != nil {
 		return nil, err
@@ -26,14 +26,14 @@ func LoadRosterFile(dir string, caCert *x509.Certificate) (*RosterLSA, error) {
 	if r.Epoch == 0 {
 		return nil, fmt.Errorf("roster.json epoch 必须为正")
 	}
-	if err := VerifyRoster(&r, caCert); err != nil {
+	if err := VerifyRoster(&r, caCerts...); err != nil {
 		return nil, fmt.Errorf("verify roster.json: %w", err)
 	}
 	return &r, nil
 }
 
 // LoadPolicyFile 读取、验证并规范化 dir/policy.json。
-func LoadPolicyFile(dir string, caCert *x509.Certificate) (*PolicyLSA, error) {
+func LoadPolicyFile(dir string, caCerts ...*x509.Certificate) (*PolicyLSA, error) {
 	raw, err := os.ReadFile(filepath.Join(dir, "policy.json"))
 	if err != nil {
 		return nil, err
@@ -42,7 +42,7 @@ func LoadPolicyFile(dir string, caCert *x509.Certificate) (*PolicyLSA, error) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, fmt.Errorf("parse policy.json: %w", err)
 	}
-	if err := VerifyPolicy(&p, caCert); err != nil {
+	if err := VerifyPolicy(&p, caCerts...); err != nil {
 		return nil, fmt.Errorf("verify policy.json: %w", err)
 	}
 	if err := NormalizePolicy(&p); err != nil {

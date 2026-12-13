@@ -3141,16 +3141,16 @@ func (m *MeshManager) handleRosters(sender PeerSender, rosters []RosterLSA) {
 		return
 	}
 	id := identity.Current()
-	caCert := (*x509.Certificate)(nil)
+	var caCerts []*x509.Certificate
 	if id != nil {
-		caCert, _ = identity.CACertFromPEM(id.CACertPEM)
+		caCerts, _ = identity.CACertsFromPEM(id.CACertPEM)
 	}
 	rosterChanged := false
 	for i := range rosters {
 		r := rosters[i]
 		if id == nil {
 			util.LogModuleWarn("mesh", "roster epoch %d accepted UNVERIFIED (identity/ 未部署, optional 混跑期)", r.Epoch)
-		} else if err := identity.VerifyRoster(&r, caCert); err != nil {
+		} else if err := identity.VerifyRoster(&r, caCerts...); err != nil {
 			util.LogModuleWarn("mesh", "roster epoch %d from %s rejected: %v", r.Epoch, sender.GetNodeID(), err)
 			continue
 		}
@@ -3188,16 +3188,16 @@ func (m *MeshManager) handlePolicies(sender PeerSender, policies []PolicyLSA) {
 		return
 	}
 	id := identity.Current()
-	caCert := (*x509.Certificate)(nil)
+	var caCerts []*x509.Certificate
 	if id != nil {
-		caCert, _ = identity.CACertFromPEM(id.CACertPEM)
+		caCerts, _ = identity.CACertsFromPEM(id.CACertPEM)
 	}
 	changed := false
 	for i := range policies {
 		p := policies[i]
 		if id == nil {
 			util.LogModuleWarn("mesh", "policy epoch %d accepted UNVERIFIED (identity/ 未部署, optional 混跑期)", p.Epoch)
-		} else if err := identity.VerifyPolicy(&p, caCert); err != nil {
+		} else if err := identity.VerifyPolicy(&p, caCerts...); err != nil {
 			util.LogModuleWarn("mesh", "policy epoch %d from %s rejected: %v", p.Epoch, sender.GetNodeID(), err)
 			continue
 		}
@@ -3237,11 +3237,11 @@ func (m *MeshManager) PublishPolicy(p *PolicyLSA) error {
 	if id == nil {
 		return fmt.Errorf("identity/ 未部署，无法验证策略签名（先部署节点身份）")
 	}
-	caCert, err := identity.CACertFromPEM(id.CACertPEM)
+	caCerts, err := identity.CACertsFromPEM(id.CACertPEM)
 	if err != nil {
 		return fmt.Errorf("解析本地 CA 证书: %w", err)
 	}
-	if err := identity.VerifyPolicy(p, caCert); err != nil {
+	if err := identity.VerifyPolicy(p, caCerts...); err != nil {
 		return fmt.Errorf("策略签名无效: %w", err)
 	}
 	if err := identity.NormalizePolicy(p); err != nil {
@@ -3290,11 +3290,11 @@ func (m *MeshManager) PublishRoster(r *RosterLSA) error {
 	if id == nil {
 		return fmt.Errorf("identity/ 未部署，无法验证名单签名（先部署节点身份）")
 	}
-	caCert, err := identity.CACertFromPEM(id.CACertPEM)
+	caCerts, err := identity.CACertsFromPEM(id.CACertPEM)
 	if err != nil {
 		return fmt.Errorf("解析本地 CA 证书: %w", err)
 	}
-	if err := identity.VerifyRoster(r, caCert); err != nil {
+	if err := identity.VerifyRoster(r, caCerts...); err != nil {
 		return fmt.Errorf("名单签名无效: %w", err)
 	}
 	if r.Epoch == 0 {

@@ -38,7 +38,7 @@ func ResolveOwnSubnet(nodeID, configured, policyMode string) (SubnetResolution, 
 		}
 		return res, nil
 	}
-	caCert, err := identity.CACertFromPEM(id.CACertPEM)
+	caCerts, err := identity.CACertsFromPEM(id.CACertPEM)
 	if err != nil {
 		if required {
 			return res, fmt.Errorf("解析本地 CA 证书: %w", err)
@@ -47,7 +47,7 @@ func ResolveOwnSubnet(nodeID, configured, policyMode string) (SubnetResolution, 
 		return res, nil
 	}
 
-	policy := loadBestPolicy(id, caCert)
+	policy := loadBestPolicy(id, caCerts)
 	if policy == nil {
 		if required {
 			return res, fmt.Errorf("policy-mode=required 但无有效授权策略（DB 或 identity/policy.json）")
@@ -88,8 +88,8 @@ func ResolveOwnSubnet(nodeID, configured, policyMode string) (SubnetResolution, 
 
 // loadBestPolicy 从 DB 持久化副本与 identity/policy.json 中取 epoch 更高的
 // 有效策略（CA 验签 + 规范化）。两者都缺失/无效时返回 nil。
-func loadBestPolicy(id *identity.Identity, caCert *x509.Certificate) *PolicyLSA {
-	if id == nil || caCert == nil {
+func loadBestPolicy(id *identity.Identity, caCerts []*x509.Certificate) *PolicyLSA {
+	if id == nil || len(caCerts) == 0 {
 		return nil
 	}
 	var best *PolicyLSA
@@ -97,14 +97,14 @@ func loadBestPolicy(id *identity.Identity, caCert *x509.Certificate) *PolicyLSA 
 		if raw, err := db.GetMeshPolicy(); err == nil && len(raw) > 0 {
 			var p PolicyLSA
 			if json.Unmarshal(raw, &p) == nil && p.Epoch > 0 &&
-				identity.VerifyPolicy(&p, caCert) == nil &&
+				identity.VerifyPolicy(&p, caCerts...) == nil &&
 				identity.NormalizePolicy(&p) == nil && len(p.Entries) > 0 {
 				best = &p
 			}
 		}
 	}
 	if id.Dir != "" {
-		if p, err := identity.LoadPolicyFile(id.Dir, caCert); err == nil {
+		if p, err := identity.LoadPolicyFile(id.Dir, caCerts...); err == nil {
 			if best == nil || p.Epoch > best.Epoch {
 				best = p
 			}

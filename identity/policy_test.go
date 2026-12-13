@@ -2,6 +2,7 @@ package identity
 
 import (
 	"bytes"
+	"crypto/x509"
 	"strings"
 	"testing"
 )
@@ -84,6 +85,30 @@ func TestPolicySignVerifyRejectsTamper(t *testing.T) {
 
 // TestNormalizePolicy：结构校验——重复 nodeID、重复 subnet、非法 CIDR、
 // 通配域名都拒绝；多 owner 共用同一 prefix 合法。
+// TestVerifyPolicyMultipleCAs：策略验签同样支持 ca.crt 里的多张 CA。
+func TestVerifyPolicyMultipleCAs(t *testing.T) {
+	_, der1 := genCA(t)
+	key2, der2 := genCA(t)
+	ca1, err := x509.ParseCertificate(der1)
+	if err != nil {
+		t.Fatalf("parse ca1: %v", err)
+	}
+	ca2, err := x509.ParseCertificate(der2)
+	if err != nil {
+		t.Fatalf("parse ca2: %v", err)
+	}
+	p := policyWith(PolicyEntry{NodeID: "nodeX", Subnet: "100.4.0.0/16"})
+	if err := SignPolicy(key2, p); err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	if err := VerifyPolicy(p, ca1, ca2); err != nil {
+		t.Fatalf("multi-CA verify: %v", err)
+	}
+	if err := VerifyPolicy(p, ca1); err == nil {
+		t.Fatal("old CA alone must reject a new-CA-signed policy")
+	}
+}
+
 func TestNormalizePolicy(t *testing.T) {
 	ok := policyWith(
 		PolicyEntry{NodeID: "a", Subnet: "192.0.2.1/24", Prefixes: []string{"203.0.113.1/24", "203.0.113.0/24"}, Domains: []string{"A.PHN."}},

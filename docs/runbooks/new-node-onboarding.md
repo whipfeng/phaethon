@@ -127,6 +127,9 @@ base64 -w0 node.key | ssh <node>.phn "base64 -d > <workdir>/identity/node.key"
 base64 -w0 node.crt | ssh <node>.phn "base64 -d > <workdir>/identity/node.crt"
 base64 -w0 ca.crt   | ssh <node>.phn "base64 -d > <workdir>/identity/ca.crt"
 
+# 可选：roster/policy 验签专用 CA。CA 轮换期只放新 CA；缺失时回退 ca.crt。
+# base64 -w0 roster-ca.crt | ssh <node>.phn "base64 -d > <workdir>/identity/roster-ca.crt"
+
 # 首次入网（DB 为空）必需：启动期本地信任面，否则 required 下会拒绝所有对端。
 base64 -w0 scripts/.ca/roster.json | ssh <node>.phn "base64 -d > <workdir>/identity/roster.json"
 base64 -w0 scripts/.ca/policy.json | ssh <node>.phn "base64 -d > <workdir>/identity/policy.json"
@@ -193,6 +196,17 @@ PUT /api/config/mesh
 
 ## 9. 敏感文件纪律
 
-- `scripts/.ca/`（CA 私钥/证书/registry/roster/policy-src/policy）、`scripts/signing.key`、
+- `scripts/.ca/`（CA 私钥/证书/registry/roster/policy-src/policy/ops）、`scripts/signing.key`、
   `scripts/.env` 只存在于部署机，权限 `0600`，不入 git、不进聊天/日志。
+- **CA 工作目录禁止放在仓库内**：推荐用仓库外目录（例如 `PHAETHON_CA_DIR` 指向
+  `~/phaethon-ca`），只在本地/离线介质保留。仓库里不应出现任何 CA 私钥、节点私钥、
+  roster/policy/registry/ops 或 p12。
+- `.gitignore` 与 `scripts/sensitive-scan.py` 会拒绝以下路径（任何目录）：
+  `ca.key`、`ca.crt`、`node.key`、`node.crt`、`roster.json`、`policy.json`、
+  `registry.json`、`ops.json`、`*.p12`、`*.pfx`、`*.jks`、`*.pem`、`*.crt`、
+  `*.key`、`*.csr`、`*.srl`、`.env` 以及 `dist/`、`archive/`、`data/`。
+- CI `sensitive-scan` 必须作为分支保护的必过检查；同时在 GitHub 开启
+  secret scanning + push protection，禁止直接推送 master 或强制推送。
+- admin 不再内嵌 CA 证书：OS 监听使用 `identity/ca.crt`；显式 `TLSCert` 场景需要
+  显式配置 `ClientCA`，否则只保留密码/会话认证。
 - 本手册与 `tools/ca-issue` 可入库；秘密材料不可入库。

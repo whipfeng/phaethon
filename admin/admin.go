@@ -54,9 +54,6 @@ import (
 	"phaethon/util"
 )
 
-//go:embed certs/ca.crt
-var defaultClientCA []byte
-
 // adminVersion is used to bust browser caches for embedded static files.
 // It is set once at process startup so a new deployment forces clients to
 // re-fetch app.js / style.css / i18n.js.
@@ -912,18 +909,8 @@ func (s *AdminServer) Start() error {
 				}
 			}
 		}
-		if !clientCAConfigured && len(defaultClientCA) > 0 {
-			caCertPool := x509.NewCertPool()
-			if !caCertPool.AppendCertsFromPEM(defaultClientCA) {
-				return fmt.Errorf("admin parse embedded CA fail")
-			}
-			s.tlsConfig.ClientCAs = caCertPool
-			s.tlsConfig.ClientAuth = tls.VerifyClientCertIfGiven
-			if s.config.AuthEnabled {
-				util.LogModuleInfo("admin", "authentication enabled (mTLS or password) with embedded CA")
-			} else {
-				util.LogModuleInfo("admin", "authentication disabled for the OS listener with embedded CA; the built-in direct console still requires authentication")
-			}
+		if !clientCAConfigured && s.config.AuthEnabled {
+			util.LogModuleWarn("admin", "no ClientCA configured; client-certificate auth disabled on the OS listener (password/session still available)")
 		}
 
 		s.server.TLSConfig = s.tlsConfig
@@ -946,16 +933,6 @@ func (s *AdminServer) Start() error {
 				s.tlsConfig = &tls.Config{
 					Certificates: []tls.Certificate{tlsCert},
 					MinVersion:   tls.VersionTLS12,
-				}
-
-				// Configure mTLS with embedded CA certificate (same as configured cert path)
-				if len(defaultClientCA) > 0 {
-					caCertPool := x509.NewCertPool()
-					if caCertPool.AppendCertsFromPEM(defaultClientCA) {
-						s.tlsConfig.ClientCAs = caCertPool
-						s.tlsConfig.ClientAuth = tls.VerifyClientCertIfGiven
-						util.LogModuleInfo("admin", "auto-generated cert with mTLS (embedded CA)")
-					}
 				}
 
 				s.server.TLSConfig = s.tlsConfig

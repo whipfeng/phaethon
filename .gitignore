@@ -92,3 +92,20 @@ scripts/signing.key
 /tools/client-all.crt
 *.csr
 *.srl
+
+# CA/trust material (never commit; distributed via identity bundles).
+# This also blocks the legacy admin console CA cert: the admin now derives its
+# client CA from identity/ca.crt and no longer embeds a CA in the binary.
+ca.key
+ca.crt
+*.crt
+*.pem
+node.key
+node.crt
+client-all.crt
+client.crt
+admin.pub
+roster.json
+policy.json
+registry.json
+ops.json

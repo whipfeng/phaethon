@@ -206,6 +206,30 @@ func swapBinary(exe, newPath, backupPath string) error {
 	return nil
 }
 
+// installError records whether a failed swap left the stable executable path
+// untouched. Rollback must not restore a backup in that case: after
+// prepareBackup rotated .old away, the only remaining backup may be an older
+// generation (a real Windows incident restored v78 over a running v79), so
+// "restoring" it silently downgrades the node.
+type installError struct {
+	err             error
+	stableUnchanged bool
+}
+
+func (e *installError) Error() string { return e.err.Error() }
+func (e *installError) Unwrap() error { return e.err }
+
+// rollbackNeedsRestore reports whether a failed swap left the stable path in an
+// unknown/replaced state. A nil reason (handoff/readiness failure after a
+// successful swap) always needs the backup.
+func rollbackNeedsRestore(reason error) bool {
+	var ie *installError
+	if errors.As(reason, &ie) {
+		return !ie.stableUnchanged
+	}
+	return true
+}
+
 // restoreBackup puts a backup back at the stable path. The backup actually
 // used by the swap is tried first: on Windows it may be .old.last when .old is
 // the watchdog's own mapped image. A bad binary that is currently in place is
@@ -438,12 +462,20 @@ func failUpgradeBeforeSwap(current string, req *upgrade.Request, err error) {
 func rollbackUpgrade(exe string, fallback *childProcess, fromVersion string, req *upgrade.Request, backupPath string, reason error) (*childProcess, int) {
 	util.LogModuleError("main", "watchdog: upgrade to %s failed, rolling back to %s: %v", req.Version, fromVersion, reason)
 	upgradeLog("rollback begin: target=%s from=%s reason=%v", req.Version, fromVersion, reason)
-	restoreErr := restoreBackup(exe, backupPath)
-	if restoreErr != nil {
-		util.LogModuleError("main", "watchdog: rollback restore failed: %v", restoreErr)
-		upgradeLog("rollback restore failed: %v", restoreErr)
+	var restoreErr error
+	if rollbackNeedsRestore(reason) {
+		restoreErr = restoreBackup(exe, backupPath)
+		if restoreErr != nil {
+			util.LogModuleError("main", "watchdog: rollback restore failed: %v", restoreErr)
+			upgradeLog("rollback restore failed: %v", restoreErr)
+		} else {
+			upgradeLog("rollback restored backup=%s", backupPath)
+		}
 	} else {
-		upgradeLog("rollback restored backup=%s", backupPath)
+		// The failed swap never touched the stable path; it still holds the
+		// binary that was running as fromVersion. Restoring here would install
+		// a stale generation.
+		upgradeLog("rollback: stable executable untouched, keeping current binary")
 	}
 	_ = upgrade.ClearRequest()
 	_ = upgrade.ClearMarker()

@@ -26,7 +26,7 @@ func setupCA(t *testing.T) string {
 func TestIssueProducesLoadableIdentity(t *testing.T) {
 	caDir := setupCA(t)
 	out := filepath.Join(t.TempDir(), "identity")
-	if err := cmdIssue(caDir, "vm", out, false, nil); err != nil {
+	if err := cmdIssue(caDir, "vm", out, false, nil, ""); err != nil {
 		t.Fatalf("issue: %v", err)
 	}
 	certPEM, err := os.ReadFile(filepath.Join(out, "node.crt"))
@@ -66,13 +66,13 @@ func TestIssueProducesLoadableIdentity(t *testing.T) {
 func TestIssueDuplicateRejected(t *testing.T) {
 	caDir := setupCA(t)
 	out := t.TempDir()
-	if err := cmdIssue(caDir, "qg", out, false, nil); err != nil {
+	if err := cmdIssue(caDir, "qg", out, false, nil, ""); err != nil {
 		t.Fatalf("issue 1: %v", err)
 	}
-	if err := cmdIssue(caDir, "qg", out, false, nil); err == nil {
+	if err := cmdIssue(caDir, "qg", out, false, nil, ""); err == nil {
 		t.Fatal("duplicate issue without renew must fail")
 	}
-	if err := cmdIssue(caDir, "qg", out, true, nil); err != nil {
+	if err := cmdIssue(caDir, "qg", out, true, nil, ""); err != nil {
 		t.Fatalf("renew issue: %v", err)
 	}
 	reg, err := loadRegistry(caDir)
@@ -117,11 +117,11 @@ func TestNamespaceValidation(t *testing.T) {
 func TestRosterCmdProducesVerifiableRoster(t *testing.T) {
 	caDir := setupCA(t)
 	out := t.TempDir()
-	if err := cmdIssue(caDir, "vm", out, false, nil); err != nil {
+	if err := cmdIssue(caDir, "vm", out, false, nil, ""); err != nil {
 		t.Fatalf("issue: %v", err)
 	}
 	rosterFile := filepath.Join(t.TempDir(), "roster.json")
-	if err := cmdRoster(caDir, 42, rosterFile); err != nil {
+	if err := cmdRoster(caDir, 42, rosterFile, ""); err != nil {
 		t.Fatalf("roster: %v", err)
 	}
 	data, err := os.ReadFile(rosterFile)
@@ -149,7 +149,7 @@ func TestRosterCmdProducesVerifiableRoster(t *testing.T) {
 	}
 
 	// 空清单拒绝签发。
-	if err := cmdRoster(filepath.Join(t.TempDir(), "empty"), 1, ""); err == nil {
+	if err := cmdRoster(filepath.Join(t.TempDir(), "empty"), 1, "", ""); err == nil {
 		t.Fatal("empty registry roster must fail")
 	}
 }
@@ -168,11 +168,11 @@ func TestSplitSANs(t *testing.T) {
 // retire 前必须继续出现在 roster 里（多指纹灰度），retire 后收窄为单指纹。
 func TestRenewWithSANKeepsRetiringUntilRetire(t *testing.T) {
 	caDir := setupCA(t)
-	if err := cmdIssue(caDir, "ylaio", filepath.Join(t.TempDir(), "id1"), false, nil); err != nil {
+	if err := cmdIssue(caDir, "ylaio", filepath.Join(t.TempDir(), "id1"), false, nil, ""); err != nil {
 		t.Fatalf("issue old: %v", err)
 	}
 	out2 := filepath.Join(t.TempDir(), "id2")
-	if err := cmdIssue(caDir, "ylaio", out2, true, []string{"api.example.com", "100.64.0.9"}); err != nil {
+	if err := cmdIssue(caDir, "ylaio", out2, true, []string{"api.example.com", "100.64.0.9"}, ""); err != nil {
 		t.Fatalf("issue new: %v", err)
 	}
 
@@ -191,7 +191,7 @@ func TestRenewWithSANKeepsRetiringUntilRetire(t *testing.T) {
 	}
 
 	rosterFile := filepath.Join(t.TempDir(), "roster.json")
-	if err := cmdRoster(caDir, 100, rosterFile); err != nil {
+	if err := cmdRoster(caDir, 100, rosterFile, ""); err != nil {
 		t.Fatalf("roster before retire: %v", err)
 	}
 	data, _ := os.ReadFile(rosterFile)
@@ -206,7 +206,7 @@ func TestRenewWithSANKeepsRetiringUntilRetire(t *testing.T) {
 	if err := cmdRetire(caDir, "ylaio"); err != nil {
 		t.Fatalf("retire: %v", err)
 	}
-	if err := cmdRoster(caDir, 101, rosterFile); err != nil {
+	if err := cmdRoster(caDir, 101, rosterFile, ""); err != nil {
 		t.Fatalf("roster after retire: %v", err)
 	}
 	data, _ = os.ReadFile(rosterFile)
@@ -224,7 +224,7 @@ func TestRenewWithSANKeepsRetiringUntilRetire(t *testing.T) {
 func TestOpsEntryInRoster(t *testing.T) {
 	caDir := setupCA(t)
 	out := t.TempDir()
-	if err := cmdIssue(caDir, "clientop", out, false, nil); err != nil {
+	if err := cmdIssue(caDir, "clientop", out, false, nil, ""); err != nil {
 		t.Fatalf("issue ops cert: %v", err)
 	}
 	certPath := filepath.Join(out, "node.crt")
@@ -232,7 +232,7 @@ func TestOpsEntryInRoster(t *testing.T) {
 		t.Fatalf("ops: %v", err)
 	}
 	rosterFile := filepath.Join(t.TempDir(), "roster.json")
-	if err := cmdRoster(caDir, 55, rosterFile); err != nil {
+	if err := cmdRoster(caDir, 55, rosterFile, ""); err != nil {
 		t.Fatalf("roster: %v", err)
 	}
 	data, err := os.ReadFile(rosterFile)
@@ -272,7 +272,7 @@ func TestOpsEntryInRoster(t *testing.T) {
 func TestRevokeAllowsReissue(t *testing.T) {
 	caDir := setupCA(t)
 	out := t.TempDir()
-	if err := cmdIssue(caDir, "gg", out, false, nil); err != nil {
+	if err := cmdIssue(caDir, "gg", out, false, nil, ""); err != nil {
 		t.Fatalf("issue: %v", err)
 	}
 	if err := cmdRevoke(caDir, "gg"); err != nil {
@@ -283,7 +283,7 @@ func TestRevokeAllowsReissue(t *testing.T) {
 		t.Fatal("revoke without active cert must fail")
 	}
 	// 吊销后允许重新签发（身份恢复 = 新密钥重签）。
-	if err := cmdIssue(caDir, "gg", out, false, nil); err != nil {
+	if err := cmdIssue(caDir, "gg", out, false, nil, ""); err != nil {
 		t.Fatalf("reissue after revoke: %v", err)
 	}
 	reg, err := loadRegistry(caDir)
@@ -298,5 +298,68 @@ func TestRevokeAllowsReissue(t *testing.T) {
 	}
 	if active != 1 {
 		t.Fatalf("active entries for gg = %d, want 1", active)
+	}
+}
+
+// TestIntermediateRoles：leaf 由 node-issuing 中间签发（node.crt 带中间链），
+// roster 由 message-signing 中间签发；角色互用必须被拒绝。
+func TestIntermediateRoles(t *testing.T) {
+	caDir := setupCA(t)
+	if err := cmdIntermediateCreate(caDir, roleNodeIssuing); err != nil {
+		t.Fatalf("create node-issuing: %v", err)
+	}
+	if err := cmdIntermediateCreate(caDir, roleMessageSigning); err != nil {
+		t.Fatalf("create message-signing: %v", err)
+	}
+	if err := cmdIntermediateCreate(caDir, roleMessageSigning); err == nil {
+		t.Fatal("duplicate intermediate create must fail")
+	}
+
+	out := filepath.Join(t.TempDir(), "identity")
+	if err := cmdIssue(caDir, "vm", out, false, nil, roleNodeIssuing); err != nil {
+		t.Fatalf("issue via node-issuing: %v", err)
+	}
+	certPEM, _ := os.ReadFile(filepath.Join(out, "node.crt"))
+	keyPEM, _ := os.ReadFile(filepath.Join(out, "node.key"))
+	caPEM, _ := os.ReadFile(filepath.Join(out, "ca.crt"))
+	id, err := identity.Parse(certPEM, keyPEM, caPEM)
+	if err != nil {
+		t.Fatalf("parse intermediate-signed identity: %v", err)
+	}
+	if id.NodeID != "vm" {
+		t.Fatalf("NodeID=%q want vm", id.NodeID)
+	}
+
+	rosterFile := filepath.Join(t.TempDir(), "roster.json")
+	if err := cmdRoster(caDir, 7, rosterFile, roleMessageSigning); err != nil {
+		t.Fatalf("roster via message-signing: %v", err)
+	}
+	data, _ := os.ReadFile(rosterFile)
+	var roster identity.RosterLSA
+	if err := json.Unmarshal(data, &roster); err != nil {
+		t.Fatal(err)
+	}
+	msgPEM, err := os.ReadFile(filepath.Join(caDir, roleMessageSigning, roleMessageSigning+".crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgCert, err := identity.CACertFromPEM(msgPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := identity.VerifyRoster(&roster, msgCert); err != nil {
+		t.Fatalf("verify message-signed roster: %v", err)
+	}
+	issuingPEM, _ := os.ReadFile(filepath.Join(caDir, roleNodeIssuing, roleNodeIssuing+".crt"))
+	issuingCert, _ := identity.CACertFromPEM(issuingPEM)
+	if err := identity.VerifyRoster(&roster, issuingCert); err == nil {
+		t.Fatal("node-issuing CA verified roster")
+	}
+
+	if err := cmdIssue(caDir, "qg", filepath.Join(t.TempDir(), "id"), false, nil, roleMessageSigning); err == nil {
+		t.Fatal("message-signing CA issued a leaf")
+	}
+	if err := cmdRoster(caDir, 8, filepath.Join(t.TempDir(), "roster.json"), roleNodeIssuing); err == nil {
+		t.Fatal("node-issuing CA signed a roster")
 	}
 }

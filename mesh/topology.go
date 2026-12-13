@@ -468,7 +468,7 @@ func (t *Topology) loadPersistedRosterLocked() {
 	if id == nil {
 		return
 	}
-	caCert, err := identity.CACertFromPEM(id.CACertPEM)
+	caCerts, err := identity.CACertsFromPEM(id.CACertPEM)
 	if err != nil {
 		return
 	}
@@ -477,13 +477,13 @@ func (t *Topology) loadPersistedRosterLocked() {
 		if raw, err := db.GetMeshRoster(); err == nil && len(raw) > 0 {
 			var r RosterLSA
 			if json.Unmarshal(raw, &r) == nil && r.Epoch > 0 &&
-				identity.VerifyRoster(&r, caCert) == nil && len(r.Entries) > 0 {
+				identity.VerifyRoster(&r, caCerts...) == nil && len(r.Entries) > 0 {
 				best = &r
 			}
 		}
 	}
 	if id.Dir != "" {
-		if r, err := identity.LoadRosterFile(id.Dir, caCert); err == nil {
+		if r, err := identity.LoadRosterFile(id.Dir, caCerts...); err == nil {
 			if best == nil || r.Epoch > best.Epoch {
 				best = r
 			}
@@ -513,11 +513,11 @@ func (t *Topology) loadPersistedPolicyLocked() {
 	if id == nil {
 		return
 	}
-	caCert, err := identity.CACertFromPEM(id.CACertPEM)
+	caCerts, err := identity.CACertsFromPEM(id.CACertPEM)
 	if err != nil {
 		return
 	}
-	best := loadBestPolicy(id, caCert)
+	best := loadBestPolicy(id, caCerts)
 	if best == nil {
 		return
 	}

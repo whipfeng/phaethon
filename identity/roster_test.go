@@ -100,6 +100,34 @@ func TestRosterVerifyRejectsTamper(t *testing.T) {
 	}
 }
 
+// TestVerifyRosterMultipleCAs：ca.crt 同时包含新旧 CA 时，任一 CA 签发的
+// roster 都应通过验签；只保留旧 CA 时新 CA 签的名单仍必须被拒。
+func TestVerifyRosterMultipleCAs(t *testing.T) {
+	_, der1 := genCA(t)
+	key2, der2 := genCA(t)
+	ca1, err := x509.ParseCertificate(der1)
+	if err != nil {
+		t.Fatalf("parse ca1: %v", err)
+	}
+	ca2, err := x509.ParseCertificate(der2)
+	if err != nil {
+		t.Fatalf("parse ca2: %v", err)
+	}
+	r := RosterLSA{Epoch: 7, Entries: []RosterEntry{{NodeID: "nodeX", Fingerprint: "aa"}}}
+	if err := SignRoster(key2, &r); err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	if err := VerifyRoster(&r, ca1, ca2); err != nil {
+		t.Fatalf("multi-CA verify: %v", err)
+	}
+	if err := VerifyRoster(&r, ca2); err != nil {
+		t.Fatalf("new CA alone: %v", err)
+	}
+	if err := VerifyRoster(&r, ca1); err == nil {
+		t.Fatal("old CA alone must reject a new-CA-signed roster")
+	}
+}
+
 // TestCanonicalRosterBytesStable：规范字节确定性（排序 + epoch BE 编码）。
 func TestCanonicalRosterBytesStable(t *testing.T) {
 	a := RosterLSA{Epoch: 9, Entries: []RosterEntry{{NodeID: "b", Fingerprint: "2"}, {NodeID: "a", Fingerprint: "1"}}}

@@ -63,13 +63,13 @@ func main() {
 	if id.NodeID != *node {
 		fatalf("identity CN=%s 与 --node=%s 不一致", id.NodeID, *node)
 	}
-	caCert, err := identity.CACertFromPEM(id.CACertPEM)
+	caCerts, err := identity.CACertsFromPEM(id.CACertPEM)
 	if err != nil {
 		fatalf("解析 CA: %v", err)
 	}
 	fp := fmt.Sprintf("%x", sha256.Sum256(id.Certificate.Certificate[0]))
 
-	roster, err := loadRoster(*rosterPath, caCert)
+	roster, err := loadRoster(*rosterPath, caCerts)
 	if err != nil {
 		fatalf("roster: %v", err)
 	}
@@ -87,7 +87,7 @@ func main() {
 		fatalf("roster 不包含新节点 %s（先签发并发布新 epoch roster）", *node)
 	}
 
-	policy, err := loadPolicy(*policyPath, caCert)
+	policy, err := loadPolicy(*policyPath, caCerts)
 	if err != nil {
 		fatalf("policy: %v", err)
 	}
@@ -205,7 +205,7 @@ func loadBootstrapSubscriptions(specPath string, urls []string) ([]*config.Subsc
 	return config.ParseBootstrapSubscriptions(raw)
 }
 
-func loadRoster(path string, caCert *x509.Certificate) (*identity.RosterLSA, error) {
+func loadRoster(path string, caCerts []*x509.Certificate) (*identity.RosterLSA, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -214,13 +214,13 @@ func loadRoster(path string, caCert *x509.Certificate) (*identity.RosterLSA, err
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return nil, err
 	}
-	if err := identity.VerifyRoster(&r, caCert); err != nil {
+	if err := identity.VerifyRoster(&r, caCerts...); err != nil {
 		return nil, err
 	}
 	return &r, nil
 }
 
-func loadPolicy(path string, caCert *x509.Certificate) (*identity.PolicyLSA, error) {
+func loadPolicy(path string, caCerts []*x509.Certificate) (*identity.PolicyLSA, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -229,7 +229,7 @@ func loadPolicy(path string, caCert *x509.Certificate) (*identity.PolicyLSA, err
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, err
 	}
-	if err := identity.VerifyPolicy(&p, caCert); err != nil {
+	if err := identity.VerifyPolicy(&p, caCerts...); err != nil {
 		return nil, err
 	}
 	if err := identity.NormalizePolicy(&p); err != nil {

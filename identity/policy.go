@@ -238,23 +238,34 @@ func SignPolicy(caKey crypto.PrivateKey, p *PolicyLSA) error {
 	return nil
 }
 
-// VerifyPolicy 校验策略签名：CA 证书公钥下的 ECDSA-SHA256。
-func VerifyPolicy(p *PolicyLSA, caCert *x509.Certificate) error {
+// VerifyPolicy 校验策略签名：只要 ca.crt 里任一 CA 证书的公钥能验证通过
+// 即接受（与 roster 的多 CA 轮换语义一致）。
+func VerifyPolicy(p *PolicyLSA, caCerts ...*x509.Certificate) error {
 	if p == nil || len(p.CAsig) == 0 {
 		return fmt.Errorf("%w: missing signature", ErrPolicySig)
 	}
-	if caCert == nil {
+	if len(caCerts) == 0 {
 		return fmt.Errorf("%w: missing CA cert", ErrPolicyCA)
 	}
-	pub, ok := caCert.PublicKey.(*ecdsa.PublicKey)
-	if !ok {
-		return fmt.Errorf("%w: CA cert key %T 非 ECDSA", ErrPolicyCA, caCert.PublicKey)
-	}
 	digest := sha256.Sum256(CanonicalPolicyBytes(p))
-	if !ecdsa.VerifyASN1(pub, digest[:], p.CAsig) {
-		return fmt.Errorf("%w: ECDSA verify failed", ErrPolicySig)
+	ecdsaCAs := 0
+	for _, caCert := range caCerts {
+		if caCert == nil {
+			continue
+		}
+		pub, ok := caCert.PublicKey.(*ecdsa.PublicKey)
+		if !ok {
+			continue
+		}
+		ecdsaCAs++
+		if ecdsa.VerifyASN1(pub, digest[:], p.CAsig) {
+			return nil
+		}
 	}
-	return nil
+	if ecdsaCAs == 0 {
+		return fmt.Errorf("%w: no ECDSA CA cert", ErrPolicyCA)
+	}
+	return fmt.Errorf("%w: ECDSA verify failed against %d CA(s)", ErrPolicySig, ecdsaCAs)
 }
 
 // EntryFor 返回 nodeID 的授权条目（大小写不敏感，与 roster 一致）；不存在返回 nil。

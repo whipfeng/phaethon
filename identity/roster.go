@@ -77,34 +77,67 @@ func SignRoster(caKey crypto.PrivateKey, r *RosterLSA) error {
 	return nil
 }
 
-// VerifyRoster 校验名单签名：CA 证书（identity ca.crt 信任锚）公钥下的
-// ECDSA-SHA256。
-func VerifyRoster(r *RosterLSA, caCert *x509.Certificate) error {
+// VerifyRoster 校验名单签名：只要 ca.crt 里任一 CA 证书的公钥能验证通过
+// 即接受。多 CA 并存用于 CA 轮换的灰度期（新旧 CA 签发的名单都能验）。
+func VerifyRoster(r *RosterLSA, caCerts ...*x509.Certificate) error {
 	if r == nil || len(r.CAsig) == 0 {
 		return fmt.Errorf("%w: missing signature", ErrRosterSig)
 	}
-	pub, ok := caCert.PublicKey.(*ecdsa.PublicKey)
-	if !ok {
-		return fmt.Errorf("%w: CA cert key %T 非 ECDSA", ErrRosterCA, caCert.PublicKey)
+	if len(caCerts) == 0 {
+		return fmt.Errorf("%w: missing CA cert", ErrRosterCA)
 	}
 	digest := sha256.Sum256(CanonicalRosterBytes(r))
-	if !ecdsa.VerifyASN1(pub, digest[:], r.CAsig) {
-		return fmt.Errorf("%w: ECDSA verify failed", ErrRosterSig)
+	ecdsaCAs := 0
+	for _, caCert := range caCerts {
+		if caCert == nil {
+			continue
+		}
+		pub, ok := caCert.PublicKey.(*ecdsa.PublicKey)
+		if !ok {
+			continue
+		}
+		ecdsaCAs++
+		if ecdsa.VerifyASN1(pub, digest[:], r.CAsig) {
+			return nil
+		}
 	}
-	return nil
+	if ecdsaCAs == 0 {
+		return fmt.Errorf("%w: no ECDSA CA cert", ErrRosterCA)
+	}
+	return fmt.Errorf("%w: ECDSA verify failed against %d CA(s)", ErrRosterSig, ecdsaCAs)
 }
 
 // CACertFromPEM 取 PEM 中首个证书（ca.crt 信任锚）。
 func CACertFromPEM(pemBytes []byte) (*x509.Certificate, error) {
+	certs, err := CACertsFromPEM(pemBytes)
+	if err != nil {
+		return nil, err
+	}
+	return certs[0], nil
+}
+
+// CACertsFromPEM 解析 PEM 中所有证书。CA 轮换期间 ca.crt 可同时包含新旧
+// 两张 CA，roster/policy 验签与证书链都按集合处理。
+func CACertsFromPEM(pemBytes []byte) ([]*x509.Certificate, error) {
+	var out []*x509.Certificate
 	rest := pemBytes
 	for {
 		block, r := pem.Decode(rest)
 		if block == nil {
-			return nil, errors.New("identity: no certificate in CA PEM")
-		}
-		if block.Type == "CERTIFICATE" {
-			return x509.ParseCertificate(block.Bytes)
+			break
 		}
 		rest = r
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, cert)
 	}
+	if len(out) == 0 {
+		return nil, errors.New("identity: no certificate in CA PEM")
+	}
+	return out, nil
 }

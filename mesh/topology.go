@@ -468,8 +468,8 @@ func (t *Topology) loadPersistedRosterLocked() {
 	if id == nil {
 		return
 	}
-	caCerts, err := identity.CACertsFromPEM(id.CACertPEM)
-	if err != nil {
+	caCerts := id.MessageTrustCAs()
+	if len(caCerts) == 0 {
 		return
 	}
 	var best *RosterLSA
@@ -513,8 +513,8 @@ func (t *Topology) loadPersistedPolicyLocked() {
 	if id == nil {
 		return
 	}
-	caCerts, err := identity.CACertsFromPEM(id.CACertPEM)
-	if err != nil {
+	caCerts := id.MessageTrustCAs()
+	if len(caCerts) == 0 {
 		return
 	}
 	best := loadBestPolicy(id, caCerts)

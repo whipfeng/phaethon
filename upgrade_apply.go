@@ -93,7 +93,7 @@ func scanPkgDir(version, dir string) (string, *signing.PkgContents, error) {
 			continue
 		}
 		pkgPath := filepath.Join(dir, entry.Name())
-		contents, err := signing.VerifyPkg(pkgPath, signing.PublicKey)
+		contents, err := signing.VerifyPkgWithKeys(pkgPath, signing.PublicKeys)
 		if err != nil {
 			util.LogModuleDebug("main", "watchdog: skip pkg %s: %v", entry.Name(), err)
 			continue
@@ -119,7 +119,7 @@ func scanPkgEntries(version, dir string) (string, *signing.PkgContents, error) {
 			continue
 		}
 		pkgPath := filepath.Join(dir, entry.Name())
-		contents, err := signing.VerifyPkg(pkgPath, signing.PublicKey)
+		contents, err := signing.VerifyPkgWithKeys(pkgPath, signing.PublicKeys)
 		if err != nil {
 			util.LogModuleDebug("main", "watchdog: skip pkg %s: %v", entry.Name(), err)
 			continue

@@ -63,9 +63,9 @@ func main() {
 	if id.NodeID != *node {
 		fatalf("identity CN=%s 与 --node=%s 不一致", id.NodeID, *node)
 	}
-	caCerts, err := identity.CACertsFromPEM(id.CACertPEM)
-	if err != nil {
-		fatalf("解析 CA: %v", err)
+	caCerts := id.MessageTrustCAs()
+	if len(caCerts) == 0 {
+		fatalf("identity 无 roster/policy 验签 CA")
 	}
 	fp := fmt.Sprintf("%x", sha256.Sum256(id.Certificate.Certificate[0]))
 
@@ -117,6 +117,9 @@ func main() {
 	}
 	if len(bootstrapSubs) > 0 {
 		files["identity/"+config.BootstrapSubscriptionsFilename] = mustJSON(bootstrapSubs)
+	}
+	if raw, rerr := os.ReadFile(filepath.Join(*identityDir, "roster-ca.crt")); rerr == nil {
+		files["identity/roster-ca.crt"] = raw
 	}
 	names := make([]string, 0, len(files))
 	for name := range files {

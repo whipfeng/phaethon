@@ -154,6 +154,64 @@ func TestRootCAsIncludesAllMeshCAs(t *testing.T) {
 	}
 }
 
+// TestLoadRosterCASeparatesMessageTrust：roster-ca.crt 存在时，证书链仍信任
+// ca.crt 里的新旧 CA，但 roster/policy 验签只信 roster-ca.crt 的 CA。
+func TestLoadRosterCASeparatesMessageTrust(t *testing.T) {
+	key1, der1 := genCA(t)
+	key2, der2 := genCA(t)
+	certPEM, keyPEM := issueNode(t, key1, der1, "vm", time.Now().Add(-time.Minute), time.Now().Add(time.Hour))
+	dir := writeIdentity(t, certPEM, keyPEM, append(pemCA(der1), pemCA(der2)...))
+	if err := os.WriteFile(filepath.Join(dir, "roster-ca.crt"), pemCA(der2), 0600); err != nil {
+		t.Fatalf("write roster-ca.crt: %v", err)
+	}
+	id, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(id.CACertificates) != 2 {
+		t.Fatalf("chain CAs = %d, want 2", len(id.CACertificates))
+	}
+	msgCAs := id.MessageTrustCAs()
+	if len(msgCAs) != 1 {
+		t.Fatalf("message CAs = %d, want 1", len(msgCAs))
+	}
+	ca2, err := x509.ParseCertificate(der2)
+	if err != nil {
+		t.Fatalf("parse ca2: %v", err)
+	}
+	if !msgCAs[0].Equal(ca2) {
+		t.Fatal("message CA must be the new CA from roster-ca.crt")
+	}
+
+	// 旧 CA 签的 roster 在消息信任集合下必须被拒。
+	oldRoster := RosterLSA{Epoch: 1, Entries: []RosterEntry{{NodeID: "vm", Fingerprint: "aa"}}}
+	if err := SignRoster(key1, &oldRoster); err != nil {
+		t.Fatalf("sign old roster: %v", err)
+	}
+	if err := VerifyRoster(&oldRoster, msgCAs...); err == nil {
+		t.Fatal("old-CA-signed roster must be rejected by message trust")
+	}
+	// 新 CA 签的 roster 通过。
+	newRoster := RosterLSA{Epoch: 2, Entries: []RosterEntry{{NodeID: "vm", Fingerprint: "bb"}}}
+	if err := SignRoster(key2, &newRoster); err != nil {
+		t.Fatalf("sign new roster: %v", err)
+	}
+	if err := VerifyRoster(&newRoster, msgCAs...); err != nil {
+		t.Fatalf("new-CA-signed roster: %v", err)
+	}
+
+	// 证书链仍然信任旧 CA + 新 CA。
+	otherPEM, _ := issueNode(t, key2, der2, "other", time.Now().Add(-time.Minute), time.Now().Add(time.Hour))
+	block, _ := pem.Decode(otherPEM)
+	other, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("parse other cert: %v", err)
+	}
+	if _, err := other.Verify(x509.VerifyOptions{Roots: id.CACertPool}); err != nil {
+		t.Fatalf("chain pool must trust both CAs: %v", err)
+	}
+}
+
 func TestLoadMissingFiles(t *testing.T) {
 	caKey, caDER := genCA(t)
 	certPEM, keyPEM := issueNode(t, caKey, caDER, "vm", time.Now().Add(-time.Minute), time.Now().Add(time.Hour))

@@ -3,6 +3,7 @@ package signing
 import (
 	"archive/zip"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -59,6 +60,32 @@ func writeRawPkg(t *testing.T, path string, binary []byte, meta PackageMeta, sig
 	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestVerifyPkgWithKeysRotation：签名用旧 key、验签信任集含旧+新 key 时通过；
+// 只信任新 key 时必须拒绝。
+func TestVerifyPkgWithKeysRotation(t *testing.T) {
+	pubOld, privOld := GenerateTestKeyPair()
+	pubNext, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("gen next key: %v", err)
+	}
+	binary := []byte("binary-bytes")
+	meta := PackageMeta{Version: "v-test", Platform: "linux", Arch: "amd64"}
+	sig := signMeta(t, binary, meta, privOld)
+	pkgPath := filepath.Join(t.TempDir(), "rotate.pkg")
+	if err := CreatePkg(pkgPath, binary, meta, sig); err != nil {
+		t.Fatalf("CreatePkg: %v", err)
+	}
+	if _, err := VerifyPkgWithKeys(pkgPath, []ed25519.PublicKey{pubNext, pubOld}); err != nil {
+		t.Fatalf("rotation key set: %v", err)
+	}
+	if _, err := VerifyPkgWithKeys(pkgPath, []ed25519.PublicKey{pubNext}); err == nil {
+		t.Fatal("must reject when only the next key is trusted")
+	}
+	if _, err := VerifyPkgMetaWithKeys(pkgPath, []ed25519.PublicKey{pubOld}); err != nil {
+		t.Fatalf("meta verify with old key: %v", err)
 	}
 }
 

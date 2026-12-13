@@ -34,10 +34,11 @@ var nodeIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // Identity 一次加载的节点身份：证书链、私钥、信任锚，以及由 CN 得到的 nodeID。
 type Identity struct {
-	NodeID    string
-	CertPEM   []byte
-	KeyPEM    []byte
-	CACertPEM []byte
+	NodeID       string
+	CertPEM      []byte
+	KeyPEM       []byte
+	CACertPEM    []byte
+	MessageCAPEM []byte // roster/policy 验签专用 CA（identity/roster-ca.crt，可选）
 	// Dir 是加载时的 identity/ 目录；用于同目录下的 roster.json/policy.json
 	// 引导文件（首启且 DB 为空时 fail-closed 入网所需）。Parse 构造时为空。
 	Dir string
@@ -48,7 +49,21 @@ type Identity struct {
 	CACertPool     *x509.CertPool
 	CACertificate  *x509.Certificate
 	CACertificates []*x509.Certificate
+	MessageCAs     []*x509.Certificate
 	Leaf           *x509.Certificate
+}
+
+// MessageTrustCAs returns the CA set used to verify roster/policy signatures.
+// It comes from roster-ca.crt when deployed; otherwise it falls back to the
+// certificate-chain CA set (legacy behavior).
+func (i *Identity) MessageTrustCAs() []*x509.Certificate {
+	if i == nil {
+		return nil
+	}
+	if len(i.MessageCAs) > 0 {
+		return i.MessageCAs
+	}
+	return i.CACertificates
 }
 
 // RootCAs returns the system roots merged with the mesh CA. Carrier TLS uses
@@ -110,6 +125,17 @@ func Load(dir string) (*Identity, error) {
 		return nil, err
 	}
 	id.Dir = dir
+	// 可选的 roster/policy 专用 CA：存在时消息验签只用它，证书链仍用 ca.crt。
+	if raw, err := os.ReadFile(filepath.Join(dir, "roster-ca.crt")); err == nil {
+		certs, perr := CACertsFromPEM(raw)
+		if perr != nil {
+			return nil, fmt.Errorf("%w: roster-ca.crt: %v", ErrInvalid, perr)
+		}
+		id.MessageCAPEM = raw
+		id.MessageCAs = certs
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("%w: read roster-ca.crt: %v", ErrInvalid, err)
+	}
 	return id, nil
 }
 
@@ -159,6 +185,8 @@ func Parse(certPEM, keyPEM, caPEM []byte) (*Identity, error) {
 		CACertPool:     caPool,
 		CACertificate:  caCerts[0],
 		CACertificates: caCerts,
+		MessageCAPEM:   caPEM,
+		MessageCAs:     caCerts,
 		Leaf:           leaf,
 	}, nil
 }

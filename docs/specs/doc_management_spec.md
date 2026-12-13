@@ -149,9 +149,11 @@ src/ (生产代码)
 
 1. 首次克隆后**必须**安装 hook：`git config core.hooksPath .githooks`；如果本机已有其他 `core.hooksPath`（例如 CLI 注入的 hook），必须把敏感扫描合并进现有 hook 或改用等效门禁，**不得直接跳过**；
 2. `pre-commit` 自动扫描暂存区新增行，命中即拒绝提交（`scripts/sensitive-scan.py --staged`）；
-3. 手动全量审计：`python3 scripts/sensitive-scan.py --tree`；
-4. 全历史与提交信息审计：`python3 scripts/sensitive-scan.py --history`、`python3 scripts/sensitive-scan.py --messages`；
-5. 新增环境特征值（如新节点网段）时，用 `python3 scripts/sensitive-scan.py --add-prefix16 1.2` / `--add-ip 1.2.3.4` / `--add-literal <值>` 写入特征表。特征表只保存 SHA-256，明文不入库。
+3. `pre-push` 对被推送的每个提交做同样的路径 + 内容扫描（`scripts/sensitive-scan.py --commit <sha>`），命中即拒绝推送；
+4. 手动全量审计：`python3 scripts/sensitive-scan.py --tree`（脚本内部已强制 UTF-8，中文控制台可直接运行）；
+5. 全历史与提交信息审计：`python3 scripts/sensitive-scan.py --history`、`python3 scripts/sensitive-scan.py --messages`；
+6. 新增环境特征值（如新节点网段）时，用 `python3 scripts/sensitive-scan.py --add-prefix16 1.2` / `--add-ip 1.2.3.4` / `--add-literal <值>` 写入特征表。特征表只保存 SHA-256，明文不入库；
+7. 服务端硬门禁（master ruleset + required check + GitHub push protection）按 [`docs/runbooks/sensitive-material-gate.md`](../runbooks/sensitive-material-gate.md) 配置；本地 hook 只能防手滑，防不住其他机器/网页端。
 
 **历史事故处理**：敏感信息一旦进入历史，仅删除当前树无效。按「全量 bundle 备份 → `git filter-repo` 重写全部 refs 与提交信息 → 全历史扫描确认零残留 → force-push → 通知协作者重新克隆」执行。GitHub 端不可达对象可能被服务端缓存一段时间，必要时联系平台清理。
 

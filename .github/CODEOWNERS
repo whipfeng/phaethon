@@ -1,0 +1,8 @@
+# 安全门禁文件：修改需要仓库所有者评审后才能合并。
+# 仅在 master 启用 “Require review from Code Owners” 后生效；
+# 单人维护时该规则会挡住自己 PR 的合并，请按 runbook 权衡。
+
+/.github/workflows/        @whipfeng
+/.github/CODEOWNERS        @whipfeng
+/scripts/sensitive-scan.py @whipfeng
+/.githooks/                @whipfeng

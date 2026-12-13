@@ -6,7 +6,10 @@ import (
 	"crypto/aes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -184,6 +187,40 @@ func TestOpensslDecryptInterop(t *testing.T) {
 	}
 	if _, err := opensslDecrypt(ciphertext, []byte("wrong-pass")); err == nil {
 		t.Fatal("wrong passphrase accepted")
+	}
+}
+
+// TestOnboardTokenHolderIsNotTargetNode 回归：token 里的 holder（签发/入口节点）
+// 与被入网目标节点（manifest node_id）本就不同，客户端不得要求二者一致。
+func TestOnboardTokenHolderIsNotTargetNode(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/manifest.json") {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"node_id":    "testwin",
+				"ca_sha256":  strings.Repeat("a", 64),
+				"expires_at": nil,
+				"bundle": map[string]interface{}{
+					"name":   "bundle.enc",
+					"sha256": strings.Repeat("a", 64),
+					"size":   16,
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	pin := sha256.Sum256(srv.Certificate().Raw)
+	token := "pho_ylaio~" + strings.Repeat("k", 32)
+	err := performOnboard(srv.URL, token, hex.EncodeToString(pin[:]), t.TempDir(), true)
+	if err == nil {
+		t.Fatal("expected failure after manifest")
+	}
+	if strings.Contains(err.Error(), "不一致") {
+		t.Fatalf("holder/target still conflated: %v", err)
+	}
+	if !strings.Contains(err.Error(), "入网包") {
+		t.Fatalf("did not proceed past manifest: %v", err)
 	}
 }
 

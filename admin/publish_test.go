@@ -99,6 +99,68 @@ func TestHandlePublishSubRateLimit(t *testing.T) {
 	}
 }
 
+func TestParsePublishTokenHolder(t *testing.T) {
+	cases := []struct {
+		raw    string
+		holder string
+		ok     bool
+	}{
+		{"phs_legacy0123456789", "", true},
+		{"phs_ylaio~0123456789abcdef", "ylaio", true},
+		{"phs_node.a-b_1~0123456789abcdef", "node.a-b_1", true},
+		{"phs_~0123456789abcdef", "", false},
+		{"phs_bad/node~0123456789abcdef", "", false},
+		{"phs_ylaio~short", "", false},
+		{"pho_ylaio~0123456789abcdef", "", false},
+	}
+	for _, c := range cases {
+		holder, ok := parsePublishTokenHolder(c.raw)
+		if holder != c.holder || ok != c.ok {
+			t.Fatalf("%q: got (%q,%v), want (%q,%v)", c.raw, holder, ok, c.holder, c.ok)
+		}
+	}
+}
+
+func TestNewPublishSecretEmbedsHolder(t *testing.T) {
+	secret, prefix, err := newPublishSecret("ylaio")
+	if err != nil {
+		t.Fatalf("new secret: %v", err)
+	}
+	holder, ok := parsePublishTokenHolder(secret)
+	if !ok || holder != "ylaio" {
+		t.Fatalf("holder = %q ok=%v", holder, ok)
+	}
+	if !strings.HasPrefix(secret, "phs_ylaio~") {
+		t.Fatalf("secret = %q", secret)
+	}
+	if prefix == "" || !strings.HasPrefix(secret, prefix) {
+		t.Fatalf("prefix %q not a prefix of %q", prefix, secret)
+	}
+
+	legacy, _, err := newPublishSecret("")
+	if err != nil {
+		t.Fatalf("new legacy secret: %v", err)
+	}
+	if holder, ok := parsePublishTokenHolder(legacy); !ok || holder != "" {
+		t.Fatalf("legacy holder = %q ok=%v", holder, ok)
+	}
+}
+
+func TestHandlePublishSubNonHolderIsProxyOnly(t *testing.T) {
+	initPublishTestDB(t)
+	// The token exists on this node, but its holder segment names another node:
+	// an entry must never serve another holder's token locally.
+	secret := "phs_ylaio~0123456789abcdef"
+	putPublishToken(t, secret, true, nil)
+
+	s := &AdminServer{selfNodeID: "entry"}
+	rec := httptest.NewRecorder()
+	s.handlePublishSub(rec, httptest.NewRequest(http.MethodGet, "/sub/"+secret, nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("non-holder without mesh: status %d, want 404", rec.Code)
+	}
+}
+
 func TestSubscriptionNodeOptionsPatchAndClear(t *testing.T) {
 	initPublishTestDB(t)
 	if err := db.PutSubscription(&config.Subscription{Name: "s", URL: "https://example.com/sub"}); err != nil {

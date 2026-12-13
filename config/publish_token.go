@@ -36,7 +36,8 @@ type PublishEntry struct {
 type PublishToken struct {
 	ID         string         `json:"id"` // SHA-256(token) hex; set by the store
 	Name       string         `json:"name"`
-	Prefix     string         `json:"prefix"` // plaintext prefix for identification
+	Holder     string         `json:"holder,omitempty"` // node that owns the token/entries
+	Prefix     string         `json:"prefix"`           // plaintext prefix for identification
 	Enabled    bool           `json:"enabled"`
 	ExpiresAt  *time.Time     `json:"expires_at,omitempty"`
 	CreatedAt  time.Time      `json:"created_at"`

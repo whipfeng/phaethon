@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"strconv"
 	"strings"
@@ -20,17 +21,42 @@ import (
 
 const publishTokenPrefix = "phs_"
 
-func newPublishSecret() (string, string, error) {
+// newPublishSecret builds phs_<holder>~<secret>. The holder segment lets any
+// entry node reverse-proxy /sub to the node that owns the token over the mesh,
+// mirroring pho_ onboarding tokens. Holderless legacy tokens remain local-only.
+func newPublishSecret(holder string) (string, string, error) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
 		return "", "", err
 	}
-	secret := publishTokenPrefix + base64.RawURLEncoding.EncodeToString(buf)
+	enc := base64.RawURLEncoding.EncodeToString(buf)
+	secret := publishTokenPrefix + enc
+	if holder != "" {
+		secret = publishTokenPrefix + holder + "~" + enc
+	}
 	prefix := secret
 	if len(prefix) > 12 {
 		prefix = prefix[:12]
 	}
 	return secret, prefix, nil
+}
+
+// parsePublishTokenHolder extracts the routing holder from phs_<holder>~<secret>.
+// Legacy phs_<secret> tokens return holder="" with ok=true (serve locally only).
+// A malformed holder/secret returns ok=false so callers answer 404.
+func parsePublishTokenHolder(raw string) (holder string, ok bool) {
+	if !strings.HasPrefix(raw, publishTokenPrefix) {
+		return "", false
+	}
+	rest := strings.TrimPrefix(raw, publishTokenPrefix)
+	h, secret, found := strings.Cut(rest, "~")
+	if !found {
+		return "", true
+	}
+	if !onboardingNodePattern.MatchString(h) || len(secret) < 16 {
+		return "", false
+	}
+	return h, true
 }
 
 // apiPublishTokens handles GET/POST /api/publish-tokens.
@@ -59,7 +85,7 @@ func (s *AdminServer) apiPublishTokens(w http.ResponseWriter, r *http.Request) {
 			httpError(w, "name already exists", http.StatusConflict)
 			return
 		}
-		secret, prefix, err := newPublishSecret()
+		secret, prefix, err := newPublishSecret(s.selfNodeID)
 		if err != nil {
 			httpError(w, "generate token fail: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -68,6 +94,7 @@ func (s *AdminServer) apiPublishTokens(w http.ResponseWriter, r *http.Request) {
 		t := &config.PublishToken{
 			ID:        db.HashAPIKey(secret),
 			Name:      name,
+			Holder:    s.selfNodeID,
 			Prefix:    prefix,
 			Enabled:   req.enabled(),
 			ExpiresAt: req.ExpiresAt,
@@ -115,13 +142,14 @@ func (s *AdminServer) apiPublishTokenItem(w http.ResponseWriter, r *http.Request
 			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		secret, prefix, err := newPublishSecret()
+		secret, prefix, err := newPublishSecret(s.selfNodeID)
 		if err != nil {
 			httpError(w, "generate token fail: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		oldID := t.ID
 		t.ID = db.HashAPIKey(secret)
+		t.Holder = s.selfNodeID
 		t.Prefix = prefix
 		t.LastUsedAt = nil
 		// Write the new record first so a failed write leaves the old token
@@ -404,6 +432,19 @@ func (s *AdminServer) handlePublishSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// phs_<holder>~<secret>: any entry node may serve the token. The holder
+	// owns the token/entries, so non-holder entries reverse-proxy over the mesh
+	// exactly like pho_ onboarding. Legacy phs_<secret> is local-only.
+	holder, ok := parsePublishTokenHolder(token)
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if holder != "" && s.selfNodeID != "" && holder != s.selfNodeID {
+		s.proxyPublishSub(w, r, holder, token)
+		return
+	}
+
 	t, err := db.FindPublishTokenBySecret(token)
 	if err != nil || t == nil || !t.IsUsable(time.Now()) {
 		w.WriteHeader(http.StatusNotFound)
@@ -445,6 +486,36 @@ func (s *AdminServer) handlePublishSub(w http.ResponseWriter, r *http.Request) {
 		t.Prefix, remoteIP(r), strconv.Itoa(len(t.Entries)))
 	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
 	w.Write(body)
+}
+
+// proxyPublishSub forwards a non-holder entry's /sub/<token> to the holder over
+// the mesh mTLS console transport. Every failure is 404 so entries cannot be
+// used to probe token existence; the holder decides validity.
+func (s *AdminServer) proxyPublishSub(w http.ResponseWriter, r *http.Request, holder, token string) {
+	svcHost, transport, err := s.meshProxyTarget(holder)
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	path := "/sub/" + token
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.URL.Scheme = "https"
+			pr.Out.URL.Host = svcHost
+			pr.Out.URL.Path = path
+			pr.Out.URL.RawPath = ""
+			pr.Out.URL.RawQuery = ""
+			pr.Out.Host = svcHost
+			pr.Out.Header.Del("Authorization")
+			pr.Out.Header.Del("X-Admin-Token")
+		},
+		Transport: transport,
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			util.LogModuleWarn("admin", "publish proxy to %s failed: %v", holder, err)
+			w.WriteHeader(http.StatusNotFound)
+		},
+	}
+	proxy.ServeHTTP(w, r)
 }
 
 func remoteIP(r *http.Request) string {

@@ -375,10 +375,26 @@ func (s *AdminServer) handlePublishSub(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Pragma", "no-cache")
 
 	if r.Method != http.MethodGet {
+		// 入网分发统一 404（不泄露端点存在），订阅发布保留 405。
+		if !strings.HasPrefix(strings.TrimPrefix(r.URL.Path, "/sub/"), onboardingTokenPrefix) {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+	}
+	token := strings.TrimPrefix(r.URL.Path, "/sub/")
+	// 一键入网与订阅发布共用公网 /sub 面：pho_ 走入网分发，phs_ 保持订阅。
+	if strings.HasPrefix(token, onboardingTokenPrefix) {
+		if !publishRateAllowed(token) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		s.handleOnboardingSub(w, r, r.URL.Path)
+		return
+	}
+	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	token := strings.TrimPrefix(r.URL.Path, "/sub/")
 	if !strings.HasPrefix(token, publishTokenPrefix) {
 		w.WriteHeader(http.StatusNotFound)
 		return

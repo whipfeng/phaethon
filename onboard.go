@@ -14,9 +14,11 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -44,6 +46,7 @@ const (
 	onboardZipEntries  = 128
 	onboardAssetMax    = 16 << 20
 	onboardAssetsTotal = 32 << 20
+	onboardCAMax       = 1 << 16
 	onboardPassEnv     = "PHAETHON_ONBOARD_PASS"
 	restartRequestPath = "data/state/restart-request"
 )
@@ -79,6 +82,7 @@ func runOnboard(args []string) int {
 	fs.SetOutput(os.Stderr)
 	server := fs.String("server", "", "入网入口，如 https://api.example.com")
 	token := fs.String("token", "", "入网 token（pho_<holder>~<secret>）")
+	caSHA := fs.String("ca-sha256", "", "入口 CA 证书 DER 的 SHA-256（私网 CA/无 SAN 入口的带外信任锚）")
 	workdir := fs.String("workdir", "", "phaethon 工作目录（缺省当前目录）")
 	noRestart := fs.Bool("no-restart", false, "安装后不请求重启")
 	if err := fs.Parse(args); err != nil {
@@ -96,14 +100,14 @@ func runOnboard(args []string) int {
 		}
 		*workdir = wd
 	}
-	if err := performOnboard(*server, *token, *workdir, *noRestart); err != nil {
+	if err := performOnboard(*server, *token, *caSHA, *workdir, *noRestart); err != nil {
 		fmt.Fprintf(os.Stderr, "onboard 失败: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
-func performOnboard(server, token, workdir string, noRestart bool) error {
+func performOnboard(server, token, caSHA, workdir string, noRestart bool) error {
 	base, err := normalizeOnboardServer(server)
 	if err != nil {
 		return err
@@ -113,10 +117,24 @@ func performOnboard(server, token, workdir string, noRestart bool) error {
 		return fmt.Errorf("token 格式非法")
 	}
 	client := newOnboardHTTPClient()
+	if caSHA != "" {
+		if !sha256HexPattern.MatchString(caSHA) {
+			return fmt.Errorf("--ca-sha256 必须是 64 位十六进制")
+		}
+		// 先取入口信任锚，再用双锚客户端下载其余内容。
+		ca, err := fetchOnboardCA(base, token, caSHA)
+		if err != nil {
+			return err
+		}
+		client = newOnboardPinnedClient(ca, base)
+	}
 
 	m, err := fetchOnboardManifest(client, base, token)
 	if err != nil {
 		return err
+	}
+	if caSHA != "" && m.CASHA256 != "" && !strings.EqualFold(m.CASHA256, caSHA) {
+		return fmt.Errorf("manifest ca_sha256 与 --ca-sha256 不一致")
 	}
 	if m.ExpiresAt != nil && time.Now().After(*m.ExpiresAt) {
 		return fmt.Errorf("入网 token 已过期（%s）", m.ExpiresAt.Format(time.RFC3339))
@@ -218,13 +236,95 @@ func normalizeOnboardServer(server string) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
-// newOnboardHTTPClient 用系统信任根做标准 TLS。信任不来自入口证书，而来自
-// out-of-band 安装命令里的脚本/二进制 sha256；入口只是不可信镜像。
+// newOnboardHTTPClient 用系统信任根做标准 TLS（公网入口）。信任不来自入口
+// 证书，而来自 out-of-band 安装命令里的脚本/二进制 sha256；入口只是不可信镜像。
 // 测试可替换它来信任 httptest 自签证书。
 var newOnboardHTTPClient = func() *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+		},
+	}
+}
+
+// newOnboardBootstrapClient 只用于取 ca.crt 本身：TLS 不参与信任判断，
+// 内容由带外 --ca-sha256 锚定。
+var newOnboardBootstrapClient = func() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true},
+		},
+	}
+}
+
+func fetchOnboardCA(base, token, wantSHA string) (*x509.Certificate, error) {
+	resp, err := newOnboardBootstrapClient().Get(base + "/sub/" + url.PathEscape(token) + "/ca.crt")
+	if err != nil {
+		return nil, fmt.Errorf("拉取 ca.crt 失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("ca.crt HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, onboardCAMax+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > onboardCAMax {
+		return nil, errors.New("ca.crt 过大")
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, errors.New("ca.crt 不是 PEM 证书")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("解析 ca.crt 失败: %w", err)
+	}
+	sum := sha256.Sum256(cert.Raw)
+	if !strings.EqualFold(hex.EncodeToString(sum[:]), wantSHA) {
+		return nil, errors.New("ca.crt 指纹与 --ca-sha256 不一致")
+	}
+	return cert, nil
+}
+
+// onboardTLSVerifier 双信任锚：先按系统根做标准校验（公网入口）；不通过再按
+// 带外钉死的 CA 验链（私网 CA / 无 SAN 的 mesh 节点证书）。入口是可互换镜像，
+// 因此钉 CA 路径不做主机名匹配。
+func onboardTLSVerifier(pinned *x509.Certificate, host string) func(tls.ConnectionState) error {
+	return func(cs tls.ConnectionState) error {
+		if len(cs.PeerCertificates) == 0 {
+			return errors.New("入口未出示证书")
+		}
+		leaf := cs.PeerCertificates[0]
+		inter := x509.NewCertPool()
+		for _, c := range cs.PeerCertificates[1:] {
+			inter.AddCert(c)
+		}
+		if roots, err := x509.SystemCertPool(); err == nil && roots != nil {
+			if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, DNSName: host}); err == nil {
+				return nil
+			}
+		}
+		pinnedRoots := x509.NewCertPool()
+		pinnedRoots.AddCert(pinned)
+		if _, err := leaf.Verify(x509.VerifyOptions{Roots: pinnedRoots, Intermediates: inter}); err != nil {
+			return fmt.Errorf("入口 TLS 校验失败：系统根与 --ca-sha256 锚定均不通过: %w", err)
+		}
+		return nil
+	}
+}
+
+func newOnboardPinnedClient(pinned *x509.Certificate, base string) *http.Client {
+	u, _ := url.Parse(base)
+	return &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				// 校验由 VerifyConnection 完成（双锚），必须跳过默认校验。
+				InsecureSkipVerify: true,
+				VerifyConnection:   onboardTLSVerifier(pinned, u.Hostname()),
+			},
 		},
 	}
 }

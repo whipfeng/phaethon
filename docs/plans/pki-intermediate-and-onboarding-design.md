@@ -83,17 +83,19 @@ token 格式：`pho_<holderNodeID>~<secret>`（nodeID 字符集不含 `~`）。h
 
 token 路径 `GET /sub/<pho_token>/<file>`，file 仅限：
 
+- `ca.crt`：holder 的根证书（PEM），客户端与 `--ca-sha256` 对齐后作为入口 TLS 的带外信任锚。
 - `manifest.json`：node_id、bundle{name,sha256,size}、ca_sha256、binary{name,os,arch,version,sha256,size,meta_base64,signature_base64}、expires_at。
 - `bundle.enc`：加密 identity 包。
 - `<binary 文件名>`（Windows `phaethon.exe`，其它 `phaethon`）：从签名 `.pkg` 的 `binary` 成员流式取出。
 - `assets/<name>`：从同一 `.pkg` 的白名单资产成员流式取出（`winpty.dll`、`winpty-agent.exe`）。
 
 统一规则：未知/过期/禁用一律 404；按 token 限流；`no-store`。
-非 holder 入口对 `manifest.json`/`bundle.enc`/二进制/资产经 mesh 反代到 holder；静态安装脚本各入口本地直出。
+非 holder 入口对 `ca.crt`/`manifest.json`/`bundle.enc`/二进制/资产经 mesh 反代到 holder；静态安装脚本各入口本地直出。
 
-信任锚只来自带外下发的安装命令：命令内嵌 `script_sha256` 与 `binary_sha256`，
+信任锚只来自带外下发的安装命令：命令内嵌 `script_sha256`、`binary_sha256` 与 `ca_sha256`，
 脚本安装前先校验自身的哈希、再校验二进制的哈希；随后 `onboard` 用运行中的自身字节 + 已签名 `meta` 自证。
-入口被换成恶意脚本/二进制都会在哈希校验处失败——不需要 pin 任何入口证书。
+脚本与二进制下载不依赖系统根（入口常是私网 CA、无 SAN 的 mesh 节点证书），
+TLS 只负责传输，内容正确性由哈希保证；入口被换成恶意脚本/二进制都会在校验处失败。
 
 二进制与资产**不单独落盘**：`/sub` 在请求时按 token 的 OS/Arch/版本钉子解析最新已发布签名 `.pkg`，
 `manifest.json` 的二进制段与随后的成员下载都取自同一个 `.pkg`；资产清单只信任已验签的 `meta.Assets`，不信任入口提供的 manifest 列表。
@@ -114,14 +116,22 @@ token 路径 `GET /sub/<pho_token>/<file>`，file 仅限：
 
 ```
 # Windows
-$s='https://<entry>'; $t='pho_<holder>~<secret>'; $h='<script_sha256>'; $e='<binary_sha256>'; ...
+$s='https://<entry>'; $t='pho_<holder>~<secret>'; $h='<script_sha256>'; $e='<binary_sha256>'; $c='<ca_sha256>'; ...
 # Unix
-s='https://<entry>'; t='pho_...'; h='<script_sha256>'; e='<binary_sha256>'; ...
+s='https://<entry>'; t='pho_...'; h='<script_sha256>'; e='<binary_sha256>'; c='<ca_sha256>'; ...
 ```
 
-命令下载静态脚本并校验 `script_sha256`，再以 `--server/--token/--exe-sha256` 调用脚本；
-脚本下载二进制并校验 `binary_sha256` 后执行 `phaethon onboard --server <url> --token <pho_...> [--workdir <dir>] [--no-restart]`。
-`onboard` 使用系统标准 TLS（不 pin 入口证书）；入口若是私网 `.phn`，走 §4.6 冷启动 OS 通道。
+命令下载静态脚本并校验 `script_sha256`，再以 `--server/--token/--exe-sha256/--ca-sha256` 调用脚本；
+脚本下载二进制并校验 `binary_sha256` 后执行 `phaethon onboard --server <url> --token <pho_...> --ca-sha256 <hex> [--workdir <dir>] [--no-restart]`。
+两次下载都用跳过系统校验的 TLS + 带外哈希（PowerShell 5.1 的 TLS 线程不支持 scriptblock 回调，统一用 `Add-Type` 静态方法）。
+
+`onboard` 的 TLS 采用双信任锚，任一条通过即接受入口：
+
+1. 系统根 + 主机名标准校验（公网入口，如经 nginx 反代的域名）。
+2. 系统根不通过时，先以跳过校验的 TLS 取 `/sub/<token>/ca.crt`（内容由 `--ca-sha256` 锚定），
+   再按该 CA 验链、不做主机名匹配（mesh 节点证书 CN=nodeID、无 SAN，入口是可互换镜像）。
+
+manifest 的 `ca_sha256` 若存在必须与 `--ca-sha256` 一致；解包后 `identity/ca.crt` 再与 manifest 指纹对齐一次。
 
 1. 拉 `manifest.json`，校验字段与过期。
 2. 二进制自证：读取**当前正在运行的可执行文件**，要求其 sha256/size 等于 manifest `binary`；

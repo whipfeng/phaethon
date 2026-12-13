@@ -260,10 +260,15 @@ func (s *AdminServer) apiOnboardingTokens(w http.ResponseWriter, r *http.Request
 			httpError(w, "generate token fail: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		if s.selfNodeID == "" {
+			httpError(w, "node id unavailable", http.StatusInternalServerError)
+			return
+		}
 		t := &config.OnboardingToken{
 			ID:            db.HashAPIKey(secret),
 			Name:          req.Name,
 			Prefix:        prefix,
+			Holder:        s.selfNodeID,
 			NodeID:        req.NodeID,
 			Enabled:       req.enabled(),
 			CreatedAt:     time.Now(),
@@ -286,7 +291,7 @@ func (s *AdminServer) apiOnboardingTokens(w http.ResponseWriter, r *http.Request
 			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
-		raw := onboardingTokenPrefix + req.NodeID + "~" + secret
+		raw := onboardingTokenPrefix + t.Holder + "~" + secret
 		base := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
 		if base == "" {
 			base = requestBaseURL(r)
@@ -361,7 +366,7 @@ func (s *AdminServer) apiOnboardingTokenItem(w http.ResponseWriter, r *http.Requ
 				util.LogModuleWarn("admin", "onboarding token rotate: drop old %s failed: %v", t.Name, derr)
 			}
 		}
-		raw := onboardingTokenPrefix + t.NodeID + "~" + secret
+		raw := onboardingTokenPrefix + t.Holder + "~" + secret
 		jsonResponse(w, map[string]interface{}{"token": raw, "record": t})
 
 	case action != "":
@@ -510,7 +515,7 @@ func (s *AdminServer) handleOnboardingSub(w http.ResponseWriter, r *http.Request
 	}
 
 	t, err := db.FindOnboardingTokenBySecret(secret)
-	if err != nil || t == nil || !t.IsUsable(time.Now()) || t.NodeID != holder {
+	if err != nil || t == nil || !t.IsUsable(time.Now()) || t.Holder != holder {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
@@ -605,7 +610,7 @@ func (s *AdminServer) fetchOnboardingManifest(holder, token string) (*config.Onb
 	if m.NodeID == "" {
 		return nil, fmt.Errorf("manifest node_id 为空")
 	}
-	t := &config.OnboardingToken{NodeID: m.NodeID}
+	t := &config.OnboardingToken{NodeID: m.NodeID, Holder: holder}
 	if m.Binary != nil {
 		t.BinaryName = m.Binary.Name
 	}

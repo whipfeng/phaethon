@@ -97,8 +97,8 @@ func performOnboard(server, token, pin, workdir string, noRestart bool) error {
 	if !sha256HexPattern.MatchString(pin) {
 		return fmt.Errorf("--server-fingerprint 必须是 sha256 hex")
 	}
-	holder, _, ok := strings.Cut(strings.TrimPrefix(token, "pho_"), "~")
-	if !strings.HasPrefix(token, "pho_") || !ok || holder == "" {
+	holderSeg, _, ok := strings.Cut(strings.TrimPrefix(token, "pho_"), "~")
+	if !strings.HasPrefix(token, "pho_") || !ok || holderSeg == "" {
 		return fmt.Errorf("token 格式非法")
 	}
 	client := pinnedHTTPClient(pin)
@@ -106,9 +106,6 @@ func performOnboard(server, token, pin, workdir string, noRestart bool) error {
 	m, err := fetchOnboardManifest(client, base, token)
 	if err != nil {
 		return err
-	}
-	if m.NodeID != holder {
-		return fmt.Errorf("manifest node_id=%s 与 token holder=%s 不一致", m.NodeID, holder)
 	}
 	if m.ExpiresAt != nil && time.Now().After(*m.ExpiresAt) {
 		return fmt.Errorf("入网 token 已过期（%s）", m.ExpiresAt.Format(time.RFC3339))

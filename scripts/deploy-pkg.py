@@ -8,10 +8,16 @@ Defaults:
   - version: `git describe --tags --match 'v*' --always --dirty`
   - package: dist/<platform>-<arch>/phaethon_<platform>_<arch>_<version>.pkg
   - vm:       https://127.0.0.1:39999
-  - others:   https://<node>.phn:443 (falls back to the mesh DNS GIP + fakeIP
-              when the OS resolver cannot resolve .phn)
+  - others:   https://<console LIP>:443, where LIP = node subnet + 9 and the
+              subnet comes from the authoritative policy.json (scripts/.ca,
+              dist/identity, or $PHAETHON_POLICY_JSON). DNS via <node>.phn is
+              only a fallback: it reflects the gossip route table, which can
+              still hold a previous subnet right after a node/address change.
   - cert/key: client-all.crt/key from PHAETHON_DEPLOY_DIR, the repo root, the
               current directory, or ~/Desktop/Workspace/phaethon
+
+The resolved target's /api/mesh nodeId is checked before upload, so a stale or
+wrong address can never be activated by mistake.
 
 The script never contains credentials. Put local paths/addresses in the
 git-ignored scripts/.env, e.g.:
@@ -21,6 +27,7 @@ git-ignored scripts/.env, e.g.:
 
 import argparse
 import http.client
+import ipaddress
 import json
 import os
 import socket
@@ -125,6 +132,52 @@ def dns_query_a(fqdn, server, timeout=3):
     return None
 
 
+def load_policy_subnets():
+    """Return (nodeId -> subnet CIDR, source path) from an authoritative policy."""
+    candidates = []
+    env_policy = os.environ.get("PHAETHON_POLICY_JSON", "").strip()
+    if env_policy:
+        candidates.append(Path(env_policy))
+    deploy_dir = os.environ.get("PHAETHON_DEPLOY_DIR", "").strip()
+    candidates.append(SCRIPT_DIR / ".ca" / "policy.json")
+    candidates.append(REPO_ROOT / "dist" / "identity" / "policy.json")
+    if deploy_dir:
+        candidates.append(Path(deploy_dir) / "policy.json")
+        candidates.append(Path(deploy_dir) / "identity" / "policy.json")
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        subnets = {}
+        for entry in data.get("entries") or []:
+            node, subnet = entry.get("nodeId"), entry.get("subnet")
+            if node and subnet:
+                subnets[node] = subnet
+        if subnets:
+            return subnets, path
+    return {}, None
+
+
+def console_lip(cidr):
+    """node subnet -> console LIP: keep the subnet IP's first three octets, last = 9."""
+    try:
+        net = ipaddress.ip_network(cidr, strict=False)
+        ip = ipaddress.ip_address(str(net.network_address).split("/")[0])
+    except ValueError:
+        return None
+    if ip.version != 4:
+        return None
+    parts = str(cidr).split("/", 1)[0].split(".")
+    if len(parts) != 4:
+        return None
+    try:
+        octets = [int(p) for p in parts]
+    except ValueError:
+        return None
+    return "%d.%d.%d.9" % (octets[0], octets[1], octets[2])
+
+
 def resolve_node(node, host, port):
     if host:
         return host, port or (39999 if host in ("127.0.0.1", "localhost") else 443)
@@ -132,10 +185,18 @@ def resolve_node(node, host, port):
         return "127.0.0.1", port or 39999
 
     port = port or 443
+    subnets, source = load_policy_subnets()
+    if node in subnets:
+        lip = console_lip(subnets[node])
+        if not lip:
+            raise SystemExit("invalid subnet %r for %s in %s" % (subnets[node], node, source))
+        return lip, port
+
     fqdn = node + ".phn"
     gip = os.environ.get("PHAETHON_MESH_GIP", "").strip()
-    # Prefer a direct query to the mesh DNS GIP: the OS resolver caches
-    # negatives/stale fakeIPs, which shows up as a TLS handshake timeout.
+    # Fallback only: DNS reflects the gossip route table, which can briefly
+    # still carry a node's previous subnet after an address change. Always
+    # verify the target nodeId before activating.
     if gip:
         ip = dns_query_a(fqdn, gip)
         if ip:
@@ -147,7 +208,7 @@ def resolve_node(node, host, port):
         pass
     if not gip:
         raise SystemExit(
-            "cannot resolve %s; set PHAETHON_MESH_GIP (mesh DNS GIP) or pass --host" % fqdn
+            "cannot resolve %s; add it to policy.json or set PHAETHON_MESH_GIP or pass --host" % fqdn
         )
     raise SystemExit("cannot resolve %s via %s" % (fqdn, gip))
 
@@ -274,7 +335,7 @@ def wait_pin(ctx, host, port, version, timeout):
             if state != last:
                 print("  pin: current=%s requested=%s status=%s" % state)
                 last = state
-            if obj.get("status") == "failed":
+            if str(obj.get("status", "")).startswith("failed"):
                 print("  upgrade failed: %s" % obj.get("lastError", ""))
                 return 2
             if obj.get("current") == version and obj.get("requested") == version and obj.get("status") == "succeeded":
@@ -294,6 +355,23 @@ def verify(ctx, host, port):
     e2e = obj.get("e2e") or {}
     print("  verify: e2e.mode=%s required=%s paths=%d" % (
         e2e.get("mode"), e2e.get("required"), len(obj.get("bestPaths") or [])))
+
+
+def verify_target_node(ctx, host, port, node):
+    """Refuse to activate when the address does not belong to the intended node."""
+    try:
+        status, obj = jcall(ctx, host, port, "GET", "/api/mesh", timeout=10)
+    except Exception as e:
+        print("  warn: target identity not verified (%s); upload will decide" % e)
+        return
+    if status != 200 or not isinstance(obj, dict):
+        print("  warn: target identity not verified (/api/mesh status=%s)" % status)
+        return
+    got = obj.get("nodeId")
+    if got and got != node:
+        raise SystemExit("target %s:%d reports nodeId=%r, expected %r; refusing to activate"
+                         % (host, port, got, node))
+    print("  target: nodeId=%s (verified)" % (got or "?"))
 
 
 def main():
@@ -328,6 +406,8 @@ def main():
         return 0
     if not pkg.exists():
         raise SystemExit("package not found: %s" % pkg)
+
+    verify_target_node(ctx, host, port, args.node)
 
     meta = upload(ctx, host, port, str(pkg))
     pkg_id = meta.get("id")

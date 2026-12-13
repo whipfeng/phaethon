@@ -254,6 +254,17 @@ func VerifyPkgWithKeys(pkgPath string, publicKeys []ed25519.PublicKey) (*PkgCont
 	}, nil
 }
 
+// PkgMetaInfo is the streaming result of VerifyPkgMetaInfo: enough to describe
+// a package in a manifest (metadata, signature, binary digest) without
+// retaining the binary in memory.
+type PkgMetaInfo struct {
+	Meta         PackageMeta
+	MetaRaw      []byte
+	Signature    []byte
+	BinarySHA256 string
+	BinarySize   int64
+}
+
 // VerifyPkgMeta verifies a .pkg signature and returns only its metadata,
 // streaming the binary through the hash instead of retaining it in memory.
 // Used by upload/receive paths where the package stays on disk and is verified
@@ -264,6 +275,17 @@ func VerifyPkgMeta(pkgPath string, publicKey ed25519.PublicKey) (*PackageMeta, e
 
 // VerifyPkgMetaWithKeys verifies metadata against any of the supplied keys.
 func VerifyPkgMetaWithKeys(pkgPath string, publicKeys []ed25519.PublicKey) (*PackageMeta, error) {
+	info, err := VerifyPkgMetaInfoWithKeys(pkgPath, publicKeys)
+	if err != nil {
+		return nil, err
+	}
+	return &info.Meta, nil
+}
+
+// VerifyPkgMetaInfoWithKeys verifies a package and returns its raw manifest
+// material: the exact meta.json bytes and signature (so a client can verify
+// them independently), plus the binary digest and size.
+func VerifyPkgMetaInfoWithKeys(pkgPath string, publicKeys []ed25519.PublicKey) (*PkgMetaInfo, error) {
 	r, err := zip.OpenReader(pkgPath)
 	if err != nil {
 		return nil, fmt.Errorf("open pkg: %w", err)
@@ -273,8 +295,10 @@ func VerifyPkgMetaWithKeys(pkgPath string, publicKeys []ed25519.PublicKey) (*Pac
 	const maxBinary = 128 << 20 // 128 MiB, same bound as the binary cache
 	var meta PackageMeta
 	var metaRaw, signature []byte
+	var binarySize int64
 	haveBinary := false
 	hasher := sha256.New()
+	binHasher := sha256.New()
 	assetMeta := map[string]AssetMeta{}
 
 	for _, f := range r.File {
@@ -288,7 +312,7 @@ func VerifyPkgMetaWithKeys(pkgPath string, publicKeys []ed25519.PublicKey) (*Pac
 		}
 		switch kind {
 		case "binary":
-			n, err := io.Copy(hasher, io.LimitReader(rc, maxBinary+1))
+			n, err := io.Copy(io.MultiWriter(hasher, binHasher), io.LimitReader(rc, maxBinary+1))
 			rc.Close()
 			if err != nil {
 				return nil, fmt.Errorf("read binary: %w", err)
@@ -296,6 +320,7 @@ func VerifyPkgMetaWithKeys(pkgPath string, publicKeys []ed25519.PublicKey) (*Pac
 			if n > maxBinary {
 				return nil, fmt.Errorf("binary exceeds %d bytes", maxBinary)
 			}
+			binarySize = n
 			haveBinary = true
 		case "meta.json":
 			data, err := io.ReadAll(io.LimitReader(rc, 1<<20))
@@ -353,7 +378,67 @@ func VerifyPkgMetaWithKeys(pkgPath string, publicKeys []ed25519.PublicKey) (*Pac
 	if err := verifyAssetManifest(meta.Assets, assetMeta); err != nil {
 		return nil, err
 	}
-	return &meta, nil
+	return &PkgMetaInfo{
+		Meta:         meta,
+		MetaRaw:      metaRaw,
+		Signature:    signature,
+		BinarySHA256: hex.EncodeToString(binHasher.Sum(nil)),
+		BinarySize:   binarySize,
+	}, nil
+}
+
+// PkgMemberReader streams one member of a .pkg. Size is the member's
+// uncompressed size from the zip central directory.
+type PkgMemberReader struct {
+	rc   io.ReadCloser
+	zr   *zip.ReadCloser
+	Size int64
+}
+
+func (p *PkgMemberReader) Read(b []byte) (int, error) { return p.rc.Read(b) }
+
+func (p *PkgMemberReader) Close() error {
+	err := p.rc.Close()
+	if cerr := p.zr.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// OpenPkgMember opens "binary" or a whitelisted "assets/<name>" member for
+// streaming. Entry names go through classifyPkgEntry, so a malformed package
+// cannot reach outside the allowed set.
+func OpenPkgMember(pkgPath, name string) (*PkgMemberReader, error) {
+	zr, err := zip.OpenReader(pkgPath)
+	if err != nil {
+		return nil, fmt.Errorf("open pkg: %w", err)
+	}
+	for _, f := range zr.File {
+		kind, assetName, err := classifyPkgEntry(f)
+		if err != nil {
+			zr.Close()
+			return nil, err
+		}
+		matched := (kind == "binary" && name == "binary") ||
+			(kind == "asset" && name == "assets/"+assetName)
+		if !matched {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			zr.Close()
+			return nil, fmt.Errorf("open %s: %w", f.Name, err)
+		}
+		return &PkgMemberReader{rc: rc, zr: zr, Size: int64(f.UncompressedSize64)}, nil
+	}
+	zr.Close()
+	return nil, fmt.Errorf("pkg member %q not found", name)
+}
+
+// AllowedAsset reports whether name is one of the whitelisted asset members.
+func AllowedAsset(name string) bool {
+	_, ok := allowedAssetNames[name]
+	return ok
 }
 
 // CreatePkg creates a .pkg file from binary, metadata, and signature.

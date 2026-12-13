@@ -1704,7 +1704,6 @@ func (s *AdminServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/publish-tokens/", s.apiPublishTokenItem)
 	mux.HandleFunc("/api/publish-sources", s.apiPublishSources)
 	mux.HandleFunc("/api/onboarding/bundles", s.apiOnboardingBundles)
-	mux.HandleFunc("/api/onboarding/binaries", s.apiOnboardingBinaries)
 	mux.HandleFunc("/api/onboarding-tokens", s.apiOnboardingTokens)
 	mux.HandleFunc("/api/onboarding-tokens/", s.apiOnboardingTokenItem)
 	mux.HandleFunc("/sub", s.handlePublishSub)

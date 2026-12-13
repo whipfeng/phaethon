@@ -15,27 +15,28 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"phaethon/config"
 	"phaethon/db"
+	"phaethon/p2p"
+	"phaethon/pkg/signing"
 	"phaethon/util"
 )
 
 const (
 	onboardingTokenPrefix = "pho_"
 	onboardingRoot        = "data/onboarding"
-	onboardingMaxBundle   = 16 << 20  // 16 MiB：identity 包很小
-	onboardingMaxBinary   = 512 << 20 // 512 MiB：单平台二进制上限
+	onboardingMaxBundle   = 16 << 20 // 16 MiB：identity 包很小
 	onboardingDefaultTTL  = time.Hour
 	onboardingMaxTTL      = 7 * 24 * time.Hour
 )
 
 var onboardingNodePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
-func onboardingBundlesDir() string  { return filepath.Join(onboardingRoot, "bundles") }
-func onboardingBinariesDir() string { return filepath.Join(onboardingRoot, "binaries") }
+func onboardingBundlesDir() string { return filepath.Join(onboardingRoot, "bundles") }
 
 // parseOnboardingToken 解析 pho_<holderNodeID>~<secret>。holder 段只作路由提示。
 func parseOnboardingToken(raw string) (holder, secret string, ok bool) {
@@ -132,50 +133,14 @@ func (s *AdminServer) apiOnboardingBundles(w http.ResponseWriter, r *http.Reques
 	jsonResponse(w, map[string]interface{}{"node_id": nodeID, "sha256": sum, "size": size})
 }
 
-// apiOnboardingBinaries handles POST /api/onboarding/binaries
-// (multipart: os, arch, version, file).
-func (s *AdminServer) apiOnboardingBinaries(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, onboardingMaxBinary+1<<20)
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		httpError(w, "parse fail: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	file, hdr, err := r.FormFile("file")
-	if err != nil {
-		httpError(w, "file required", http.StatusBadRequest)
-		return
-	}
-	defer file.Close()
-	sum, size, err := saveOnboardingFile(onboardingBinariesDir(), "bin", file, onboardingMaxBinary)
-	if err != nil {
-		httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	name := filepath.Base(hdr.Filename)
-	if name == "." || name == string(filepath.Separator) || name == "" {
-		name = "phaethon"
-	}
-	util.LogModuleInfo("admin", "onboarding binary uploaded: name=%s sha=%s size=%d", name, sum, size)
-	jsonResponse(w, map[string]interface{}{
-		"name": name, "os": r.FormValue("os"), "arch": r.FormValue("arch"),
-		"version": r.FormValue("version"), "sha256": sum, "size": size,
-	})
-}
-
 type onboardingTokenRequest struct {
 	Name          string `json:"name"`
 	NodeID        string `json:"node_id"`
 	BundleSHA256  string `json:"bundle_sha256"`
 	CASHA256      string `json:"ca_sha256"`
-	BinarySHA256  string `json:"binary_sha256"`
-	BinaryName    string `json:"binary_name"`
 	BinaryOS      string `json:"binary_os"`
 	BinaryArch    string `json:"binary_arch"`
-	BinaryVersion string `json:"binary_version"`
+	BinaryVersion string `json:"binary_version"` // 空 = 最新已发布版本
 	TTLSeconds    int    `json:"ttl_seconds"`
 	Enabled       *bool  `json:"enabled"`
 	BaseURL       string `json:"base_url"` // 对外可达入口，缺省从请求 Host 推导
@@ -228,19 +193,13 @@ func (s *AdminServer) apiOnboardingTokens(w http.ResponseWriter, r *http.Request
 			httpError(w, "bundle not found; upload it first", http.StatusBadRequest)
 			return
 		}
-		if req.BinarySHA256 != "" {
-			if !validSHA256Hex(req.BinarySHA256) {
-				httpError(w, "invalid binary_sha256", http.StatusBadRequest)
-				return
-			}
-			if _, err := os.Stat(filepath.Join(onboardingBinariesDir(), req.BinarySHA256)); err != nil {
-				httpError(w, "binary not found; upload it first", http.StatusBadRequest)
-				return
-			}
-			if req.BinaryName == "" {
-				httpError(w, "binary_name required with binary_sha256", http.StatusBadRequest)
-				return
-			}
+		if req.BinaryOS == "" || req.BinaryArch == "" {
+			httpError(w, "binary_os and binary_arch are required", http.StatusBadRequest)
+			return
+		}
+		if _, _, err := s.resolveOnboardingPackage(req.BinaryOS, req.BinaryArch, req.BinaryVersion); err != nil {
+			httpError(w, err.Error(), http.StatusBadRequest)
+			return
 		}
 		if req.CASHA256 != "" && !validSHA256Hex(req.CASHA256) {
 			httpError(w, "invalid ca_sha256", http.StatusBadRequest)
@@ -276,16 +235,9 @@ func (s *AdminServer) apiOnboardingTokens(w http.ResponseWriter, r *http.Request
 			BundleSHA256:  req.BundleSHA256,
 			BundleSize:    info.Size(),
 			CASHA256:      req.CASHA256,
-			BinaryName:    req.BinaryName,
 			BinaryOS:      req.BinaryOS,
 			BinaryArch:    req.BinaryArch,
 			BinaryVersion: req.BinaryVersion,
-			BinarySHA256:  req.BinarySHA256,
-		}
-		if req.BinarySHA256 != "" {
-			if bin, err := os.Stat(filepath.Join(onboardingBinariesDir(), req.BinarySHA256)); err == nil {
-				t.BinarySize = bin.Size()
-			}
 		}
 		if err := db.PutOnboardingToken(t); err != nil {
 			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
@@ -473,6 +425,101 @@ type onboardingManifestBinary struct {
 	Version string `json:"version,omitempty"`
 	SHA256  string `json:"sha256"`
 	Size    int64  `json:"size"`
+	// MetaBase64/SignatureBase64 是 pkg 内 meta.json 与签名的原样内容，
+	// 客户端用自身可执行文件哈希重算 sha256(binary+meta) 独立验签。
+	MetaBase64      string                    `json:"meta_base64"`
+	SignatureBase64 string                    `json:"signature_base64"`
+	Assets          []onboardingManifestAsset `json:"assets,omitempty"`
+}
+
+type onboardingManifestAsset struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+// onboardingBinaryName 是分发给目标机的文件名；pkg 内的成员名固定为 "binary"。
+func onboardingBinaryName(osName string) string {
+	if strings.HasPrefix(strings.ToLower(osName), "windows") {
+		return "phaethon.exe"
+	}
+	return "phaethon"
+}
+
+// pickOnboardingPackage 选出版本最高的已发布包；version 非空时只接受该版本。
+func pickOnboardingPackage(pkgs []*db.PackageMeta, osName, arch, version string) *db.PackageMeta {
+	var best *db.PackageMeta
+	for _, p := range pkgs {
+		if !p.Published || p.Platform != osName || p.Arch != arch {
+			continue
+		}
+		if version != "" && p.Version != version {
+			continue
+		}
+		if best == nil || p2p.CompareVersions(p.Version, best.Version) > 0 {
+			best = p
+		}
+	}
+	return best
+}
+
+// resolveOnboardingPackage 把 token 的 OS/Arch/可选版本钉子解析到磁盘上的签名包。
+func (s *AdminServer) resolveOnboardingPackage(osName, arch, version string) (*db.PackageMeta, string, error) {
+	p := pickOnboardingPackage(s.listPackages(), osName, arch, version)
+	if p == nil {
+		hint := ""
+		if version != "" {
+			hint = " 版本 " + version
+		}
+		return nil, "", fmt.Errorf("没有已发布且匹配 %s/%s%s 的安装包", osName, arch, hint)
+	}
+	path, ok := pkgPathFor(p.ID)
+	if !ok {
+		return nil, "", fmt.Errorf("安装包 %s 的文件缺失", p.ID)
+	}
+	return p, path, nil
+}
+
+// onboardingBinaryManifest 对解析到的 pkg 做一次流式验签，产出清单所需字段。
+func (s *AdminServer) onboardingBinaryManifest(t *config.OnboardingToken) (*onboardingManifestBinary, error) {
+	pkg, path, err := s.resolveOnboardingPackage(t.BinaryOS, t.BinaryArch, t.BinaryVersion)
+	if err != nil {
+		return nil, err
+	}
+	info, err := signing.VerifyPkgMetaInfoWithKeys(path, signing.PublicKeys)
+	if err != nil {
+		return nil, fmt.Errorf("安装包验签失败: %w", err)
+	}
+	b := &onboardingManifestBinary{
+		Name:            onboardingBinaryName(t.BinaryOS),
+		OS:              pkg.Platform,
+		Arch:            pkg.Arch,
+		Version:         pkg.Version,
+		SHA256:          info.BinarySHA256,
+		Size:            info.BinarySize,
+		MetaBase64:      base64.StdEncoding.EncodeToString(info.MetaRaw),
+		SignatureBase64: base64.StdEncoding.EncodeToString(info.Signature),
+	}
+	for _, a := range info.Meta.Assets {
+		b.Assets = append(b.Assets, onboardingManifestAsset{Name: a.Name, SHA256: a.SHA256, Size: a.Size})
+	}
+	return b, nil
+}
+
+// serveOnboardingPkgMember 从 pkg 流式取出一个成员（binary 或资产）。
+func (s *AdminServer) serveOnboardingPkgMember(w http.ResponseWriter, pkgPath, member, name string) {
+	r, err := signing.OpenPkgMember(pkgPath, member)
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	defer r.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
+	w.Header().Set("Content-Length", strconv.FormatInt(r.Size, 10))
+	if _, err := io.Copy(w, r); err != nil {
+		util.LogModuleWarn("admin", "onboarding stream %s failed: %v", member, err)
+	}
 }
 
 // handleOnboardingSub 服务 /sub/<pho_token>/<file>。未认证、统一 404。
@@ -483,7 +530,13 @@ func (s *AdminServer) handleOnboardingSub(w http.ResponseWriter, r *http.Request
 	}
 	rest := strings.TrimPrefix(rawPath, "/sub/")
 	token, file, ok := strings.Cut(rest, "/")
-	if !ok || file == "" || strings.Contains(file, "/") {
+	if !ok || file == "" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	// 只允许 "assets/<单个文件名>" 这一种子路径。
+	if strings.Contains(file, "/") &&
+		(!strings.HasPrefix(file, "assets/") || strings.Contains(strings.TrimPrefix(file, "assets/"), "/")) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
@@ -534,12 +587,13 @@ func (s *AdminServer) handleOnboardingSub(w http.ResponseWriter, r *http.Request
 		m.Bundle.Name = "bundle.enc"
 		m.Bundle.SHA256 = t.BundleSHA256
 		m.Bundle.Size = t.BundleSize
-		if t.BinarySHA256 != "" {
-			m.Binary = &onboardingManifestBinary{
-				Name: t.BinaryName, OS: t.BinaryOS, Arch: t.BinaryArch,
-				Version: t.BinaryVersion, SHA256: t.BinarySHA256, Size: t.BinarySize,
-			}
+		bin, err := s.onboardingBinaryManifest(t)
+		if err != nil {
+			util.LogModuleWarn("admin", "onboarding manifest for %s failed: %v", t.NodeID, err)
+			w.WriteHeader(http.StatusNotFound)
+			return
 		}
+		m.Binary = bin
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(m)
 
@@ -554,8 +608,26 @@ func (s *AdminServer) handleOnboardingSub(w http.ResponseWriter, r *http.Request
 	case file == "bundle.enc":
 		s.serveOnboardingArtifact(w, filepath.Join(onboardingBundlesDir(), t.BundleSHA256), "bundle.enc")
 
-	case t.BinarySHA256 != "" && file == t.BinaryName:
-		s.serveOnboardingArtifact(w, filepath.Join(onboardingBinariesDir(), t.BinarySHA256), t.BinaryName)
+	case file == onboardingBinaryName(t.BinaryOS):
+		_, path, err := s.resolveOnboardingPackage(t.BinaryOS, t.BinaryArch, t.BinaryVersion)
+		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		s.serveOnboardingPkgMember(w, path, "binary", file)
+
+	case strings.HasPrefix(file, "assets/"):
+		name := strings.TrimPrefix(file, "assets/")
+		if !signing.AllowedAsset(name) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, path, err := s.resolveOnboardingPackage(t.BinaryOS, t.BinaryArch, t.BinaryVersion)
+		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		s.serveOnboardingPkgMember(w, path, "assets/"+name, name)
 
 	default:
 		w.WriteHeader(http.StatusNotFound)
@@ -612,7 +684,9 @@ func (s *AdminServer) fetchOnboardingManifest(holder, token string) (*config.Onb
 	}
 	t := &config.OnboardingToken{NodeID: m.NodeID, Holder: holder}
 	if m.Binary != nil {
-		t.BinaryName = m.Binary.Name
+		t.BinaryOS = m.Binary.OS
+		t.BinaryArch = m.Binary.Arch
+		t.BinaryVersion = m.Binary.Version
 	}
 	return t, nil
 }
@@ -644,11 +718,13 @@ func (s *AdminServer) proxyOnboarding(w http.ResponseWriter, r *http.Request, ho
 }
 
 func (s *AdminServer) onboardingBootstrapPowerShell(server, token string, t *config.OnboardingToken) string {
-	pin := s.serverCertSHA256()
-	binName := t.BinaryName
-	if binName == "" {
-		binName = "phaethon.exe"
-	}
+	return onboardingBootstrapPowerShellScript(server, token, s.serverCertSHA256(), onboardingBinaryName(t.BinaryOS))
+}
+
+// onboardingBootstrapPowerShellScript 生成 Windows 引导脚本。
+// 证书 pin 必须在 .NET 原生回调里做：Windows PowerShell 5.1 用脚本块回调会在
+// TLS 握手线程上抛 "no runspace"，表现为连接被意外关闭。
+func onboardingBootstrapPowerShellScript(server, token, pin, binName string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `$ErrorActionPreference='Stop'
 $server=%q
@@ -657,14 +733,41 @@ $pin=%q
 $bin=%q
 $workdir=Join-Path $env:LOCALAPPDATA 'phaethon'
 New-Item -ItemType Directory -Force -Path $workdir | Out-Null
-[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
-[Net.ServicePointManager]::ServerCertificateValidationCallback={
-  param($s,$cert,$chain,$errors)
-  $h=(New-Object System.Security.Cryptography.SHA256Managed).ComputeHash($cert.GetRawCertData())
-  (($h | ForEach-Object { $_.ToString('x2') }) -join '') -eq $pin
+Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+public static class PhaethonPin {
+  public static string Pin;
+  static bool Check(object s, System.Security.Cryptography.X509Certificates.X509Certificate cert, System.Security.Cryptography.X509Certificates.X509Chain chain, System.Net.Security.SslPolicyErrors errors) {
+    if (cert == null) return false;
+    using (var sha = SHA256.Create()) {
+      var h = sha.ComputeHash(cert.GetRawCertData());
+      var sb = new StringBuilder();
+      foreach (var x in h) sb.Append(x.ToString("x2"));
+      return string.Equals(sb.ToString(), Pin, StringComparison.OrdinalIgnoreCase);
+    }
+  }
+  public static void Download(string url, string pinHex, string path) {
+    Pin = pinHex;
+    var req = (HttpWebRequest)WebRequest.Create(url);
+    req.ServerCertificateValidationCallback = Check;
+    req.Timeout = 600000;
+    req.ReadWriteTimeout = 600000;
+    using (var resp = req.GetResponse())
+    using (var rs = resp.GetResponseStream())
+    using (var fs = File.Create(path)) {
+      var buf = new byte[81920];
+      int n;
+      while ((n = rs.Read(buf, 0, buf.Length)) > 0) fs.Write(buf, 0, n);
+    }
+  }
 }
-$exe=Join-Path $workdir 'phaethon.exe'
-Invoke-WebRequest -UseBasicParsing "$server/sub/$token/$bin" -OutFile $exe
+"@
+$exe=Join-Path $workdir $bin
+[PhaethonPin]::Download("$server/sub/$token/$bin", $pin, $exe)
 & $exe onboard --server $server --token $token --server-fingerprint $pin --workdir $workdir
 `, server, token, pin, binName)
 	return b.String()
@@ -672,10 +775,7 @@ Invoke-WebRequest -UseBasicParsing "$server/sub/$token/$bin" -OutFile $exe
 
 func (s *AdminServer) onboardingBootstrapShell(server, token string, t *config.OnboardingToken) string {
 	spki := s.serverSPKISHA256()
-	binName := t.BinaryName
-	if binName == "" {
-		binName = "phaethon"
-	}
+	binName := onboardingBinaryName(t.BinaryOS)
 	var b strings.Builder
 	fmt.Fprintf(&b, `#!/bin/sh
 set -eu

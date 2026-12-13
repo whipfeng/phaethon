@@ -4,7 +4,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/aes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -15,6 +18,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"phaethon/pkg/signing"
 )
 
 func buildZip(t *testing.T, entries map[string][]byte, symlinks map[string]string) []byte {
@@ -219,8 +224,70 @@ func TestOnboardTokenHolderIsNotTargetNode(t *testing.T) {
 	if strings.Contains(err.Error(), "不一致") {
 		t.Fatalf("holder/target still conflated: %v", err)
 	}
-	if !strings.Contains(err.Error(), "入网包") {
-		t.Fatalf("did not proceed past manifest: %v", err)
+	if !strings.Contains(err.Error(), "binary") {
+		t.Fatalf("did not proceed to binary verification: %v", err)
+	}
+}
+
+func TestFinishOnboardStartsServiceWhenIdle(t *testing.T) {
+	dir := t.TempDir()
+	oldProbe, oldStart := probeOnboardInstanceLock, startOnboardService
+	t.Cleanup(func() { probeOnboardInstanceLock, startOnboardService = oldProbe, oldStart })
+
+	probeOnboardInstanceLock = func(string) bool { return true }
+	var started bool
+	var startedExe, startedWorkdir string
+	startOnboardService = func(exe, workdir string) error {
+		started, startedExe, startedWorkdir = true, exe, workdir
+		return nil
+	}
+	if err := finishOnboard(dir, "n1", false); err != nil {
+		t.Fatal(err)
+	}
+	if !started {
+		t.Fatal("idle workdir must start the service")
+	}
+	if startedWorkdir != dir || startedExe == "" {
+		t.Fatalf("start args exe=%q workdir=%q", startedExe, startedWorkdir)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "data", "state", "restart-request")); !os.IsNotExist(err) {
+		t.Fatal("must not leave restart-request when starting directly")
+	}
+}
+
+func TestFinishOnboardRequestsRestartWhenRunning(t *testing.T) {
+	dir := t.TempDir()
+	oldProbe, oldStart := probeOnboardInstanceLock, startOnboardService
+	t.Cleanup(func() { probeOnboardInstanceLock, startOnboardService = oldProbe, oldStart })
+
+	probeOnboardInstanceLock = func(string) bool { return false }
+	startOnboardService = func(string, string) error {
+		t.Fatal("must not start a second instance when one is running")
+		return nil
+	}
+	if err := finishOnboard(dir, "n1", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "data", "state", "restart-request")); err != nil {
+		t.Fatalf("restart-request missing: %v", err)
+	}
+}
+
+func TestFinishOnboardNoRestartDoesNothing(t *testing.T) {
+	dir := t.TempDir()
+	oldProbe, oldStart := probeOnboardInstanceLock, startOnboardService
+	t.Cleanup(func() { probeOnboardInstanceLock, startOnboardService = oldProbe, oldStart })
+
+	probeOnboardInstanceLock = func(string) bool {
+		t.Fatal("must not probe with --no-restart")
+		return true
+	}
+	startOnboardService = func(string, string) error {
+		t.Fatal("must not start with --no-restart")
+		return nil
+	}
+	if err := finishOnboard(dir, "n1", true); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -241,5 +308,142 @@ func TestConsumeRestartRequest(t *testing.T) {
 	}
 	if _, err := os.Stat(restartRequestPath); !os.IsNotExist(err) {
 		t.Fatal("request file still present")
+	}
+}
+
+func signedOnboardBinary(t *testing.T, self []byte) (*onboardManifestBinary, ed25519.PublicKey) {
+	t.Helper()
+	pub, priv := signing.GenerateTestKeyPair()
+	meta := signing.PackageMeta{Version: "v-test", Platform: "windows", Arch: "amd64"}
+	metaJSON, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := signing.SignData(self, metaJSON, priv)
+	sum := sha256.Sum256(self)
+	return &onboardManifestBinary{
+		Name:            "phaethon.exe",
+		OS:              "windows",
+		Arch:            "amd64",
+		Version:         "v-test",
+		SHA256:          hex.EncodeToString(sum[:]),
+		Size:            int64(len(self)),
+		MetaBase64:      base64.StdEncoding.EncodeToString(metaJSON),
+		SignatureBase64: base64.StdEncoding.EncodeToString(sig),
+	}, pub
+}
+
+func TestVerifyOnboardBytes(t *testing.T) {
+	self := []byte("the-running-executable-bytes")
+	b, pub := signedOnboardBinary(t, self)
+	if err := verifyOnboardBytes(self, b, []ed25519.PublicKey{pub}); err != nil {
+		t.Fatalf("valid binary rejected: %v", err)
+	}
+
+	tampered := append([]byte(nil), self...)
+	tampered[0] ^= 0xff
+	if err := verifyOnboardBytes(tampered, b, []ed25519.PublicKey{pub}); err == nil {
+		t.Fatal("tampered binary accepted")
+	}
+	if err := verifyOnboardBytes(self[:len(self)-1], b, []ed25519.PublicKey{pub}); err == nil {
+		t.Fatal("size mismatch accepted")
+	}
+
+	badMeta := *b
+	badMeta.MetaBase64 = base64.StdEncoding.EncodeToString([]byte(`{"version":"evil"}`))
+	if err := verifyOnboardBytes(self, &badMeta, []ed25519.PublicKey{pub}); err == nil {
+		t.Fatal("tampered meta accepted")
+	}
+	missing := *b
+	missing.MetaBase64 = ""
+	if err := verifyOnboardBytes(self, &missing, []ed25519.PublicKey{pub}); err == nil {
+		t.Fatal("missing meta accepted")
+	}
+	if err := verifyOnboardBytes(self, nil, []ed25519.PublicKey{pub}); err == nil {
+		t.Fatal("nil binary section accepted")
+	}
+
+	otherPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyOnboardBytes(self, b, []ed25519.PublicKey{otherPub}); err == nil {
+		t.Fatal("wrong key accepted")
+	}
+}
+
+func TestFetchOnboardAssets(t *testing.T) {
+	data := []byte("dll-bytes")
+	sum := sha256.Sum256(data)
+	token := "pho_holder~abcdefghijklmnop"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/assets/winpty.dll") {
+			_, _ = w.Write(data)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	ok := &onboardManifest{Binary: &onboardManifestBinary{Assets: []onboardManifestAsset{
+		{Name: "winpty.dll", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(data))},
+	}}}
+	got, err := fetchOnboardAssets(srv.Client(), srv.URL, token, ok)
+	if err != nil {
+		t.Fatalf("fetch assets: %v", err)
+	}
+	if !bytes.Equal(got["winpty.dll"], data) {
+		t.Fatal("asset content mismatch")
+	}
+
+	badSum := &onboardManifest{Binary: &onboardManifestBinary{Assets: []onboardManifestAsset{
+		{Name: "winpty.dll", SHA256: strings.Repeat("0", 64), Size: int64(len(data))},
+	}}}
+	if _, err := fetchOnboardAssets(srv.Client(), srv.URL, token, badSum); err == nil {
+		t.Fatal("sha mismatch accepted")
+	}
+
+	badSize := &onboardManifest{Binary: &onboardManifestBinary{Assets: []onboardManifestAsset{
+		{Name: "winpty.dll", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(data)) + 1},
+	}}}
+	if _, err := fetchOnboardAssets(srv.Client(), srv.URL, token, badSize); err == nil {
+		t.Fatal("size mismatch accepted")
+	}
+
+	badName := &onboardManifest{Binary: &onboardManifestBinary{Assets: []onboardManifestAsset{
+		{Name: "../evil", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(data))},
+	}}}
+	if _, err := fetchOnboardAssets(srv.Client(), srv.URL, token, badName); err == nil {
+		t.Fatal("path traversal asset name accepted")
+	}
+}
+
+func TestWriteOnboardAssets(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeOnboardAssets(dir, map[string][]byte{"winpty.dll": []byte("x")}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "winpty.dll"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "x" {
+		t.Fatalf("installed asset = %q", got)
+	}
+	if err := writeOnboardAssets(dir, nil); err != nil {
+		t.Fatalf("nil assets: %v", err)
+	}
+}
+
+func TestSafeOnboardAssetName(t *testing.T) {
+	for _, name := range []string{"winpty.dll", "winpty-agent.exe"} {
+		if !safeOnboardAssetName(name) {
+			t.Errorf("%q rejected", name)
+		}
+	}
+	for _, name := range []string{"", ".", "..", "a/b", `a\b`, "../evil"} {
+		if safeOnboardAssetName(name) {
+			t.Errorf("%q accepted", name)
+		}
 	}
 }

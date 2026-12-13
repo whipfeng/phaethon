@@ -2,12 +2,14 @@ package signing
 
 import (
 	"archive/zip"
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -267,5 +269,129 @@ func TestCreatePkgWithoutAssetsStillVerifies(t *testing.T) {
 	}
 	if len(contents.Assets) != 0 {
 		t.Fatalf("assets = %d, want 0", len(contents.Assets))
+	}
+}
+
+// TestVerifyPkgMetaInfoWithKeys 校验流式元信息：二进制摘要/大小、原始 meta
+// 与签名都必须与 pkg 内一致，供 /sub 清单自证使用。
+func TestVerifyPkgMetaInfoWithKeys(t *testing.T) {
+	pub, priv := GenerateTestKeyPair()
+	binary := []byte("binary-bytes")
+	dll := []byte("dll-bytes")
+	meta := PackageMeta{
+		Version:  "v-test",
+		Platform: "windows",
+		Arch:     "amd64",
+		Assets:   []AssetMeta{assetMetaFor("winpty.dll", dll)},
+	}
+	sig := signMeta(t, binary, meta, priv)
+	pkgPath := filepath.Join(t.TempDir(), "a.pkg")
+	if err := CreatePkgWithAssets(pkgPath, binary, meta, sig, map[string][]byte{"winpty.dll": dll}); err != nil {
+		t.Fatalf("CreatePkgWithAssets: %v", err)
+	}
+
+	info, err := VerifyPkgMetaInfoWithKeys(pkgPath, []ed25519.PublicKey{pub})
+	if err != nil {
+		t.Fatalf("VerifyPkgMetaInfoWithKeys: %v", err)
+	}
+	sum := sha256.Sum256(binary)
+	if info.BinarySHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("binary sha = %s", info.BinarySHA256)
+	}
+	if info.BinarySize != int64(len(binary)) {
+		t.Fatalf("binary size = %d, want %d", info.BinarySize, len(binary))
+	}
+	if !bytes.Equal(info.Signature, sig) {
+		t.Fatal("signature not preserved")
+	}
+	var gotMeta PackageMeta
+	if err := json.Unmarshal(info.MetaRaw, &gotMeta); err != nil {
+		t.Fatalf("MetaRaw not valid json: %v", err)
+	}
+	if gotMeta.Version != meta.Version || len(gotMeta.Assets) != 1 {
+		t.Fatalf("MetaRaw content = %+v", gotMeta)
+	}
+	// 客户端会用自身可执行文件字节 + MetaRaw 重算签名，这里必须能验过。
+	hasher := sha256.New()
+	hasher.Write(binary)
+	hasher.Write(info.MetaRaw)
+	if !ed25519.Verify(pub, hasher.Sum(nil), info.Signature) {
+		t.Fatal("signature does not cover binary + MetaRaw")
+	}
+}
+
+func TestOpenPkgMember(t *testing.T) {
+	_, priv := GenerateTestKeyPair()
+	binary := []byte("binary-bytes")
+	dll := []byte("dll-bytes")
+	meta := PackageMeta{
+		Version:  "v-test",
+		Platform: "windows",
+		Arch:     "amd64",
+		Assets:   []AssetMeta{assetMetaFor("winpty.dll", dll)},
+	}
+	sig := signMeta(t, binary, meta, priv)
+	pkgPath := filepath.Join(t.TempDir(), "a.pkg")
+	if err := CreatePkgWithAssets(pkgPath, binary, meta, sig, map[string][]byte{"winpty.dll": dll}); err != nil {
+		t.Fatalf("CreatePkgWithAssets: %v", err)
+	}
+
+	cases := []struct {
+		member string
+		want   []byte
+	}{
+		{"binary", binary},
+		{"assets/winpty.dll", dll},
+	}
+	for _, c := range cases {
+		r, err := OpenPkgMember(pkgPath, c.member)
+		if err != nil {
+			t.Fatalf("open %s: %v", c.member, err)
+		}
+		got, err := io.ReadAll(r)
+		if cerr := r.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			t.Fatalf("read %s: %v", c.member, err)
+		}
+		if !bytes.Equal(got, c.want) {
+			t.Fatalf("%s content mismatch", c.member)
+		}
+		if r.Size != int64(len(c.want)) {
+			t.Fatalf("%s size = %d, want %d", c.member, r.Size, len(c.want))
+		}
+	}
+
+	for _, name := range []string{"meta.json", "assets/evil.exe", "assets/../winpty.dll"} {
+		if _, err := OpenPkgMember(pkgPath, name); err == nil {
+			t.Errorf("member %q accepted", name)
+		}
+	}
+}
+
+func TestOpenPkgMemberRejectsTraversalPackage(t *testing.T) {
+	_, priv := GenerateTestKeyPair()
+	binary := []byte("binary-bytes")
+	meta := PackageMeta{Version: "v-test", Platform: "windows", Arch: "amd64"}
+	sig := signMeta(t, binary, meta, priv)
+	pkgPath := filepath.Join(t.TempDir(), "a.pkg")
+	writeRawPkg(t, pkgPath, binary, meta, sig, map[string][]byte{"assets/../winpty.dll": []byte("x")})
+	// 请求走查路径穿越条目时必须在命中前被 classifyPkgEntry 拒绝。
+	if _, err := OpenPkgMember(pkgPath, "assets/../winpty.dll"); err == nil {
+		t.Fatal("traversal member name must be rejected")
+	}
+}
+
+func TestAllowedAsset(t *testing.T) {
+	for _, name := range []string{"winpty.dll", "winpty-agent.exe"} {
+		if !AllowedAsset(name) {
+			t.Errorf("%q should be allowed", name)
+		}
+	}
+	for _, name := range []string{"", "evil.exe", "../winpty.dll", "assets/winpty.dll"} {
+		if AllowedAsset(name) {
+			t.Errorf("%q should not be allowed", name)
+		}
 	}
 }

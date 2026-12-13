@@ -78,40 +78,56 @@ token 格式：`pho_<holderNodeID>~<secret>`（nodeID 字符集不含 `~`）。h
 
 `GET /sub/<pho_token>/<file>`，file 仅限：
 
-- `manifest.json`：node_id、bundle{name,sha256,size}、ca_sha256、可选 binary{os,arch,version,sha256,size}、expires_at。
+- `manifest.json`：node_id、bundle{name,sha256,size}、ca_sha256、binary{name,os,arch,version,sha256,size,meta_base64,signature_base64,assets[]}、expires_at。
 - `bootstrap.ps1` / `bootstrap.sh`：**由当前入口节点生成**（客户端 pin 的是入口证书），内嵌入口 URL、token、入口证书指纹。
 - `bundle.enc`：加密 identity 包。
-- `phaethon.exe`：token 引用的二进制（可选）。
+- `<binary 文件名>`（Windows `phaethon.exe`，其它 `phaethon`）：从签名 `.pkg` 的 `binary` 成员流式取出。
+- `assets/<name>`：从同一 `.pkg` 的白名单资产成员流式取出（`winpty.dll`、`winpty-agent.exe`）。
 
 统一规则：未知/过期/禁用一律 404；按 token 限流；`no-store`。
-非 holder 入口对 `manifest.json`/`bundle.enc`/二进制经 mesh 反代到 holder；引导脚本在入口本地生成，
+非 holder 入口对 `manifest.json`/`bundle.enc`/二进制/资产经 mesh 反代到 holder；引导脚本在入口本地生成，
 用入口自己的证书指纹，避免“脚本 pin holder 证书、客户端却连入口”的必然失败。
+
+二进制与资产**不单独落盘**：`/sub` 在请求时按 token 的 OS/Arch/版本钉子解析最新已发布签名 `.pkg`，
+`manifest.json` 中的二进制/资产清单与随后的成员下载都取自同一个 `.pkg`，保证一致。
 
 ### 4.3 管理 API（mTLS）
 
 - `POST /api/onboarding/bundles`：上传加密包（multipart，带 node_id）→ 按 sha256 落盘。
-- `POST /api/onboarding/binaries`：上传原始二进制（os/arch/version）→ 按 sha256 落盘。
-- `POST /api/onboarding-tokens`：签发 token（绑定 node_id、bundle、ca_sha256、可选 binary，默认 1h，最大 7d）。
+- `POST /api/onboarding-tokens`：签发 token（绑定 node_id、bundle、ca_sha256；必填 `binary_os`+`binary_arch`，
+  可选 `binary_version` 钉子，空 = 最新已发布版本；默认 1h，最大 7d）。创建时即校验存在匹配的已发布签名包。
 - `POST /api/onboarding-tokens/<name>/rotate|revoke`，`GET` 列表。
+
+不再提供独立的原始二进制上传接口：二进制只来自 `data/packages` 中经签名校验的 `.pkg`，避免出现
+“签名包之外的第二套未签名二进制来源”。
 
 ### 4.4 客户端
 
 `phaethon onboard --server <url> --token <pho_...> --server-fingerprint <sha256hex> [--workdir <dir>] [--no-restart]`
 
 1. 拉 `manifest.json`，校验字段与过期。
-2. 下载 `bundle.enc`，校验 sha256/size。
-3. 口令交互输入（不回显、不走命令行/URL），也支持 stdin。
-4. OpenSSL 兼容解密：`Salted__` + PBKDF2-HMAC-SHA256(200k) + AES-256-CBC + 严格 PKCS#7。
-5. 安全解压：拒绝绝对路径、`..`、盘符、反斜杠、符号链接；限制条目数与总大小；校验 `SHA256SUMS`。
-6. 校验：`identity.Load`、`LoadRosterFile`、`LoadPolicyFile`；CN == token node_id；
+2. 二进制自证：读取**当前正在运行的可执行文件**，要求其 sha256/size 等于 manifest `binary`；
+   用自身字节 + `binary.meta_base64` 重算 `sha256(binary||meta)`，用内置 `signing.PublicKeys` 校验
+   `binary.signature_base64`。任一处不符即失败（引导脚本安装的二进制与 pkg 必须逐字节一致）。
+3. 下载 `binary.assets[]`（如 `winpty.dll`），逐个校验 sha256/size 后暂存内存。
+4. 下载 `bundle.enc`，校验 sha256/size。
+5. 口令交互输入（不回显、不走命令行/URL），也支持 stdin。
+6. OpenSSL 兼容解密：`Salted__` + PBKDF2-HMAC-SHA256(200k) + AES-256-CBC + 严格 PKCS#7。
+7. 安全解压：拒绝绝对路径、`..`、盘符、反斜杠、符号链接；限制条目数与总大小；校验 `SHA256SUMS`。
+8. 校验：`identity.Load`、`LoadRosterFile`、`LoadPolicyFile`；CN == token node_id；
    `ca.crt` 单张且 DER sha256 == manifest `ca_sha256`；活跃目录不得残留旧 CA。
-7. 原子安装：`identity` → `identity.bak-<时间戳>`，新目录改名就位；失败恢复旧目录。
-8. 写 `data/state/restart-request`（除非 `--no-restart`）。
+9. 原子安装：`identity` → `identity.bak-<时间戳>`，新目录改名就位；失败恢复旧目录。
+10. 安装资产（如 `winpty.dll`）到可执行文件旁，采用临时文件 + rename 原子替换。
+11. 收尾（除非 `--no-restart`）：探测该工作目录的实例锁——
+   - 已有实例在跑：写 `data/state/restart-request`，由 watchdog 重启加载新身份；
+   - 首次安装（无实例）：直接以脱离父进程的方式拉起服务（Windows `CREATE_NEW_PROCESS_GROUP`，
+     Unix `setsid`），输出落到 `data/logs/phaethon.out`。否则一键安装只会落地文件而不会运行。
 
 ### 4.5 watchdog
 
 监控循环增加 2 秒轮询：发现 `data/state/restart-request` → 消费文件 → 复用现有
-`restartChild` 重启 worker，并写审计日志。
+`restartChild` 重启 worker，并写审计日志。该路径只用于“已有实例”的原地换身份；
+首装由 §4.4 步骤 8 直接拉起进程。
 
 ### 4.6 冷启动分发（仅 OS 通道）
 
@@ -127,6 +143,8 @@ token 格式：`pho_<holderNodeID>~<secret>`（nodeID 字符集不含 `~`）。h
 
 - 服务端拿不到口令，解不开包；token 是 bearer 凭证，短过期、装完吊销。
 - 入口能看到 token 与密文，看不到口令与明文私钥。
+- 二进制只来自已签名 `.pkg`；`phaethon onboard` 自证运行中的可执行文件哈希与 pkg 签名，
+  链路换包/本地自制二进制都会在安装前失败。
 - 私钥、CA、roster/policy、加密包均不入 git；沿用现有敏感物料门禁。
 - 旧 CA 不进入任何新包；活跃 `identity/` 只允许新链。
 

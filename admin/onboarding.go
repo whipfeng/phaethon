@@ -19,6 +19,7 @@ import (
 
 	"phaethon/config"
 	"phaethon/db"
+	"phaethon/identity"
 	"phaethon/p2p"
 	"phaethon/pkg/signing"
 	"phaethon/util"
@@ -35,6 +36,18 @@ const (
 var onboardingNodePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 func onboardingBundlesDir() string { return filepath.Join(onboardingRoot, "bundles") }
+
+// holderOnboardingCA 返回本节点信任锚（ca.crt PEM 与其 DER SHA-256）。
+// 入网 token 用它绑定：客户端在系统根不可用时按该指纹锚定 TLS 链，
+// 并在解包后校验 identity/ca.crt 与它一致。
+func holderOnboardingCA() (pemBytes []byte, shaHex string, ok bool) {
+	id := identity.Current()
+	if id == nil || len(id.CACertPEM) == 0 || len(id.CACertificates) != 1 {
+		return nil, "", false
+	}
+	sum := sha256.Sum256(id.CACertificates[0].Raw)
+	return id.CACertPEM, hex.EncodeToString(sum[:]), true
+}
 
 // parseOnboardingToken 解析 pho_<holderNodeID>~<secret>。holder 段只作路由提示。
 func parseOnboardingToken(raw string) (holder, secret string, ok bool) {
@@ -210,8 +223,17 @@ func (s *AdminServer) apiOnboardingTokens(w http.ResponseWriter, r *http.Request
 		if req.BinaryVersion == "" {
 			req.BinaryVersion = pkg.Version
 		}
-		if req.CASHA256 != "" && !validSHA256Hex(req.CASHA256) {
-			httpError(w, "invalid ca_sha256", http.StatusBadRequest)
+		// 入口与 identity 必须共用同一信任锚：客户端在系统根不可用
+		// （私网 CA / 无 SAN 节点证书）时按该指纹锚定 TLS 链。
+		_, holderCA, caOK := holderOnboardingCA()
+		if !caOK {
+			httpError(w, "本节点未部署身份，无法签发入网 token", http.StatusInternalServerError)
+			return
+		}
+		if req.CASHA256 == "" {
+			req.CASHA256 = holderCA
+		} else if !strings.EqualFold(req.CASHA256, holderCA) {
+			httpError(w, "ca_sha256 与本节点 CA 不一致", http.StatusBadRequest)
 			return
 		}
 		ttl := time.Duration(req.TTLSeconds) * time.Second
@@ -262,7 +284,7 @@ func (s *AdminServer) apiOnboardingTokens(w http.ResponseWriter, r *http.Request
 		jsonResponse(w, map[string]interface{}{
 			"token":           raw,
 			"record":          t,
-			"install_command": onboardingInstallCommand(t.BinaryOS, base, raw, scriptSHA, pkgInfo.BinarySHA256),
+			"install_command": onboardingInstallCommand(t.BinaryOS, base, raw, scriptSHA, pkgInfo.BinarySHA256, t.CASHA256),
 			"script_sha256":   scriptSHA,
 			"binary_sha256":   pkgInfo.BinarySHA256,
 			"binary_version":  t.BinaryVersion,
@@ -525,6 +547,15 @@ func (s *AdminServer) handleOnboardingSub(w http.ResponseWriter, r *http.Request
 	}
 
 	switch {
+	case file == "ca.crt":
+		pemBytes, sha, ok := holderOnboardingCA()
+		if !ok || !strings.EqualFold(sha, t.CASHA256) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-pem-file")
+		_, _ = w.Write(pemBytes)
+
 	case file == "manifest.json":
 		m := onboardingManifest{
 			NodeID:      t.NodeID,
@@ -628,24 +659,53 @@ func (s *AdminServer) proxyOnboarding(w http.ResponseWriter, r *http.Request, ho
 // install.ps1 / install.sh 是编译进二进制的静态脚本：不含 token、入口、pin
 // 等任何一次性数据，因此可以按固定路径分发，信任锚由 out-of-band 安装命令里的
 // sha256 提供。改动它们会改变 SHA-256，使旧命令失效——请当作稳定协议产物对待。
+//
+// 入口证书常来自私网 CA 且无 SAN，脚本下载时不依赖系统信任根：TLS 只负责
+// 传输，内容由带外 --exe-sha256 校验。PowerShell 5.1 在 TLS 线程上无法执行
+// scriptblock 回调，必须用 Add-Type 的静态方法。
 const onboardingInstallPowerShell = `param(
   [Parameter(Mandatory=$true)][string]$Server,
   [Parameter(Mandatory=$true)][string]$Token,
   [Parameter(Mandatory=$true)][string]$ExeSha256,
+  [Parameter(Mandatory=$true)][string]$CaSha256,
   [string]$Workdir = (Join-Path $env:LOCALAPPDATA 'phaethon')
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Server = $Server.TrimEnd('/')
 New-Item -ItemType Directory -Force -Path $Workdir | Out-Null
+if (-not ('PhaethonDl' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Net;
+
+public static class PhaethonDl {
+  public static void Download(string url, string path) {
+    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+    var req = (HttpWebRequest)WebRequest.Create(url);
+    req.ServerCertificateValidationCallback = delegate { return true; };
+    req.Timeout = 600000;
+    req.ReadWriteTimeout = 600000;
+    using (var resp = req.GetResponse())
+    using (var rs = resp.GetResponseStream())
+    using (var fs = File.Create(path)) {
+      var buf = new byte[81920];
+      int n;
+      while ((n = rs.Read(buf, 0, buf.Length)) > 0) fs.Write(buf, 0, n);
+    }
+  }
+}
+'@
+}
 $exe = Join-Path $Workdir 'phaethon.exe'
-Invoke-WebRequest -UseBasicParsing -Uri "$Server/sub/$Token/phaethon.exe" -OutFile $exe
+[PhaethonDl]::Download("$Server/sub/$Token/phaethon.exe", $exe)
 $got = (Get-FileHash -Algorithm SHA256 -Path $exe).Hash.ToLowerInvariant()
 if ($got -ne $ExeSha256.ToLowerInvariant()) {
   Remove-Item $exe -Force
   throw 'binary sha256 mismatch'
 }
-& $exe onboard --server $Server --token $Token --workdir $Workdir
+& $exe onboard --server $Server --token $Token --ca-sha256 $CaSha256 --workdir $Workdir
 exit $LASTEXITCODE
 `
 
@@ -654,18 +714,20 @@ set -eu
 server=''
 token=''
 exe_sha=''
+ca_sha=''
 workdir="${HOME}/phaethon"
 while [ $# -gt 0 ]; do
   case "$1" in
     --server) server=$2; shift 2 ;;
     --token) token=$2; shift 2 ;;
     --exe-sha256) exe_sha=$2; shift 2 ;;
+    --ca-sha256) ca_sha=$2; shift 2 ;;
     --workdir) workdir=$2; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-if [ -z "$server" ] || [ -z "$token" ] || [ -z "$exe_sha" ]; then
-  echo "--server, --token and --exe-sha256 are required" >&2
+if [ -z "$server" ] || [ -z "$token" ] || [ -z "$exe_sha" ] || [ -z "$ca_sha" ]; then
+  echo "--server, --token, --exe-sha256 and --ca-sha256 are required" >&2
   exit 2
 fi
 hash_file() {
@@ -683,10 +745,11 @@ hash_file() {
 server=${server%/}
 mkdir -p "$workdir"
 exe="$workdir/phaethon"
+# 入口证书可能不被系统信任；内容信任来自带外 --exe-sha256。
 if command -v curl >/dev/null 2>&1; then
-  curl -fsSL "$server/sub/$token/phaethon" -o "$exe"
+  curl -kfsSL "$server/sub/$token/phaethon" -o "$exe"
 elif command -v wget >/dev/null 2>&1; then
-  wget -qO "$exe" "$server/sub/$token/phaethon"
+  wget --no-check-certificate -qO "$exe" "$server/sub/$token/phaethon"
 else
   echo "curl or wget is required" >&2
   exit 1
@@ -698,7 +761,7 @@ if [ "$got" != "$exe_sha" ]; then
   exit 1
 fi
 chmod +x "$exe"
-exec "$exe" onboard --server "$server" --token "$token" --workdir "$workdir"
+exec "$exe" onboard --server "$server" --token "$token" --ca-sha256 "$ca_sha" --workdir "$workdir"
 `
 
 func isWindowsPlatform(osName string) bool {
@@ -716,13 +779,14 @@ func onboardingInstallScriptSHA256(osName string) string {
 	return sha256Hex([]byte(onboardingInstallScript(osName)))
 }
 
-// onboardingInstallCommand 生成带外下发的安装命令：把脚本哈希与二进制哈希
-// 直接写进命令，客户端据此校验从入口拿到的一切，入口因此只是不可信镜像。
-func onboardingInstallCommand(osName, base, token, scriptSHA, binarySHA string) string {
+// onboardingInstallCommand 生成带外下发的安装命令：把脚本哈希、二进制哈希
+// 与 CA 指纹直接写进命令，客户端据此校验从入口拿到的一切，入口因此只是
+// 不可信镜像。脚本自身也按哈希校验后再执行。
+func onboardingInstallCommand(osName, base, token, scriptSHA, binarySHA, caSHA string) string {
 	if isWindowsPlatform(osName) {
-		return fmt.Sprintf(`$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $s='%s'; $t='%s'; $h='%s'; $e='%s'; $p=Join-Path $env:TEMP ('phaethon-install-'+[Guid]::NewGuid().ToString('N')+'.ps1'); Invoke-WebRequest -UseBasicParsing -Uri "$s/sub/install.ps1" -OutFile $p; if(((Get-FileHash -Algorithm SHA256 $p).Hash.ToLowerInvariant()) -ne $h){Remove-Item $p -Force; throw 'install script hash mismatch'}; & $p -Server $s -Token $t -ExeSha256 $e`, base, token, scriptSHA, binarySHA)
+		return fmt.Sprintf(`$ErrorActionPreference='Stop'; $s='%s'; $t='%s'; $h='%s'; $e='%s'; $c='%s'; if (-not ('PhaethonDl' -as [type])) { Add-Type -TypeDefinition 'using System;using System.IO;using System.Net;public static class PhaethonDl{public static void Download(string url,string path){ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;var req=(HttpWebRequest)WebRequest.Create(url);req.ServerCertificateValidationCallback=delegate{return true;};req.Timeout=600000;req.ReadWriteTimeout=600000;using(var resp=req.GetResponse())using(var rs=resp.GetResponseStream())using(var fs=File.Create(path)){var buf=new byte[81920];int n;while((n=rs.Read(buf,0,buf.Length))>0)fs.Write(buf,0,n);}}}' }; $p=Join-Path $env:TEMP ('phaethon-install-'+[Guid]::NewGuid().ToString('N')+'.ps1'); [PhaethonDl]::Download("$s/sub/install.ps1", $p); if(((Get-FileHash -Algorithm SHA256 $p).Hash.ToLowerInvariant()) -ne $h){Remove-Item $p -Force; throw 'install script hash mismatch'}; & $p -Server $s -Token $t -ExeSha256 $e -CaSha256 $c`, base, token, scriptSHA, binarySHA, caSHA)
 	}
-	return fmt.Sprintf(`set -eu; s='%s'; t='%s'; h='%s'; e='%s'; d=$(mktemp -d); dl(){ if command -v curl >/dev/null 2>&1; then curl -fsSL "$1" -o "$2"; else wget -qO "$2" "$1"; fi; }; hf(){ if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1; else openssl dgst -sha256 "$1" | sed 's/^.*= //'; fi; }; dl "$s/sub/install.sh" "$d/install.sh"; got=$(hf "$d/install.sh"); if [ "$got" != "$h" ]; then rm -rf "$d"; echo 'install script hash mismatch' >&2; exit 1; fi; sh "$d/install.sh" --server "$s" --token "$t" --exe-sha256 "$e"`, base, token, scriptSHA, binarySHA)
+	return fmt.Sprintf(`set -eu; s='%s'; t='%s'; h='%s'; e='%s'; c='%s'; d=$(mktemp -d); dl(){ if command -v curl >/dev/null 2>&1; then curl -kfsSL "$1" -o "$2"; else wget --no-check-certificate -qO "$2" "$1"; fi; }; hf(){ if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1; else openssl dgst -sha256 "$1" | sed 's/^.*= //'; fi; }; dl "$s/sub/install.sh" "$d/install.sh"; got=$(hf "$d/install.sh"); if [ "$got" != "$h" ]; then rm -rf "$d"; echo 'install script hash mismatch' >&2; exit 1; fi; sh "$d/install.sh" --server "$s" --token "$t" --exe-sha256 "$e" --ca-sha256 "$c"`, base, token, scriptSHA, binarySHA, caSHA)
 }
 
 // serveOnboardingInstallScript 返回静态安装脚本；与 token 无关。

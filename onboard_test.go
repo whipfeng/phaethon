@@ -7,10 +7,15 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"phaethon/pkg/signing"
 )
@@ -220,7 +226,7 @@ func TestOnboardTokenHolderIsNotTargetNode(t *testing.T) {
 	t.Cleanup(func() { newOnboardHTTPClient = oldClient })
 
 	token := "pho_ylaio~" + strings.Repeat("k", 32)
-	err := performOnboard(srv.URL, token, t.TempDir(), true)
+	err := performOnboard(srv.URL, token, "", t.TempDir(), true)
 	if err == nil {
 		t.Fatal("expected failure after manifest")
 	}
@@ -487,4 +493,96 @@ func TestSafeOnboardAssetName(t *testing.T) {
 			t.Errorf("%q accepted", name)
 		}
 	}
+}
+
+// 私网 CA、无 SAN 的 mesh 入口：系统根一定不认，只有带外 --ca-sha256
+// 能建立会话。验证 ca.crt 指纹不符会拒绝，指纹正确则继续到后续校验。
+func TestOnboardPinsOutOfBandCA(t *testing.T) {
+	ca, caKey, caPEM := testOnboardIssueCA(t)
+	caSHA := sha256.Sum256(ca.Raw)
+	token := "pho_n1~" + strings.Repeat("s", 32)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/sub/"+token+"/ca.crt", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(caPEM)
+	})
+	mux.HandleFunc("/sub/"+token+"/manifest.json", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"node_id":    "n1",
+			"ca_sha256":  hex.EncodeToString(caSHA[:]),
+			"expires_at": nil,
+			"bundle": map[string]interface{}{
+				"name":   "bundle.enc",
+				"sha256": strings.Repeat("a", 64),
+				"size":   16,
+			},
+		})
+	})
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{testOnboardIssueCert(t, ca, caKey)}}
+	srv.StartTLS()
+	defer srv.Close()
+
+	// 不带指纹：系统根不认，应在 TLS 阶段失败。
+	if err := performOnboard(srv.URL, token, "", t.TempDir(), true); err == nil ||
+		!strings.Contains(err.Error(), "certificate") {
+		t.Fatalf("system-root-only path accepted private CA entry: %v", err)
+	}
+	// 指纹不符：拒绝 ca.crt。
+	if err := performOnboard(srv.URL, token, strings.Repeat("0", 64), t.TempDir(), true); err == nil ||
+		!strings.Contains(err.Error(), "指纹") {
+		t.Fatalf("wrong ca fingerprint accepted: %v", err)
+	}
+	// 指纹正确：TLS 通过带外锚定，失败点前移到本地二进制自证。
+	err := performOnboard(srv.URL, token, hex.EncodeToString(caSHA[:]), t.TempDir(), true)
+	if err == nil || !strings.Contains(err.Error(), "binary") {
+		t.Fatalf("pinned CA did not establish session: %v", err)
+	}
+}
+
+func testOnboardIssueCA(t *testing.T) (*x509.Certificate, ed25519.PrivateKey, []byte) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-mesh-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert, priv, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+// 无 SAN、CN=nodeid：与真实 mesh 节点证书形状一致。
+func testOnboardIssueCert(t *testing.T, ca *x509.Certificate, caKey ed25519.PrivateKey) tls.Certificate {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "n1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, pub, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
 }

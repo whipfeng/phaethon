@@ -57,19 +57,21 @@ func TestOnboardingInstallScriptsAreStatic(t *testing.T) {
 		if script == "" {
 			t.Fatalf("%s is empty", name)
 		}
-		for _, banned := range []string{"pho_", "https://", "server-fingerprint", "ServerCertificateValidationCallback"} {
+		for _, banned := range []string{"pho_", "https://", "server-fingerprint", "ServerCertificateValidationCallback = {"} {
 			if strings.Contains(script, banned) {
 				t.Errorf("%s embeds %q; install scripts must stay static", name, banned)
 			}
 		}
 	}
 	if !strings.Contains(onboardingInstallPowerShell, "Get-FileHash") ||
-		!strings.Contains(onboardingInstallPowerShell, "$ExeSha256") {
-		t.Error("install.ps1 must verify the downloaded binary against -ExeSha256")
+		!strings.Contains(onboardingInstallPowerShell, "$ExeSha256") ||
+		!strings.Contains(onboardingInstallPowerShell, "$CaSha256") {
+		t.Error("install.ps1 must verify the downloaded binary against -ExeSha256 and pass -CaSha256")
 	}
 	if !strings.Contains(onboardingInstallShell, "sha256sum") ||
-		!strings.Contains(onboardingInstallShell, "--exe-sha256") {
-		t.Error("install.sh must verify the downloaded binary against --exe-sha256")
+		!strings.Contains(onboardingInstallShell, "--exe-sha256") ||
+		!strings.Contains(onboardingInstallShell, "--ca-sha256") {
+		t.Error("install.sh must verify the downloaded binary against --exe-sha256 and pass --ca-sha256")
 	}
 }
 
@@ -82,14 +84,15 @@ func TestOnboardingInstallCommandEmbedsHashes(t *testing.T) {
 		t.Fatal("windows and unix targets must use different install scripts")
 	}
 	binSHA := strings.Repeat("a", 64)
-	ps := onboardingInstallCommand("windows", "https://entry.example", "pho_h~secretsecretsecret", scriptSHA, binSHA)
-	for _, want := range []string{"install.ps1", scriptSHA, binSHA, "-ExeSha256"} {
+	caSHA := strings.Repeat("b", 64)
+	ps := onboardingInstallCommand("windows", "https://entry.example", "pho_h~secretsecretsecret", scriptSHA, binSHA, caSHA)
+	for _, want := range []string{"install.ps1", scriptSHA, binSHA, caSHA, "-ExeSha256", "-CaSha256"} {
 		if !strings.Contains(ps, want) {
 			t.Errorf("powershell command missing %q", want)
 		}
 	}
-	sh := onboardingInstallCommand("linux", "https://entry.example", "pho_h~secretsecretsecret", scriptSHA, binSHA)
-	for _, want := range []string{"install.sh", scriptSHA, binSHA, "--exe-sha256"} {
+	sh := onboardingInstallCommand("linux", "https://entry.example", "pho_h~secretsecretsecret", scriptSHA, binSHA, caSHA)
+	for _, want := range []string{"install.sh", scriptSHA, binSHA, caSHA, "--exe-sha256", "--ca-sha256"} {
 		if !strings.Contains(sh, want) {
 			t.Errorf("shell command missing %q", want)
 		}

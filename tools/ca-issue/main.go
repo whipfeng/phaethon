@@ -45,6 +45,12 @@ const (
 	opsFile = "ops.json"
 	// nodeIDTTL 证书有效期；轮换走 issue --renew（旧证书登记层面失效）。
 	nodeIDTTL = 365 * 24 * time.Hour
+
+	// 中间 CA 角色：node-issuing 只签 leaf，message-signing 只签 roster/policy。
+	// 两把私钥分离，任一失陷都不能越权。
+	roleNodeIssuing    = "node-issuing"
+	roleMessageSigning = "message-signing"
+	intermediateTTL    = 5 * 365 * 24 * time.Hour
 )
 
 // rosterEpochFlag 名单 epoch 缺省值：Unix 秒（部署机时钟单调，足够防回退）。
@@ -103,7 +109,14 @@ func main() {
 	epoch := fs.Uint64("epoch", defaultRosterEpoch(), "名单/策略 epoch（必须大于全网当前值）")
 	in := fs.String("in", filepath.Join("scripts", ".ca", "policy-src.json"), "策略源文件（policy 用：entries 列表，无签名）")
 	certPath := fs.String("cert", "", "运维证书路径（ops 用）")
-	if err := fs.Parse(os.Args[2:]); err != nil {
+	role := fs.String("role", "", "中间 CA 角色（intermediate 用：node-issuing|message-signing）")
+	issuer := fs.String("issuer", "", "leaf 签发者（issue 用：缺省根 CA，推荐 node-issuing）")
+	signer := fs.String("signer", "", "roster/policy 签名者（缺省根 CA，推荐 message-signing）")
+	flagArgs := os.Args[2:]
+	if cmd == "intermediate" && len(flagArgs) > 0 && flagArgs[0] == "create" {
+		flagArgs = flagArgs[1:]
+	}
+	if err := fs.Parse(flagArgs); err != nil {
 		usage()
 		os.Exit(2)
 	}
@@ -120,7 +133,12 @@ func main() {
 		if outDir == "" {
 			outDir = filepath.Join("dist", "identity", *node)
 		}
-		err = cmdIssue(*caDir, *node, outDir, *renew, sans)
+		err = cmdIssue(*caDir, *node, outDir, *renew, sans, *issuer)
+	case "intermediate":
+		if *role == "" {
+			fatal("intermediate 需要 --role node-issuing|message-signing")
+		}
+		err = cmdIntermediateCreate(*caDir, *role)
 	case "retire":
 		if *node == "" {
 			fatal("retire 需要 --node <nodeID>")
@@ -143,9 +161,9 @@ func main() {
 	case "list":
 		err = cmdList(*caDir)
 	case "roster":
-		err = cmdRoster(*caDir, *epoch, *out)
+		err = cmdRoster(*caDir, *epoch, *out, *signer)
 	case "policy":
-		err = cmdPolicy(*caDir, *in, *out, *epoch)
+		err = cmdPolicy(*caDir, *in, *out, *epoch, *signer)
 	default:
 		usage()
 		os.Exit(2)
@@ -156,7 +174,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "用法: ca-issue <init|issue|retire|revoke|list|roster|policy|ops> [--ca-dir DIR] [--node ID] [--out DIR|FILE] [--in FILE] [--cert FILE] [--renew] [--san NAME|IP ...] [--epoch N]")
+	fmt.Fprintln(os.Stderr, "用法: ca-issue <init|issue|intermediate|retire|revoke|list|roster|policy|ops> [--ca-dir DIR] [--node ID] [--out DIR|FILE] [--in FILE] [--cert FILE] [--role ROLE] [--issuer ROLE] [--signer ROLE] [--renew] [--san NAME|IP ...] [--epoch N]")
 }
 
 func fatal(format string, args ...interface{}) {
@@ -218,13 +236,149 @@ func cmdInit(caDir string) error {
 	return nil
 }
 
-func cmdIssue(caDir, nodeID, outDir string, renew bool, sans []string) error {
+// cmdIntermediateCreate 由离线根签发一张 pathlen:0 的中间 CA。
+// node-issuing 只签 leaf（serverAuth/clientAuth）；message-signing 只签
+// roster/policy（codeSigning EKU）。两把私钥分离，避免单点越权。
+func cmdIntermediateCreate(caDir, role string) error {
+	if role != roleNodeIssuing && role != roleMessageSigning {
+		return fmt.Errorf("未知角色 %q（可选 node-issuing|message-signing）", role)
+	}
+	rootKey, rootCert, err := loadCA(caDir)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(caDir, role)
+	keyPath := filepath.Join(dir, role+".key")
+	if _, err := os.Stat(keyPath); err == nil {
+		return fmt.Errorf("中间 CA %s 已存在（%s），拒绝覆盖", role, keyPath)
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return fmt.Errorf("generate %s key: %w", role, err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 80))
+	if err != nil {
+		return fmt.Errorf("generate serial: %w", err)
+	}
+	notAfter := time.Now().Add(intermediateTTL)
+	if rootCert.NotAfter.Before(notAfter) {
+		notAfter = rootCert.NotAfter.Add(-time.Minute)
+	}
+	eku := []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}
+	if role == roleMessageSigning {
+		eku = []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning}
+	}
+	tpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "phaethon-" + role, Organization: []string{"phaethon"}},
+		NotBefore:             time.Now().Add(-time.Minute),
+		NotAfter:              notAfter,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		MaxPathLen:            0,
+		MaxPathLenZero:        true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           eku,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, rootCert, &key.PublicKey, rootKey)
+	if err != nil {
+		return fmt.Errorf("create %s cert: %w", role, err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return err
+	}
+	if err := writePEM(keyPath, "PRIVATE KEY", keyDER, 0600); err != nil {
+		return err
+	}
+	if err := writePEM(filepath.Join(dir, role+".crt"), "CERTIFICATE", der, 0644); err != nil {
+		return err
+	}
+	fmt.Printf("中间 CA 已生成: %s（CN=phaethon-%s，pathlen:0，至 %s）\n", dir, role, notAfter.Format("2006-01-02"))
+	fmt.Printf("发布节点时把 %s.crt 作为 identity/roster-ca.crt（message-signing 角色）。\n", role)
+	return nil
+}
+
+// loadSigner 选择签名私钥：signer 为空沿用根 CA，否则必须是期望的角色。
+func loadSigner(caDir, signer, want string) (*ecdsa.PrivateKey, *x509.Certificate, error) {
+	if signer == "" {
+		return loadCA(caDir)
+	}
+	return loadRole(caDir, signer, want)
+}
+
+// loadRole 读取中间 CA 的私钥与证书，并校验角色。
+func loadRole(caDir, role, want string) (*ecdsa.PrivateKey, *x509.Certificate, error) {
+	if role != want {
+		return nil, nil, fmt.Errorf("角色 %q 不能用于该操作（需要 %s）", role, want)
+	}
+	dir := filepath.Join(caDir, role)
+	keyPEM, err := os.ReadFile(filepath.Join(dir, role+".key"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("读取 %s: %w（先执行 ca-issue intermediate --role %s）", role, err, role)
+	}
+	certPEM, err := os.ReadFile(filepath.Join(dir, role+".crt"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("读取 %s 证书: %w", role, err)
+	}
+	keyBlock, _ := pem.Decode(keyPEM)
+	if keyBlock == nil {
+		return nil, nil, fmt.Errorf("%s.key 无 PEM 内容", role)
+	}
+	keyAny, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse %s.key: %w", role, err)
+	}
+	key, ok := keyAny.(*ecdsa.PrivateKey)
+	if !ok {
+		return nil, nil, fmt.Errorf("%s.key 类型 %T 非 ECDSA", role, keyAny)
+	}
+	certBlock, _ := pem.Decode(certPEM)
+	if certBlock == nil {
+		return nil, nil, fmt.Errorf("%s.crt 无 PEM 内容", role)
+	}
+	cert, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !cert.IsCA {
+		return nil, nil, fmt.Errorf("%s.crt 不是 CA 证书", role)
+	}
+	if !publicKeyMatches(key, cert) {
+		return nil, nil, fmt.Errorf("%s.key 与 %s.crt 不匹配", role, role)
+	}
+	return key, cert, nil
+}
+
+func publicKeyMatches(key *ecdsa.PrivateKey, cert *x509.Certificate) bool {
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	return ok && pub.Equal(&key.PublicKey)
+}
+
+func cmdIssue(caDir, nodeID, outDir string, renew bool, sans []string, issuer string) error {
 	if err := validateNodeID(nodeID); err != nil {
 		return err
 	}
-	caKey, caCert, err := loadCA(caDir)
-	if err != nil {
-		return err
+	// 签发者：缺省根 CA（兼容旧流程）；指定 intermediate 时用对应角色私钥，
+	// 并把中间证书一并写入 node.crt（leaf + intermediates）。
+	var signKey *ecdsa.PrivateKey
+	var signCert *x509.Certificate
+	if issuer != "" {
+		var err error
+		signKey, signCert, err = loadRole(caDir, issuer, roleNodeIssuing)
+		if err != nil {
+			return err
+		}
+	} else {
+		var err error
+		signKey, signCert, err = loadCA(caDir)
+		if err != nil {
+			return err
+		}
 	}
 	reg, err := loadRegistry(caDir)
 	if err != nil {
@@ -260,7 +414,7 @@ func cmdIssue(caDir, nodeID, outDir string, renew bool, sans []string) error {
 		DNSNames:     dnsNames,
 		IPAddresses:  ipAddrs,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tpl, caCert, &key.PublicKey, caKey)
+	der, err := x509.CreateCertificate(rand.Reader, tpl, signCert, &key.PublicKey, signKey)
 	if err != nil {
 		return fmt.Errorf("issue cert: %w", err)
 	}
@@ -275,7 +429,11 @@ func cmdIssue(caDir, nodeID, outDir string, renew bool, sans []string) error {
 	if err := writePEM(filepath.Join(outDir, "node.key"), "PRIVATE KEY", keyDER, 0600); err != nil {
 		return err
 	}
-	if err := writePEM(filepath.Join(outDir, "node.crt"), "CERTIFICATE", der, 0644); err != nil {
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if issuer != "" {
+		certPEM = append(certPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: signCert.Raw})...)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "node.crt"), certPEM, 0644); err != nil {
 		return err
 	}
 	caPEM, err := os.ReadFile(filepath.Join(caDir, caCertFile))
@@ -445,11 +603,11 @@ func splitSANs(sans []string) ([]string, []net.IP) {
 
 // cmdRoster 从登记清单的 active/retiring 条目生成 CA 签名的名单（identity.RosterLSA），
 // 输出 JSON（--out 指定文件；缺省打印 stdout）。注入全网走节点 admin API。
-func cmdRoster(caDir string, epoch uint64, outPath string) error {
+func cmdRoster(caDir string, epoch uint64, outPath, signer string) error {
 	if epoch == 0 {
 		return fmt.Errorf("名单 epoch 必须为正")
 	}
-	caKey, _, err := loadCA(caDir)
+	signKey, _, err := loadSigner(caDir, signer, roleMessageSigning)
 	if err != nil {
 		return err
 	}
@@ -481,7 +639,7 @@ func cmdRoster(caDir string, epoch uint64, outPath string) error {
 		Entries:  entries,
 		IssuedAt: time.Now().UTC().Format(time.RFC3339),
 	}
-	if err := identity.SignRoster(caKey, &roster); err != nil {
+	if err := identity.SignRoster(signKey, &roster); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(roster, "", "  ")
@@ -497,11 +655,11 @@ func cmdRoster(caDir string, epoch uint64, outPath string) error {
 
 // cmdPolicy 读取 operator 维护的授权源（PolicyLSA 的 entries，无签名），
 // 规范化后由 CA 签名并输出。源文件不入网；产物经 admin API 全网下发。
-func cmdPolicy(caDir, inPath, outPath string, epoch uint64) error {
+func cmdPolicy(caDir, inPath, outPath string, epoch uint64, signer string) error {
 	if epoch == 0 {
 		return fmt.Errorf("策略 epoch 必须为正")
 	}
-	caKey, _, err := loadCA(caDir)
+	signKey, _, err := loadSigner(caDir, signer, roleMessageSigning)
 	if err != nil {
 		return err
 	}
@@ -521,7 +679,7 @@ func cmdPolicy(caDir, inPath, outPath string, epoch uint64) error {
 	if err := identity.NormalizePolicy(&policy); err != nil {
 		return err
 	}
-	if err := identity.SignPolicy(caKey, &policy); err != nil {
+	if err := identity.SignPolicy(signKey, &policy); err != nil {
 		return err
 	}
 	out, err := json.MarshalIndent(policy, "", "  ")

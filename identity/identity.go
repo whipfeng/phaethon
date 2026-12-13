@@ -155,7 +155,17 @@ func Parse(certPEM, keyPEM, caPEM []byte) (*Identity, error) {
 		return nil, err
 	}
 
-	if _, err := leaf.Verify(x509.VerifyOptions{Roots: caPool}); err != nil {
+	// node.crt 允许携带中间 CA（leaf + intermediates）：用 ca.crt 作锚，
+	// 中间证书参与链构建。根直签的旧证书 chain[1:] 为空，行为不变。
+	interPool := x509.NewCertPool()
+	for _, der := range chain[1:] {
+		ic, ierr := x509.ParseCertificate(der)
+		if ierr != nil {
+			return nil, fmt.Errorf("%w: parse node.crt intermediate: %v", ErrInvalid, ierr)
+		}
+		interPool.AddCert(ic)
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: caPool, Intermediates: interPool}); err != nil {
 		return nil, fmt.Errorf("%w: certificate not signed by ca.crt: %v", ErrInvalid, err)
 	}
 

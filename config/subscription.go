@@ -2,6 +2,8 @@ package config
 
 import (
 	"crypto/md5"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -16,16 +18,22 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// FetchSubscription downloads subscription content from URL.
-// If dialFunc is provided, HTTP requests will go through the proxy.
+// FetchSubscription downloads subscription content from URL using the system
+// trust store. If dialFunc is provided, HTTP requests will go through the proxy.
 func FetchSubscription(subURL string, dialFunc func(network, addr string) (net.Conn, error)) (string, error) {
-	var client *http.Client
-	if dialFunc != nil {
-		transport := &http.Transport{Dial: dialFunc}
-		client = &http.Client{Timeout: 30 * time.Second, Transport: transport}
-	} else {
-		client = &http.Client{Timeout: 30 * time.Second}
+	return FetchSubscriptionWithRoots(subURL, dialFunc, nil)
+}
+
+// FetchSubscriptionWithRoots downloads subscription content trusting rootCAs in
+// addition to the system pool. Subscription endpoints are often mesh nodes whose
+// certificates are issued by the mesh CA and therefore not in the OS trust store.
+// A nil rootCAs keeps the default system-only behavior.
+func FetchSubscriptionWithRoots(subURL string, dialFunc func(network, addr string) (net.Conn, error), rootCAs *x509.CertPool) (string, error) {
+	transport := &http.Transport{Dial: dialFunc}
+	if rootCAs != nil {
+		transport.TLSClientConfig = &tls.Config{RootCAs: rootCAs}
 	}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: transport}
 	req, err := http.NewRequest("GET", subURL, nil)
 	if err != nil {
 		return "", err

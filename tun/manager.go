@@ -1080,6 +1080,11 @@ func (e *Manager) readLoop() {
 		pktBuf := getPooledPktBuf(n)
 		copy(pktBuf, readBuf[:n])
 
+		// Clamp the MSS a LAN peer advertises before it is forwarded into the
+		// mesh: the overlay TUN MTU is smaller than the peer's NIC MTU, and a
+		// forwarded flow never reaches a TCP endpoint that could derive it.
+		mesh.ClampTCPSMSS(pktBuf[:n], OverlayMTU)
+
 		// NAT is handled by gVisor iptables SNAT (configured in netstack)
 
 		// Debug: log first TCP packets to see what readLoop receives

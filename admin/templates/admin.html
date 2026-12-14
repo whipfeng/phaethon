@@ -13,6 +13,10 @@
             <div class="text-muted" style="font-family:monospace;" id="admin-addr-view">-</div>
         </div>
         <div class="form-group">
+            <label data-i18n="admin.meshOnly">Mesh Only</label>
+            <div class="text-muted" id="admin-mesh-only-view">-</div>
+        </div>
+        <div class="form-group">
             <label data-i18n="admin.authEnabled">Enable Authentication</label>
             <div class="text-muted" id="admin-auth-view">-</div>
         </div>
@@ -133,6 +137,13 @@
                     <label data-i18n="admin.addr">Listen Address</label>
                     <input type="text" id="admin-addr" class="form-control" placeholder="e.g., 0.0.0.0:39999">
                     <small class="text-muted" data-i18n="admin.addrHelp">Format: host:port. Use 0.0.0.0 to listen on all interfaces.</small>
+                </div>
+                <div class="form-group">
+                    <label>
+                        <input type="checkbox" id="admin-mesh-only">
+                        <span data-i18n="admin.meshOnly">Mesh Only</span>
+                    </label>
+                    <small class="text-muted" data-i18n="admin.meshOnlyHelp">No OS listener; console reachable only via the mesh (nodeid.phn:443). Takes effect after restart.</small>
                 </div>
                 <div class="form-group">
                     <label>
@@ -589,9 +600,13 @@
             if (!res.ok) return;
             const admin = await res.json();
             document.getElementById('admin-addr').value = admin.Addr || '';
+            document.getElementById('admin-mesh-only').checked = admin.MeshOnly || false;
             document.getElementById('admin-auth-enabled').checked = admin.AuthEnabled || false;
             document.getElementById('admin-username').value = admin.Username || '';
             document.getElementById('admin-addr-view').textContent = admin.Addr || '-';
+            document.getElementById('admin-mesh-only-view').textContent = admin.MeshOnly
+                ? (typeof i18n !== 'undefined' ? i18n.t('admin.meshOnlyOn') : 'Mesh only')
+                : (typeof i18n !== 'undefined' ? i18n.t('admin.meshOnlyOff') : 'OS + Mesh');
             const authView = document.getElementById('admin-auth-view');
             authView.textContent = admin.AuthEnabled ? '已启用' : '已关闭';
             authView.style.color = admin.AuthEnabled ? 'var(--success)' : 'var(--danger)';
@@ -639,12 +654,14 @@
         }
 
         try {
+            const meshOnly = document.getElementById('admin-mesh-only').checked;
             const authEnabled = document.getElementById('admin-auth-enabled').checked;
             const username = document.getElementById('admin-username').value.trim();
             const newPassword = document.getElementById('admin-password').value;
 
             const body = {
                 addr: addr,
+                'mesh-only': meshOnly,
                 'auth-enabled': authEnabled,
                 username: username
             };
@@ -667,6 +684,9 @@
             statusEl.style.color = 'var(--success)';
             document.getElementById('admin-password').value = '';
             document.getElementById('admin-addr-view').textContent = addr;
+            document.getElementById('admin-mesh-only-view').textContent = meshOnly
+                ? (typeof i18n !== 'undefined' ? i18n.t('admin.meshOnlyOn') : 'Mesh only')
+                : (typeof i18n !== 'undefined' ? i18n.t('admin.meshOnlyOff') : 'OS + Mesh');
             const authView = document.getElementById('admin-auth-view');
             authView.textContent = authEnabled ? '已启用' : '已关闭';
             authView.style.color = authEnabled ? 'var(--success)' : 'var(--danger)';

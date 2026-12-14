@@ -2,6 +2,7 @@ package admin
 
 import (
 	"bytes"
+	"compress/gzip"
 	"fmt"
 	"io"
 	"net/http"
@@ -156,10 +157,11 @@ func (s *AdminServer) meshProxyTarget(node string) (string, http.RoundTripper, e
 }
 
 // injectProxyMarker 在目标 HTML 的 head 里注入嵌入标记，供前端判断“我正在被反代”，
-// 并给出平级跳转的相对前缀。只处理已解压的 text/html。
+// 并给出平级跳转的相对前缀。上游可能是 gzip 编码，注入前解压、注入后按原编码回压，
+// 以免压缩页面丢失标记（反代后的站内跳转会退回绝对地址）。
 func injectProxyMarker(resp *http.Response, node, siblingPrefix string) {
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if !strings.Contains(ct, "text/html") || resp.Header.Get("Content-Encoding") != "" {
+	if !strings.Contains(ct, "text/html") {
 		return
 	}
 	body, err := io.ReadAll(resp.Body)
@@ -167,6 +169,26 @@ func injectProxyMarker(resp *http.Response, node, siblingPrefix string) {
 		return
 	}
 	_ = resp.Body.Close()
+	restore := func() { resp.Body = io.NopCloser(bytes.NewReader(body)) }
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+
+	enc := strings.ToLower(resp.Header.Get("Content-Encoding"))
+	switch enc {
+	case "":
+	case "gzip":
+		zr, err := gzip.NewReader(bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		plain, err := io.ReadAll(zr)
+		_ = zr.Close()
+		if err != nil {
+			return
+		}
+		body = plain
+	default:
+		return
+	}
 
 	marker := fmt.Sprintf(`<script>window.__PH_MESH_PROXY={node:%q,siblingPrefix:%q};</script>`,
 		node, siblingPrefix)
@@ -179,10 +201,19 @@ func injectProxyMarker(resp *http.Response, node, siblingPrefix string) {
 		body = append([]byte(marker), body...)
 	}
 
+	if enc == "gzip" {
+		z, err := gzipBytes(body)
+		if err != nil {
+			restore()
+			return
+		}
+		body = z
+		resp.Header.Set("Content-Encoding", "gzip")
+	}
+
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.ContentLength = int64(len(body))
 	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
-	resp.Header.Del("Content-Encoding")
 }
 
 // rewriteProxyLocation 把目标节点的站内跳转改写到前缀下。

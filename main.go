@@ -3312,15 +3312,18 @@ func refreshSubscription(sub *config.Subscription) error {
 	var content string
 	var err error
 	var fromDB bool
+	// Subscription endpoints are frequently mesh nodes serving certs from the
+	// mesh CA, which the OS trust store does not contain.
+	roots := identity.Current().RootCAs()
 	if proxy != nil && proxy.Type != config.ProxyDIRECT && proxy.Type != config.ProxyREJECT {
 		dialFunc := func(network, addr string) (net.Conn, error) {
 			host, portStr, _ := net.SplitHostPort(addr)
 			port, _ := strconv.Atoi(portStr)
 			return dialer.ChainDial(proxy, host, port)
 		}
-		content, err = config.FetchSubscription(sub.URL, dialFunc)
+		content, err = config.FetchSubscriptionWithRoots(sub.URL, dialFunc, roots)
 	} else {
-		content, err = config.FetchSubscription(sub.URL, nil)
+		content, err = config.FetchSubscriptionWithRoots(sub.URL, nil, roots)
 	}
 
 	var proxies []*config.Proxy

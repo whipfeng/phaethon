@@ -1587,9 +1587,8 @@ func enqueueWriteReq(peer *Peer, req writeReq) error {
 	// 2. DNS packets (UDP port 53) -> dnsQueue (second highest)
 	// 3. All other data -> dataQueues[flowHash] (DRR fair scheduling); pure
 	//    TCP ACKs ride here too: their sparse queue is served every DRR round.
-	// The DNS classifier parses the payload as an IP header, so they
-	// must only run on mesh data frames — JSON control payloads riding the
-	// data queue (Phase C pings) would otherwise be misclassified.
+	// The DNS classifier parses the payload as an IP header, so it must only
+	// run on mesh data frames — JSON control payloads would be misclassified.
 	var ch chan writeReq
 	isDNS := false
 	dataQueueIdx := -1
@@ -3182,11 +3181,11 @@ type pingSample struct {
 // outcomes (design §4.3): stale pending pings resolved as losses, pongs as
 // acks, send failures roll back without entering the window.
 //
-// Phase C: pings travel the data queue, so a congested link delays pongs
-// past pingTimeout. Timeout verdicts enter a lateGrace window instead of
-// being final; a pong arriving within the grace overturns its sample
-// (acked=true, consecutiveLost reset, full RTT recorded — the congestion
-// signal stays in SRTT while lossRate only reflects real loss).
+// Pings travel the control queue, but a congested wire can still delay a pong
+// past pingTimeout (carrier RTO backoff). Timeout verdicts enter a lateGrace
+// window instead of being final; a pong arriving within the grace overturns
+// its sample (acked=true, consecutiveLost reset, full RTT recorded), so
+// lossRate only reflects real loss rather than wire congestion.
 type pingTracker struct {
 	mu              sync.Mutex
 	pendingPings    map[uint32]time.Time // seq -> send time (in flight)
@@ -3604,12 +3603,13 @@ func (m *P2PManager) sendPing(peer *Peer) {
 		Seq:       seq,
 	}
 	data, _ := json.Marshal(ping)
-	// Phase C: ping rides the data queue so its SRTT reflects data-plane
-	// queuing. Pong stays on the priority queue (round trip ≈ base RTT +
-	// forward queuing). A RED/enqueue rejection rolls back via cancelPing.
+	// Pings ride the control (priority) queue. The link metric must measure
+	// path RTT, not this node's own data-queue backlog: a ping queued behind
+	// bulk makes the busy link look worse and SPF abandons it mid-flow.
+	// Congestion is signalled by pacing/loss, not by the routing metric.
 	// pingSeq lets the writer mark the frame on-wire for cross-generation loss
 	// accounting (a ping rejected or still parked locally is not link loss).
-	if err := enqueueWriteReq(peer, writeReq{frameType: frame.FrameLinkPing, data: data, pingSeq: seq}); err != nil {
+	if err := enqueueWriteReq(peer, writeReq{frameType: frame.FrameLinkPing, data: data, isControl: true, pingSeq: seq}); err != nil {
 		// Send failure: frame never entered the wire, roll back without counting
 		peer.pingTracker.cancelPing(seq)
 		util.LogModuleDebug("p2p", "[P2P] ping enqueue failed for %s: %v", peer.ID, err)

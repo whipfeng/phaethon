@@ -141,3 +141,21 @@ Cost     = (SRTT + SojournMs) / max(1 - lossEff, 0.01) / confidence + hopPenalty
 | 切换迟滞 | 15% | 新路径需优于现路径 15% 才换 |
 | 迟到宽限 | 30s | pingTimeout 的 6 倍 |
 | confidence 时间常数 | 1 分钟 | 复用现有 calculateConfidence |
+
+## 2026-12-14 修订：撤销 Phase C 与 sojourn 入 cost
+
+现场（gg→ylaio 拉包 65s）实锤：载荷把这条 leg 的 cost 抬到 48–59、SPF 离开后
+流量转 TCP，形成选路翻盘。根因是 **cost 与载荷耦合**（ping 走数据队列 +
+sojourn 计入 cost）。标准做法是 SPF 的 link cost 必须与负载无关：
+
+1. `sendPing` **回归 control 优先队列**（撤销 Phase C 的数据队列化）。
+   链路 cost 度量路径 RTT，不掺入本机数据队列自身堆积。
+2. `linkCost` **不再累加 sojourn**；egress sojourn / 瞬时 SRTT 只做观测字段。
+3. 路由时延改用 `PeerQuality.RoutingStats()` 的 **rttFloor**：10 个 1 分钟
+   bucket 的最小 RTT（与 `laneFlow` 基础时延同款），丢包用 10s 采样、α=0.2
+   的 `lossEMA`。这样链路 cost 对小流量探针与 bulk 无关。
+4. A4 的 15% 源端死区、A2 confidence、A3 hopPenalty 保持不变；环路自由仍
+   依赖纯 SPF，不额外引入路由抖动抑制。
+
+回归测试见 `mesh/quality_routing_stability_test.go`。issue 记录见
+`docs/issues/mesh-leg-uplink-shaping.md` §5。

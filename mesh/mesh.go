@@ -1997,7 +1997,7 @@ func (m *MeshManager) GetFullTopology() map[string]interface{} {
 				if gossipLink.Cost > 0 {
 					cost = float64(gossipLink.Cost)
 				} else if gossipLink.SRTT > 0 {
-					cost = linkCost(gossipLink.SRTT, gossipLink.LossRate, gossipLink.RetransRate, gossipLink.DropRate, gossipLink.SojournMs, 1.0)
+					cost = linkCost(gossipLink.SRTT, gossipLink.LossRate, gossipLink.RetransRate, gossipLink.DropRate, 1.0)
 				}
 				links = append(links, FullTopologyLink{
 					LocalSeq:     gossipLink.LocalSeq,
@@ -4274,16 +4274,17 @@ func (m *MeshManager) selectBestPeers(candidates []PeerWithHop, dstIP net.IP) []
 
 // linkCostForPeer computes the Dijkstra-consistent link cost for a peer's
 // link (same linkCost metric, so first-hop link choice matches the path
-// cost calculation — including egress dropRate/sojourn and confidence).
+// cost calculation). The RTT input is the queue-free 10-minute floor, not the
+// live SRTT: a link must not get more expensive because it is carrying traffic.
 func linkCostForPeer(m *MeshManager, peer PeerSender) (cost float64, hasData bool) {
 	quality := m.qualityTracker.Get(peer.GetNodeID(), peer.GetLocalSeq())
-	avgRTT, loss, _, confidence := quality.StatsWithConfidence()
-	dropRate, sojournMs := quality.EgressStats()
+	rtt, loss, confidence := quality.RoutingStats()
+	dropRate, _ := quality.EgressStats()
 	retrans, _ := quality.RetransRate()
-	if avgRTT <= 0 {
+	if rtt <= 0 {
 		return 0, false
 	}
-	return linkCost(float64(avgRTT)/float64(time.Millisecond), loss, retrans, dropRate, sojournMs, confidence), true
+	return linkCost(float64(rtt)/float64(time.Millisecond), loss, retrans, dropRate, confidence), true
 }
 
 // getHopForPeer returns the hop count for a selected peer from the candidates list.
@@ -4495,7 +4496,7 @@ func (m *MeshManager) buildTopologyGraph(allPeers []*PeerInfo, lsas []*NodeLSA) 
 				if gossipLink.Cost > 0 {
 					cost = float64(gossipLink.Cost)
 				} else if gossipLink.SRTT > 0 {
-					cost = linkCost(gossipLink.SRTT, gossipLink.LossRate, gossipLink.RetransRate, gossipLink.DropRate, gossipLink.SojournMs, 1.0)
+					cost = linkCost(gossipLink.SRTT, gossipLink.LossRate, gossipLink.RetransRate, gossipLink.DropRate, 1.0)
 				}
 				link := &LinkQualityInfo{
 					From:      fromNode,
@@ -4581,17 +4582,21 @@ func (g *TopologyGraph) normaliseUndirectedLegMTU() {
 	}
 }
 
-// linkCost computes the per-link cost (design: link_quality_v2 §A2/§B):
+// linkCost computes the per-link cost (design: link_quality_v2 §A2/§B, revised
+// 2026-12-12):
 //
 //	lossEff = 1 - (1-lossPing)·(1-retransRate)·(1-dropRate)
-//	cost = (SRTT + SojournMs) / max(1-lossEff, 0.01) / confidence
+//	cost = RTTFloor / max(1-lossEff, 0.01) / confidence
 //
-// Locally-dropped frames never reached the peer, and retransmitted segments
-// are real link loss that TCP hides from the ping-level metric, so both
-// compose into the loss term; sojourn adds to SRTT (same unit). No unprobed
-// sentinel — a fresh tracker carries the 100ms prior with confidence 0.1,
-// yielding cost 1000.
-func linkCost(srtt, lossRate, retransRate, dropRate, sojournMs, confidence float64) float64 {
+// RTTFloor is the queue-free propagation baseline (10-minute minimum), not the
+// instantaneous SRTT: queueing delay under this link's own bulk traffic must
+// not raise its cost, or SPF abandons the carrier mid-flow and the reroute
+// itself becomes the instability (observed gg→ylaio leg flapping). Congestion
+// is handled by the transport (pacing); routing consumes only persistent loss.
+// Dropped frames never reached the peer, so drop stays in the loss term.
+// No unprobed sentinel — a fresh tracker carries the 100ms prior with
+// confidence 0.1, yielding cost 1000.
+func linkCost(rttMs, lossRate, retransRate, dropRate, confidence float64) float64 {
 	lossEff := 1.0 - (1.0-lossRate)*(1.0-retransRate)*(1.0-dropRate)
 	denom := 1.0 - lossEff
 	if denom < 0.01 {
@@ -4600,7 +4605,7 @@ func linkCost(srtt, lossRate, retransRate, dropRate, sojournMs, confidence float
 	if confidence <= 0 {
 		confidence = 0.01
 	}
-	return (srtt + sojournMs) / denom / confidence
+	return rttMs / denom / confidence
 }
 
 const (

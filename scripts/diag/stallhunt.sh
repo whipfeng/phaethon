@@ -14,9 +14,9 @@
 #   STALL_KEY_FILE    SSH private key path
 #   STALL_PEER        peer node domain (e.g. node-b.phn)
 #   STALL_PKG         package path on the peer
-#   STALL_QG_HOST     console base URL for the transit node (e.g. https://node-a.phn:39999)
+#   STALL_QG_HOST     console base URL for the transit node (e.g. https://node-a.phn, mesh domain always 443)
 #   STALL_LOCAL_HOST  console base URL for the local node (e.g. https://127.0.0.1:39999)
-#   STALL_PEER_RESOLVE optional curl --resolve value (e.g. node-b.phn:39999:<ip>)
+#   STALL_PEER_RESOLVE optional curl --resolve value (e.g. node-b.phn:443:<ip>)
 #
 # Usage: bash stallhunt.sh <run-id>
 # Output: <STALL_TEMP>/stall_report.txt on a stall.

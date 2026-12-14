@@ -1,7 +1,8 @@
 // apicall —— 运维用 mTLS admin API 调用器（跳过自签校验）。
 //
 // 用法：
-//	apicall -cert client-all.crt -key client-all.key -url https://node:39999/api/packages/pin
+//	apicall -cert client-all.crt -key client-all.key -url https://node.phn/api/packages/pin
+//	（mesh 域名固定 443，不写端口；只有直连 OS IP 时才用 admin 监听端口）
 //	apicall ... -method POST -body '{"k":"v"}'
 //	apicall ... -method POST -upload dist/x.pkg -field file   (multipart 上传)
 package main

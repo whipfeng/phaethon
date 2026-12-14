@@ -21,7 +21,8 @@ type PeerQuality struct {
 
 	// Egress health (Phase B): locally-observed forwarding health to this
 	// peer, pulled from the p2p layer's drop-window/sojourn measurement.
-	// Freshness is guaranteed by the periodic pull; no decay needed.
+	// Observation only — queueing delay is a congestion signal owned by the
+	// transport, not a link property SPF may route on (see RoutingStats).
 	dropRate  float64 // queue drop rate (0.0-1.0)
 	sojournMs float64 // EMA of enqueue→write delay (ms)
 
@@ -31,6 +32,21 @@ type PeerQuality struct {
 	tcpSegs, tcpRetrans uint64
 	tcpRate             float64
 	tcpHave             bool
+
+	// Routing metric inputs. The advertised/Dijkstra cost must be stable on
+	// the timescale of a bulk transfer, otherwise the link's own traffic
+	// inflates its cost and SPF abandons it mid-flow (positive feedback).
+	//   rttFloor: queue-free propagation baseline, min RTT per minute over the
+	//             last 10 minutes (same LEDBAT base-delay history as laneFlow).
+	//   lossEMA:  loss smoothed across ~1 minute of stats pulls so one loss
+	//             burst cannot re-advertise the link.
+	lossEMA    float64
+	lossSet    bool
+	rttFloor   [rttFloorBuckets]time.Duration
+	rttFloorAt time.Time
+
+	// clock is time.Now; tests override it to exercise the 10-minute floor.
+	clock func() time.Time
 
 	// Advertised link cost (gossip v2 G3 修订): the quantized Dijkstra cost
 	// flooded in this link's LSA. The 15% deadband around the advertised
@@ -42,6 +58,73 @@ type PeerQuality struct {
 // defaultAckRTT is the prior estimate for an unprobed link, injected as a
 // virtual first sample so upper layers never see a zero sentinel.
 const defaultAckRTT = 100 * time.Millisecond
+
+// Routing RTT baseline: minimum RTT per minute over the last 10 minutes. A
+// minimum is the queue-free propagation estimate: our own bulk traffic can
+// only add queueing delay, never remove propagation delay, so the floor stays
+// put while the link is busy and SPF keeps the carrier it already chose.
+const (
+	rttFloorBuckets   = 10
+	rttFloorBucketDur = time.Minute
+)
+
+// routingLossAlpha smooths the ping loss window across stats pulls (10s), so
+// the advertised cost reacts to persistent loss, not to a single burst.
+const routingLossAlpha = 0.2
+
+func (q *PeerQuality) now() time.Time {
+	if q.clock != nil {
+		return q.clock()
+	}
+	return time.Now()
+}
+
+// foldRTTFloorLocked keeps the per-minute RTT minima over the last 10 minutes.
+func (q *PeerQuality) foldRTTFloorLocked(rtt time.Duration, now time.Time) {
+	if rtt <= 0 {
+		return
+	}
+	if q.rttFloorAt.IsZero() || now.Sub(q.rttFloorAt) >= rttFloorBucketDur {
+		copy(q.rttFloor[1:], q.rttFloor[:rttFloorBuckets-1])
+		q.rttFloor[0] = rtt
+		q.rttFloorAt = now
+		return
+	}
+	if q.rttFloor[0] == 0 || rtt < q.rttFloor[0] {
+		q.rttFloor[0] = rtt
+	}
+}
+
+// rttFloorLocked returns the lowest observed RTT in the 10-minute window
+// (0 when the link has never been measured).
+func (q *PeerQuality) rttFloorLocked() time.Duration {
+	var m time.Duration
+	for _, b := range q.rttFloor {
+		if b > 0 && (m == 0 || b < m) {
+			m = b
+		}
+	}
+	return m
+}
+
+// RoutingStats returns the load-stable inputs for the routing metric: the
+// queue-free RTT floor and the long-window loss rate. Queueing delay and
+// egress queue depth are deliberately excluded — feeding them into SPF makes
+// a link punish itself under its own traffic, which is exactly the oscillation
+// the transport layer's pacing is meant to absorb.
+func (q *PeerQuality) RoutingStats() (rtt time.Duration, loss, confidence float64) {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	rtt = q.rttFloorLocked()
+	if rtt <= 0 {
+		// Preserve the unprobed-link prior (§A1): a fresh tracker still
+		// reports the 100ms prior with confidence 0.1 (cost ≈1000).
+		rtt = q.ackRTT
+	}
+	loss = q.lossEMA
+	confidence = q.calculateConfidence()
+	return
+}
 
 // NewPeerQuality creates a new PeerQuality tracker seeded with the
 // unprobed-link prior (design: link_quality_v2_congestion_aware §A1).
@@ -61,6 +144,9 @@ func (q *PeerQuality) resetToPrior() {
 	q.ackMeasured = false
 	q.tcpSegs, q.tcpRetrans, q.tcpRate, q.tcpHave = 0, 0, 0, false
 	q.advCost, q.advCostSet = 0, false
+	q.lossEMA, q.lossSet = 0, false
+	q.rttFloor = [rttFloorBuckets]time.Duration{}
+	q.rttFloorAt = time.Time{}
 }
 
 // quantizeLinkCost rounds a link cost to 2 significant digits so oscillating
@@ -144,10 +230,13 @@ func (q *PeerQuality) calculateConfidence() float64 {
 	sampleFactor := math.Min(1.0, float64(q.ackSampleCount)/10.0)
 
 	// Time factor: more recent data is more trustworthy (1 minute decay)
-	age := time.Since(q.ackUpdated)
+	age := q.now().Sub(q.ackUpdated)
+	if age < 0 {
+		age = 0
+	}
 	timeFactor := math.Exp(-age.Minutes())
 
-	return sampleFactor * timeFactor
+	return math.Min(1.0, sampleFactor*timeFactor)
 }
 
 // UpdateACKStats updates the ACK-based passive quality measurements.
@@ -159,8 +248,17 @@ func (q *PeerQuality) UpdateACKStats(srtt time.Duration, lossRate float64, jitte
 	q.ackLossRate = lossRate
 	q.ackJitter = jitter
 	q.ackSampleCount = sampleCount
-	q.ackUpdated = time.Now()
+	q.ackUpdated = q.now()
 	q.ackMeasured = srtt > 0
+
+	if srtt > 0 {
+		q.foldRTTFloorLocked(srtt, q.ackUpdated)
+	}
+	if q.lossSet {
+		q.lossEMA += routingLossAlpha * (lossRate - q.lossEMA)
+	} else {
+		q.lossEMA, q.lossSet = lossRate, true
+	}
 }
 
 // UpdateEgressStats stores the p2p-layer egress health for this link (Phase B).

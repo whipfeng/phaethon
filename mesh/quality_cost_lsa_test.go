@@ -91,8 +91,15 @@ func TestCostChangeBumpsLSAVersion(t *testing.T) {
 		t.Fatalf("same-version display SRTT mutated to %v, want previous 100", got)
 	}
 
-	// 5 倍劣化：跨越迟滞带 → 内容变化 → 版本 bump
-	m.qualityTracker.Get("peer", 1).UpdateACKStats(500*time.Millisecond, 0, 0, 20)
+	// 5 倍劣化：让 100ms 基线滑出 10 分钟 RTT floor 窗口（排队噪声不改变
+	// 基线，只有持续劣化才重新定价）→ 内容变化 → 版本 bump。
+	q := m.qualityTracker.Get("peer", 1)
+	now := time.Now()
+	q.clock = func() time.Time { return now }
+	for i := 0; i < rttFloorBuckets; i++ {
+		now = now.Add(rttFloorBucketDur)
+		q.UpdateACKStats(500*time.Millisecond, 0, 0, 20)
+	}
 	own2 := m.buildOwnLSA(peers, nil, nil)
 	if own2.Neighbors[0].Links[0].Cost != 500 {
 		t.Fatalf("degraded cost = %d, want 500", own2.Neighbors[0].Links[0].Cost)
@@ -212,7 +219,7 @@ func TestTopologyGraphConsumesCost(t *testing.T) {
 	}
 
 	g = m.buildTopologyGraph(nil, []*NodeLSA{mkLSA([]GossipLink{{SRTT: 100, LossRate: 0.2}})})
-	want := linkCost(100, 0.2, 0, 0, 0, 1.0)
+	want := linkCost(100, 0.2, 0, 0, 1.0)
 	if got := g.Edges["A"]["B"][0].Cost; got != want {
 		t.Fatalf("legacy srtt cost = %v, want %v", got, want)
 	}

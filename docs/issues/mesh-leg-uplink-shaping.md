@@ -72,3 +72,49 @@ v97 的 `legPacer` 用**自己观测到的发送速率 ×1.25** 作为整形速�
 - 灰度：ylaio + gg 升到新版本，同一通道 3 轮 A/B，对比丢包与吞吐；
   无单向黑洞回退（`ForceFallback`）事件。
 - 观察 `/api/p2p` 的 leg 计数器：`legOut` 与对端 `legIn` 的差额即路径丢包。
+
+## 5. 整形后遗留：选路振荡的根因与修复（2026-12-14）
+
+### 5.1 现场证据
+
+ylaio→gg 拉一个 9.9MB 文件（约 65s）时，gg 的 `bestPaths→ylaio` 在
+`52/NIC12 → 39/NIC5 → 52/NIC12 → 52/NIC6 → 39/NIC5 → 57/NIC12 → 64/NIC4 →
+53/NIC5 → 45/NIC12` 之间反复翻盘。空闲时 leg cost≈34，这条 leg 自己承载
+大流量时抬到 48–59，而 TCP 邻居一直稳定在≈47。SPF 于是离开这条 leg，
+流量转到 TCP，TCP 侧同期出现约 500 次重传（≈7%）——真实丢包被掩盖。
+
+### 5.2 根因
+
+链路 cost 是**载荷相关**的：
+
+- Phase C 把 ping 放进了数据队列，本链路自己的 bulk 直接抬高了 SRTT；
+- `linkCost` 又把 egress sojourn（排队时延）加进 cost。
+
+于是「链路上有流量 → cost 升高 → SPF 换路 → 换回来流量又升高 → 再换路」，
+构成正反馈。这与仓库既有结论一致：负载/投递类指标不能进入链路 cost
+（`docs/issues/edge-b-access-path-and-stall-20261203.md`「拓扑容量/带宽指标」；
+同 `mesh-ssh-stall-under-bulk.md` 的 BBR 负结果）。
+
+### 5.3 彻底修复（标准做法：SPF cost 必须与负载无关）
+
+1. **探测回归控制队列**：`sendPing` 改回 `isControl=true`。链路 cost 度量的是
+   路径 RTT，不掺入本机数据队列自身的堆积。
+2. **RTT 用无排队基线**：`PeerQuality` 按分钟维护 10 个 bucket 的最小 RTT
+   （与 `laneFlow` 的 min-RTT 基础时延同款），取 `rttFloor` 作为路由时延。
+   瞬时 SRTT / 排队时延 / egress sojourn 一律**只做观测**，不进 cost。
+3. **丢包用长窗平滑**：`lossEMA`（10s 采样、α=0.2，≈50s 时间常数）并入
+   lossEff，抑制抽样噪声触发换路。
+4. 既有 15% 源端死区、confidence 衰减、每跳 5ms 惩罚保持不变；环路自由仍靠
+   纯 SPF，不引入路由抖动抑制。
+
+### 5.4 影响面与验证
+
+| 文件 | 改动 |
+|------|------|
+| `mesh/quality.go` | `rttFloor` 分钟桶、`lossEMA`、`RoutingStats()` |
+| `mesh/mesh.go` | `linkCost` 不再收 sojourn；`linkCostForPeer` 用 `RoutingStats()` |
+| `p2p/p2p.go` | ping 回归 control 队列 |
+
+回归测试：`mesh/quality_routing_stability_test.go`
+（队列突发下 cost 不涨、rttFloor 窗口老化、忽略 egress sojourn、loss 平滑）。
+灰度顺序仍为 灰度→验证→可控 8 节点→验证→剩余节点。

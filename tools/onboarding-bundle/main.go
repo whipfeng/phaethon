@@ -73,18 +73,27 @@ func main() {
 	if err != nil {
 		fatalf("roster: %v", err)
 	}
-	found := false
+	// roster 允许同一 nodeID 并存多个指纹（轮换期旧证书未撤），
+	// 因此按 CN 找到全部候选，优先精确匹配当前证书指纹。
+	matched := false
+	sawNode := false
+	var candidates []string
 	for _, e := range roster.Entries {
-		if strings.EqualFold(e.NodeID, *node) {
-			if !strings.EqualFold(e.Fingerprint, fp) {
-				fatalf("roster 中 %s 指纹 %s 与证书 %s 不一致", *node, e.Fingerprint, fp)
-			}
-			found = true
-			break
+		if !strings.EqualFold(e.NodeID, *node) {
+			continue
 		}
+		sawNode = true
+		if strings.EqualFold(e.Fingerprint, fp) {
+			matched = true
+			continue
+		}
+		candidates = append(candidates, e.Fingerprint)
 	}
-	if !found {
+	if !sawNode {
 		fatalf("roster 不包含新节点 %s（先签发并发布新 epoch roster）", *node)
+	}
+	if !matched {
+		fatalf("roster 中 %s 的指纹 %v 均与证书 %s 不一致", *node, candidates, fp)
 	}
 
 	policy, err := loadPolicy(*policyPath, caCerts)

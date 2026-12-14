@@ -1614,8 +1614,7 @@ func (s *AdminServer) registerRoutes(mux *http.ServeMux) {
 	// Static files — serve from embedded static/ directory.
 	// The embed paths are "static/style.css" etc., so we strip the /static prefix.
 	staticFS, _ := fs.Sub(static, "static")
-	fileServer := http.FileServer(http.FS(staticFS))
-	mux.Handle("/static/", http.StripPrefix("/static", fileServer))
+	mux.Handle("/static/", http.StripPrefix("/static", getStaticHandler(staticFS)))
 
 	// Pages
 	mux.HandleFunc("/", s.handleDashboard)
@@ -6691,17 +6690,41 @@ func (s *AdminServer) render(w http.ResponseWriter, r *http.Request, pageName st
 	}
 
 	if r.Header.Get("HX-Request") == "true" {
-		if err := t.ExecuteTemplate(w, "content", data); err != nil {
+		var buf bytes.Buffer
+		if err := t.ExecuteTemplate(&buf, "content", data); err != nil {
 			util.LogModuleError("admin", "fragment template error (%s): %v", pageName, err)
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
 		}
+		writePageBody(w, r, buf.Bytes())
 		return
 	}
 
-	if err := t.Execute(w, data); err != nil {
+	var buf bytes.Buffer
+	if err := t.Execute(&buf, data); err != nil {
 		util.LogModuleError("admin", "template error (%s): %v", pageName, err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
 	}
+	writePageBody(w, r, buf.Bytes())
+}
+
+// writePageBody writes a rendered HTML page, gzip-compressing it when the
+// client accepts it. Console pages are server-rendered and /mesh reaches tens
+// of KB, so compression materially shortens refreshes over mesh links.
+func writePageBody(w http.ResponseWriter, r *http.Request, body []byte) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Vary", "Accept-Encoding")
+	if len(body) >= staticGzipMin && acceptsGzip(r) {
+		if z, err := gzipBytes(body); err == nil {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", strconv.Itoa(len(z)))
+			w.Write(z)
+			return
+		}
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.Write(body)
 }
 
 func jsonResponse(w http.ResponseWriter, v interface{}) {

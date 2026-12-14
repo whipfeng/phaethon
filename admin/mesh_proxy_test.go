@@ -1,6 +1,8 @@
 package admin
 
 import (
+	"bytes"
+	"compress/gzip"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -119,6 +121,57 @@ func TestMeshProxyForwardsAndRewrites(t *testing.T) {
 	}
 	if !sawRenamed || !sawScoped {
 		t.Fatalf("session cookie not renamed/scoped: %v", rec.Result().Cookies())
+	}
+}
+
+func TestMeshProxyInjectsMarkerIntoGzipPage(t *testing.T) {
+	plain := "<html><head></head><body>ok</body></html>"
+	var z bytes.Buffer
+	zw := gzip.NewWriter(&z)
+	if _, err := zw.Write([]byte(plain)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	compressed := z.Bytes()
+
+	stub := stubRoundTripper(func(r *http.Request) (*http.Response, error) {
+		h := http.Header{}
+		h.Set("Content-Type", "text/html; charset=utf-8")
+		h.Set("Content-Encoding", "gzip")
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        h,
+			Body:          io.NopCloser(bytes.NewReader(compressed)),
+			ContentLength: int64(len(compressed)),
+			Request:       r,
+		}, nil
+	})
+	s := &AdminServer{
+		selfNodeID:     "self",
+		adminPort:      39999,
+		meshHTTPClient: &http.Client{Transport: stub},
+	}
+
+	rec := httptest.NewRecorder()
+	s.handleMeshProxy(rec, httptest.NewRequest(http.MethodGet, meshProxyPrefix+"nodeA/mesh", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("proxy status = %d", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("content-encoding = %q, want gzip", got)
+	}
+	zr, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	out, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("gunzip: %v", err)
+	}
+	if !strings.Contains(string(out), `window.__PH_MESH_PROXY={node:"nodeA"`) {
+		t.Fatalf("missing proxy marker in gzip page: %s", out)
 	}
 }
 

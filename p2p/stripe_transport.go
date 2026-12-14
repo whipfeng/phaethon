@@ -261,6 +261,11 @@ type stripeTransport struct {
 	peerGauge      atomic.Int32 // peer's congestion gauge 0-255 (-1 = none yet)
 	diagPrimaryTx  int64
 
+	// Directional capacity/forward-loss estimate over all lanes of this link
+	// (docs/plans/mesh-link-capacity-routing.md). Fed by observeLink on the
+	// lane tick; read by the mesh layer for owner selection.
+	capacity capacityState
+
 	// Kernel backlog tuning (direct TCP/WS stream carriers): lowat is sized
 	// from 2×BDP(baseRTT), clamped [64KB, 512KB]. Grow immediately, shrink
 	// slowly after sustained under-use, never below the platform floor.
@@ -321,6 +326,36 @@ type primaryWrite struct {
 
 // ReadQueueDrops reports inbound data frames dropped at the dispatch queue.
 func (t *stripeTransport) ReadQueueDrops() uint64 { return t.readQueueDrops.Load() }
+
+// observeLink folds the aggregate flow counters into the capacity/forward-loss
+// windows. Called on the lane tick (50ms) while the session is alive.
+func (t *stripeTransport) observeLink(now time.Time) {
+	tx, acked := t.totalLinkBytes()
+	t.capacity.observe(now, tx, acked)
+}
+
+// totalLinkBytes sums payload written and peer-confirmed delivered bytes over
+// the primary carrier, every stripe lane, and the UDP leg.
+func (t *stripeTransport) totalLinkBytes() (tx, acked uint64) {
+	tx = t.primaryFlow.tx.Load() + t.legFlow.tx.Load()
+	acked = t.primaryFlow.ackedCount() + t.legFlow.ackedCount()
+	for _, l := range t.snapshotLanes() {
+		tx += l.flow.tx.Load()
+		acked += l.flow.ackedCount()
+	}
+	return tx, acked
+}
+
+// CapacityBps is the directional delivered-rate estimate (0 = not measured).
+func (t *stripeTransport) CapacityBps() uint64 {
+	return t.capacity.capacity(time.Now())
+}
+
+// ForwardLossRate is the forward delivery loss over the last 60s. ok=false
+// when too little traffic crossed the link to judge.
+func (t *stripeTransport) ForwardLossRate() (float64, bool) {
+	return t.capacity.forwardLoss(time.Now())
+}
 
 func newStripeTransport(base frame.FrameTransport, cfg stripeConfig) *stripeTransport {
 	t := &stripeTransport{

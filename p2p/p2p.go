@@ -836,6 +836,25 @@ func (p *Peer) markDataWritten() {
 }
 
 // LinkNIC getter/setter (thread-safe, fix race condition #2)
+// CapacityBps is this link's directional delivered-rate estimate (0 when the
+// link has not carried enough traffic to measure). Consumed by the mesh layer
+// for owner selection, never by link cost.
+func (p *Peer) CapacityBps() uint64 {
+	if p == nil || p.stripe == nil {
+		return 0
+	}
+	return p.stripe.CapacityBps()
+}
+
+// ForwardLossRate is the forward delivery loss over the last 60s. ok=false
+// when the link carried too little traffic to judge.
+func (p *Peer) ForwardLossRate() (float64, bool) {
+	if p == nil || p.stripe == nil {
+		return 0, false
+	}
+	return p.stripe.ForwardLossRate()
+}
+
 func (p *Peer) GetLinkNIC() *mesh.LinkNIC {
 	return p.linkNICPtr.Load()
 }
@@ -3131,7 +3150,10 @@ func (r *rttSampler) add(rtt time.Duration) {
 
 // seed initializes the sampler with cross-generation RTT evidence. It is a
 // no-op when the generation has already collected its own samples or there is
-// no history to inherit.
+// no history to inherit. The carried sample weight becomes the new generation's
+// sample count: without it the RTT floor is right but calculateConfidence sees
+// zero samples and the link advertises cost ×100 until the first few pongs
+// arrive (a reconnect looked like a 10s outage in the routing metric).
 func (r *rttSampler) seed(srtt, rttVar time.Duration, weight float64) {
 	if srtt <= 0 || weight <= 0 {
 		return
@@ -3141,6 +3163,16 @@ func (r *rttSampler) seed(srtt, rttVar time.Duration, weight float64) {
 	if r.srtt == 0 && r.sampleCount == 0 {
 		r.srtt = srtt
 		r.rttVar = rttVar
+		r.lastSample = srtt
+		n := int(weight + 0.5)
+		if n < 1 {
+			n = 1
+		}
+		capN := int(linkQualityEvidenceCap)
+		if n > capN {
+			n = capN
+		}
+		r.sampleCount = n
 	}
 }
 
@@ -3149,6 +3181,15 @@ func (r *rttSampler) getStats() (srtt, rttVar time.Duration, sampleCount int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.srtt, r.rttVar, r.sampleCount
+}
+
+// getStatsWithLast also returns the most recent raw RTT sample. The routing
+// RTT floor must fold raw samples: an EWMA of samples is already smoothed, so
+// using it as the "minimum" biases the queue-free baseline upward.
+func (r *rttSampler) getStatsWithLast() (srtt, rttVar time.Duration, sampleCount int, last time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.srtt, r.rttVar, r.sampleCount, r.lastSample
 }
 
 const (
@@ -3286,14 +3327,23 @@ func (t *pingTracker) recordPong(seq uint32, timestamp int64) {
 	if sendTime, ok := t.pendingPings[seq]; ok {
 		delete(t.pendingPings, seq)
 		delete(t.onWire, seq)
+		wroteAt, hasWire := t.onWire[seq]
 		t.addSampleLocked(true, seq)
 		t.consecutiveLost = 0
-		t.rttSampler.add(time.Since(sendTime))
+		// Start from the write-completion time when known: the enqueue time
+		// includes local send-queue wait, which is backpressure, not path RTT
+		// (a busy local writer would inflate every sample).
+		if hasWire {
+			t.rttSampler.add(time.Since(wroteAt))
+		} else {
+			t.rttSampler.add(time.Since(sendTime))
+		}
 		return
 	}
 
 	if sendTime, ok := t.lateGrace[seq]; ok {
 		delete(t.lateGrace, seq)
+		wroteAt, hasWire := t.onWire[seq]
 		delete(t.onWire, seq)
 		for i := range t.samples {
 			if t.samples[i].seq == seq && !t.samples[i].acked {
@@ -3304,7 +3354,11 @@ func (t *pingTracker) recordPong(seq uint32, timestamp int64) {
 		t.consecutiveLost = 0
 		// Full RTT still enters the sampler: on a congested link the late
 		// pong is precisely the queuing-delay signal we want SRTT to see.
-		t.rttSampler.add(time.Since(sendTime))
+		if hasWire {
+			t.rttSampler.add(time.Since(wroteAt))
+		} else {
+			t.rttSampler.add(time.Since(sendTime))
+		}
 	}
 }
 
@@ -3447,6 +3501,20 @@ func (t *pingTracker) getStats() (srtt, rto, jitter time.Duration, lossRate floa
 	jitter = rttVar
 
 	return srtt, rto, jitter, lossRate, sampleCount
+}
+
+// getStatsWithLast also returns the most recent raw RTT sample for the routing
+// RTT floor (see rttSampler.getStatsWithLast).
+func (t *pingTracker) getStatsWithLast() (srtt, rto, jitter time.Duration, lossRate float64, sampleCount int, last time.Duration) {
+	var rttVar time.Duration
+	srtt, rttVar, sampleCount, last = t.rttSampler.getStatsWithLast()
+	lossRate = t.getLossRate()
+	rto = srtt + 4*rttVar
+	if rto < 100*time.Millisecond {
+		rto = 100 * time.Millisecond
+	}
+	jitter = rttVar
+	return srtt, rto, jitter, lossRate, sampleCount, last
 }
 
 // handlePing processes a ping request from a peer and sends a pong response.
@@ -3962,16 +4030,60 @@ func (m *P2PManager) GetLinkQualityStatsByProxy(proxyName string) (srtt, rto, ji
 }
 
 // GetLinkQualityStatsByNodeSeq returns ping/pong-based link quality stats for an exact link.
+// The loss figure is the forward delivery loss when the link carried enough
+// traffic to measure it: ping loss is the reverse direction's ability to
+// return a pong, so attributing it to this link's forward cost made a lossy
+// return path look like a lossy outbound path.
 func (m *P2PManager) GetLinkQualityStatsByNodeSeq(nodeID string, seq uint16) (srtt, rto, jitter time.Duration, lossRate float64, sampleCount int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	for _, p := range m.peers {
 		if p.NodeID == nodeID && p.Seq == seq && p.pingTracker != nil {
-			return p.pingTracker.getStats()
+			srtt, rto, jitter, lossRate, sampleCount = p.pingTracker.getStats()
+			if fl, ok := p.ForwardLossRate(); ok {
+				lossRate = fl
+			}
+			return srtt, rto, jitter, lossRate, sampleCount
 		}
 	}
 	return 0, 0, 0, 0, 0
+}
+
+// GetLinkQualityStatsWithSampleByNodeSeq is GetLinkQualityStatsByNodeSeq plus
+// the most recent raw RTT sample, which the routing RTT floor must fold
+// instead of the EWMA srtt.
+func (m *P2PManager) GetLinkQualityStatsWithSampleByNodeSeq(nodeID string, seq uint16) (srtt, rto, jitter time.Duration, lossRate float64, sampleCount int, last time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, p := range m.peers {
+		if p.NodeID == nodeID && p.Seq == seq && p.pingTracker != nil {
+			srtt, rto, jitter, lossRate, sampleCount, last = p.pingTracker.getStatsWithLast()
+			if fl, ok := p.ForwardLossRate(); ok {
+				lossRate = fl
+			}
+			return srtt, rto, jitter, lossRate, sampleCount, last
+		}
+	}
+	return 0, 0, 0, 0, 0, 0
+}
+
+// GetLinkCapacityByNodeSeq returns this link's directional delivered-rate
+// estimate. ok=false when the link has not been measured yet.
+func (m *P2PManager) GetLinkCapacityByNodeSeq(nodeID string, seq uint16) (uint64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, p := range m.peers {
+		if p.NodeID == nodeID && p.Seq == seq {
+			if bps := p.CapacityBps(); bps > 0 {
+				return bps, true
+			}
+			return 0, false
+		}
+	}
+	return 0, false
 }
 
 // GetCarrierStatsByNodeSeq returns the carrier TCP's cumulative segment and

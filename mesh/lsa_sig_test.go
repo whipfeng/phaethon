@@ -13,6 +13,8 @@ func cloneClaim(c GossipClaimedSubnet) GossipClaimedSubnet {
 	out.Domains = append([]string(nil), c.Domains...)
 	out.SignedV3 = append(json.RawMessage(nil), c.SignedV3...)
 	out.SigV3 = append([]byte(nil), c.SigV3...)
+	out.SignedV4 = append(json.RawMessage(nil), c.SignedV4...)
+	out.SigV4 = append([]byte(nil), c.SigV4...)
 	out.Neighbors = make([]GossipNeighbor, len(c.Neighbors))
 	for i, n := range c.Neighbors {
 		out.Neighbors[i] = n

@@ -244,7 +244,9 @@ func TestRetireRTTWeightedMerge(t *testing.T) {
 }
 
 // TestAttachSeedsRTTFromHistory verifies a new generation starts from the
-// previous generation's RTT/jitter rather than zero.
+// previous generation's RTT/jitter rather than zero, and carries its evidence
+// weight as the sample count: a seeded link with zero samples advertises
+// confidence 0.01 (cost ×100) until fresh pongs arrive.
 func TestAttachSeedsRTTFromHistory(t *testing.T) {
 	m := &P2PManager{}
 
@@ -258,8 +260,8 @@ func TestAttachSeedsRTTFromHistory(t *testing.T) {
 	m.attachLinkQuality(gen2)
 
 	srtt, rttVar, n := gen2.pingTracker.rttSampler.getStats()
-	if n != 0 {
-		t.Fatalf("new generation sample count = %d, want 0", n)
+	if n != 1 {
+		t.Fatalf("new generation sample count = %d, want 1 (seeded evidence)", n)
 	}
 	if srtt != wantSrtt || rttVar != wantVar {
 		t.Fatalf("seeded srtt=%v rttVar=%v, want %v/%v", srtt, rttVar, wantSrtt, wantVar)

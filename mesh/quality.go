@@ -53,6 +53,15 @@ type PeerQuality struct {
 	// value keeps ping-cycle noise from bumping the LSA version.
 	advCost    uint32
 	advCostSet bool
+
+	// Directional capacity (docs/plans/mesh-link-capacity-routing.md): the
+	// delivered-rate estimate measured by the p2p layer, quantized and
+	// deadbanded before it enters the LSA. Capacity is an owner-selection
+	// input only; it never changes the SPF cost, so it cannot recreate the
+	// load→cost feedback loop.
+	capacityBps    uint64
+	advCapacityBps uint64
+	advCapacitySet bool
 }
 
 // defaultAckRTT is the prior estimate for an unprobed link, injected as a
@@ -145,6 +154,7 @@ func (q *PeerQuality) resetToPrior() {
 	q.tcpSegs, q.tcpRetrans, q.tcpRate, q.tcpHave = 0, 0, 0, false
 	q.advCost, q.advCostSet = 0, false
 	q.lossEMA, q.lossSet = 0, false
+	q.capacityBps, q.advCapacityBps, q.advCapacitySet = 0, 0, false
 	q.rttFloor = [rttFloorBuckets]time.Duration{}
 	q.rttFloorAt = time.Time{}
 }
@@ -242,6 +252,14 @@ func (q *PeerQuality) calculateConfidence() float64 {
 // UpdateACKStats updates the ACK-based passive quality measurements.
 // Called by mesh layer when pulling stats from P2P sendState.
 func (q *PeerQuality) UpdateACKStats(srtt time.Duration, lossRate float64, jitter time.Duration, sampleCount int) {
+	q.UpdateACKStatsWithSample(srtt, srtt, lossRate, jitter, sampleCount)
+}
+
+// UpdateACKStatsWithSample updates the measurements and folds the raw RTT
+// sample into the routing floor. The floor is a minimum over real samples; an
+// EWMA srtt is already smoothed, so folding it biased the queue-free baseline
+// upward. lastSample<=0 falls back to srtt (unprobed prior).
+func (q *PeerQuality) UpdateACKStatsWithSample(srtt, lastSample time.Duration, lossRate float64, jitter time.Duration, sampleCount int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.ackRTT = srtt
@@ -251,14 +269,79 @@ func (q *PeerQuality) UpdateACKStats(srtt time.Duration, lossRate float64, jitte
 	q.ackUpdated = q.now()
 	q.ackMeasured = srtt > 0
 
-	if srtt > 0 {
-		q.foldRTTFloorLocked(srtt, q.ackUpdated)
+	floorSample := lastSample
+	if floorSample <= 0 {
+		floorSample = srtt
+	}
+	if floorSample > 0 {
+		q.foldRTTFloorLocked(floorSample, q.ackUpdated)
 	}
 	if q.lossSet {
 		q.lossEMA += routingLossAlpha * (lossRate - q.lossEMA)
 	} else {
 		q.lossEMA, q.lossSet = lossRate, true
 	}
+}
+
+// UpdateCapacityStats stores the p2p layer's directional capacity estimate.
+// 0 means unmeasured and is ignored so a transient idle link does not erase
+// the estimate.
+func (q *PeerQuality) UpdateCapacityStats(bps uint64) {
+	if bps == 0 {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.capacityBps = bps
+}
+
+// CapacityStats returns the measured directional capacity (0 = unmeasured).
+func (q *PeerQuality) CapacityStats() uint64 {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	return q.capacityBps
+}
+
+// quantizeCapacity rounds to 2 significant digits, the same stability rule as
+// quantizeLinkCost: measurement noise maps to the same bucket and does not
+// bump the LSA version.
+func quantizeCapacity(bps uint64) uint64 {
+	if bps == 0 {
+		return 0
+	}
+	f := float64(bps)
+	step := math.Pow(10, math.Floor(math.Log10(f))-1)
+	q := uint64(math.Round(f/step) * step)
+	if q == 0 {
+		q = 1
+	}
+	return q
+}
+
+// capacityAdvertiseDeadband is the minimum relative move of the quantized
+// capacity required before the origin re-advertises it (mirrors the 15% cost
+// deadband; capacity is noisier, so 25%).
+const capacityAdvertiseDeadband = 0.25
+
+// AdvertisedCapacity quantizes the measured capacity and applies the 25%
+// advertising deadband around the currently advertised value. hasData=false
+// collapses to the last advertised value (an idle link keeps its estimate).
+func (q *PeerQuality) AdvertisedCapacity(raw uint64, hasData bool) (uint64, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !hasData || raw == 0 {
+		return q.advCapacityBps, q.advCapacitySet
+	}
+	qc := quantizeCapacity(raw)
+	if !q.advCapacitySet {
+		q.advCapacityBps, q.advCapacitySet = qc, true
+		return qc, true
+	}
+	delta := math.Abs(float64(qc) - float64(q.advCapacityBps))
+	if delta >= float64(q.advCapacityBps)*capacityAdvertiseDeadband {
+		q.advCapacityBps = qc
+	}
+	return q.advCapacityBps, true
 }
 
 // UpdateEgressStats stores the p2p-layer egress health for this link (Phase B).

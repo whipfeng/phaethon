@@ -139,6 +139,8 @@ type P2PTransport interface {
 	GetLinkQualityStats(nodeID string) (srtt, rto, jitter time.Duration, lossRate float64, sampleCount int)
 	GetLinkQualityStatsByProxy(proxyName string) (srtt, rto, jitter time.Duration, lossRate float64, sampleCount int)
 	GetLinkQualityStatsByNodeSeq(nodeID string, seq uint16) (srtt, rto, jitter time.Duration, lossRate float64, sampleCount int)
+	GetLinkQualityStatsWithSampleByNodeSeq(nodeID string, seq uint16) (srtt, rto, jitter time.Duration, lossRate float64, sampleCount int, last time.Duration)
+	GetLinkCapacityByNodeSeq(nodeID string, seq uint16) (uint64, bool)
 	GetCarrierStatsByNodeSeq(nodeID string, seq uint16) (segs, retrans uint64, ok bool)
 	GetLinkConsecutiveLostByNodeSeq(nodeID string, seq uint16) int
 	GetEgressStatsByNodeSeq(nodeID string, seq uint16) (dropRate, sojournMs float64, ok bool)
@@ -359,31 +361,76 @@ func (m *MeshManager) selectEgressNodeID(src net.IP, targetIP net.IP, entries []
 }
 
 // pickWeightedOwner picks an owner by weighted rendezvous hashing: each
-// candidate gets score u^(1/w) with w = 1/pathCost, i.e. the max of
-// cost·ln(u), where u is a deterministic hash of (key, owner). Lower path cost
-// wins more often (P ∝ 1/cost); equal or missing costs fall back to a uniform
-// spread. Deterministic, stateless, and stable when the owner set changes.
+// candidate gets score u^(1/w) with w = capacity/pathCost, i.e. the max of
+// (pathCost·bestCapacity/capacity)·ln(u), where u is a deterministic hash of
+// (key, owner). Lower path cost wins more often (P ∝ 1/cost); higher measured
+// path capacity wins proportionally more (P ∝ capacity/cost). Owners whose
+// measured capacity is below half of the best candidate are excluded outright,
+// because proportional weighting still sends a third of flows to an owner that
+// delivers ~6x less throughput. Owners with unknown capacity stay eligible
+// (exploration); once measured they enter the same tiering.
+//
+// Capacity is deliberately selection-only: SPF cost remains latency/loss, so
+// measuring throughput can never feed load back into route computation.
 func (m *MeshManager) pickWeightedOwner(key selectionKey, available []RouteEntry) string {
 	if len(available) == 1 {
 		return available[0].NodeID
 	}
 	rt := m.getRouteTable()
-	bestIdx := 0
-	bestScore := math.Inf(-1)
-	for i, e := range available {
-		cost := 1.0
+
+	type candidate struct {
+		nodeID string
+		cost   float64
+		capBps uint64
+	}
+	cands := make([]candidate, 0, len(available))
+	var bestCap uint64
+	for _, e := range available {
+		c := candidate{nodeID: e.NodeID, cost: 1.0}
 		if rt != nil {
-			if p, ok := rt.bestPaths[e.NodeID]; ok && p.Cost > 0 {
-				cost = p.Cost
+			if p, ok := rt.bestPaths[e.NodeID]; ok {
+				if p.Cost > 0 {
+					c.cost = p.Cost
+				}
+				c.capBps = p.CapacityBps
 			}
 		}
-		score := cost * math.Log(unitHash(key.Src, key.Target, e.NodeID))
+		if c.capBps > bestCap {
+			bestCap = c.capBps
+		}
+		cands = append(cands, c)
+	}
+
+	// Capacity tiering: drop owners measured at less than half the best.
+	if bestCap > 0 {
+		tiered := make([]candidate, 0, len(cands))
+		for _, c := range cands {
+			if c.capBps == 0 || c.capBps*2 >= bestCap {
+				tiered = append(tiered, c)
+			}
+		}
+		if len(tiered) > 0 {
+			cands = tiered
+		}
+	}
+
+	bestScore := math.Inf(-1)
+	bestIdx := 0
+	for i, c := range cands {
+		// Effective cost shrinks with capacity, making the rendezvous weight
+		// ∝ capacity/cost while keeping the 1/cost bias when capacity is
+		// unknown (0).
+		effCost := c.cost
+		if bestCap > 0 && c.capBps > 0 {
+			effCost = c.cost * float64(bestCap) / float64(c.capBps)
+		}
+		score := effCost * math.Log(unitHash(key.Src, key.Target, c.nodeID))
 		if score > bestScore {
 			bestScore = score
 			bestIdx = i
 		}
 	}
-	return available[bestIdx].NodeID
+	return cands[bestIdx].nodeID
 }
 
 // unitHash maps its parts deterministically into (0, 1].
@@ -1745,11 +1792,12 @@ func (m *MeshManager) GetBestPaths() []map[string]interface{} {
 	paths := make([]map[string]interface{}, 0, len(rt.bestPaths))
 	for target, path := range rt.bestPaths {
 		entry := map[string]interface{}{
-			"target":      target,
-			"nextHop":     path.NextHop,
-			"cost":        path.Cost,
-			"pathMTU":     path.PathMTU,
-			"innerBudget": InnerBudgetForPath(path.PathMTU),
+			"target":       target,
+			"nextHop":      path.NextHop,
+			"cost":         path.Cost,
+			"pathMTU":      path.PathMTU,
+			"innerBudget":  InnerBudgetForPath(path.PathMTU),
+			"bandwidthBps": path.CapacityBps,
 		}
 		if path.LinkNIC != nil {
 			entry["linkNIC"] = int(path.LinkNIC.nicID)
@@ -3112,6 +3160,8 @@ func (m *MeshManager) handleDigestSync(sender PeerSender, digests []LSADigest) {
 				Caps:      l.Caps,
 				SignedV3:  l.SignedV3,
 				SigV3:     l.SigV3,
+				SignedV4:  l.SignedV4,
+				SigV4:     l.SigV4,
 			})
 		}
 	}
@@ -3387,6 +3437,8 @@ func (m *MeshManager) HandleGossipPull(sender PeerSender, wanted []LSADigest) {
 					Caps:      l.Caps,
 					SignedV3:  l.SignedV3,
 					SigV3:     l.SigV3,
+					SignedV4:  l.SignedV4,
+					SigV4:     l.SigV4,
 				})
 			}
 		}
@@ -3533,10 +3585,11 @@ func (m *MeshManager) floodLSDBIncremental() {
 	// 内容驱动版本（gossip v2 G1）：内容未变复用版本号（同版本重发刷新对端
 	// LastSeen），不写库；内容变化才 bump。
 	m.resolveOwnLSAVersion(&ownLSA)
-	// LSA 原始作者签名（设计 §7）：identity/ 在场才签；v56 起只签 v3。
+	// LSA 原始作者签名（设计 §7）：identity/ 在场才签；v3 恒签，带
+	// capacity 时另签 v4。
 	if id := identity.Current(); id != nil {
-		if err := SignTopologyLSAV3(id.Certificate.PrivateKey, &ownLSA); err != nil {
-			util.LogModuleWarn("mesh", "sign own LSA v3: %v", err)
+		if err := SignTopologyLSA(id.Certificate.PrivateKey, &ownLSA); err != nil {
+			util.LogModuleWarn("mesh", "sign own LSA: %v", err)
 		}
 	}
 
@@ -3592,6 +3645,8 @@ func (m *MeshManager) floodLSDBIncremental() {
 				Caps:      l.Caps,
 				SignedV3:  l.SignedV3,
 				SigV3:     l.SigV3,
+				SignedV4:  l.SignedV4,
+				SigV4:     l.SigV4,
 			})
 		}
 
@@ -3716,9 +3771,18 @@ func (m *MeshManager) buildOwnLSA(allPeers []*PeerInfo, advertise, domainSuffixe
 		// 15% 迟滞防抖），也是新格式节点的唯一选路质量输入。原始 SRTT/loss
 		// 由 resolveOwnLSAVersion 作为展示快照附加，不参与 routable 内容比较。
 		if m.qualityTracker != nil {
+			q := m.qualityTracker.Get(nodeID, localSeq)
 			if cost, hasData := linkCostForPeer(m, peer.Sender); hasData {
-				q := m.qualityTracker.Get(nodeID, localSeq)
 				link.Cost = q.AdvertisedCost(cost, true)
+			}
+			// Capacity is directional: this value describes our outgoing
+			// direction to the neighbor and is signed in the LSA (v4).
+			if m.p2p != nil {
+				if bps, ok := m.p2p.GetLinkCapacityByNodeSeq(nodeID, localSeq); ok {
+					if adv, _ := q.AdvertisedCapacity(bps, true); adv > 0 {
+						link.CapacityBps = adv
+					}
+				}
 			}
 		}
 		neighborMap[nodeID].Links = append(neighborMap[nodeID].Links, link)
@@ -3827,7 +3891,7 @@ func (m *MeshManager) checkForeignSelfLSA(claims []GossipClaimedSubnet) {
 		if cs.NodeID != m.nodeID || cs.Version <= ownVer {
 			continue
 		}
-		body, err := VerifyTopologyLSAV3(cs, id.Leaf)
+		body, err := VerifyTopologyLSA(cs, id.Leaf)
 		if err != nil || body.Origin != m.nodeID || body.Version <= ownVer {
 			continue
 		}
@@ -4016,11 +4080,16 @@ func (m *MeshManager) updateACKStats() {
 		// Per-link lookup by (nodeID, localSeq) covers both active (proxied)
 		// and passive (inbound) peers — ProxyName is empty for passive peers
 		// and a lookup by empty proxy name would always miss.
-		srtt, _, jitter, lossRate, sampleCount := m.p2p.GetLinkQualityStatsByNodeSeq(nodeID, localSeq)
+		srtt, _, jitter, lossRate, sampleCount, lastSample := m.p2p.GetLinkQualityStatsWithSampleByNodeSeq(nodeID, localSeq)
 		util.LogModuleDebug("mesh", "[MESH-ACK] peer=%s proxy=%s srtt=%v jitter=%v lossRate=%.4f samples=%d", nodeID, peer.Sender.GetProxyName(), srtt, jitter, lossRate, sampleCount)
 		if srtt > 0 || lossRate > 0 {
 			quality := m.qualityTracker.Get(nodeID, localSeq)
-			quality.UpdateACKStats(srtt, lossRate, jitter, sampleCount)
+			quality.UpdateACKStatsWithSample(srtt, lastSample, lossRate, jitter, sampleCount)
+		}
+		// Directional delivered throughput, measured from ACKed bytes in p2p.
+		// This is an owner-selection input, never part of the SPF cost.
+		if bps, ok := m.p2p.GetLinkCapacityByNodeSeq(nodeID, localSeq); ok {
+			m.qualityTracker.Get(nodeID, localSeq).UpdateCapacityStats(bps)
 		}
 		// Carrier TCP retransmission rate (Linux TCP_INFO), sampled by delta.
 		// This is the real link signal; the ping loss above is usually 0
@@ -4279,12 +4348,14 @@ func (m *MeshManager) selectBestPeers(candidates []PeerWithHop, dstIP net.IP) []
 func linkCostForPeer(m *MeshManager, peer PeerSender) (cost float64, hasData bool) {
 	quality := m.qualityTracker.Get(peer.GetNodeID(), peer.GetLocalSeq())
 	rtt, loss, confidence := quality.RoutingStats()
-	dropRate, _ := quality.EgressStats()
 	retrans, _ := quality.RetransRate()
 	if rtt <= 0 {
 		return 0, false
 	}
-	return linkCost(float64(rtt)/float64(time.Millisecond), loss, retrans, dropRate, confidence), true
+	// dropRate is our own egress queue shedding under load, not a property of
+	// the path. Feeding it into cost makes a busy link punish itself — the
+	// load→cost feedback that caused topology oscillation.
+	return linkCost(float64(rtt)/float64(time.Millisecond), loss, retrans, 0, confidence), true
 }
 
 // getHopForPeer returns the hop count for a selected peer from the candidates list.
@@ -4315,10 +4386,10 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 	own := m.buildOwnLSA(allPeers, advertise, domainSuffixes)
 	// bootstrap 全量同步同样走内容驱动版本（内容未变复用版本号）。
 	m.resolveOwnLSAVersion(&own)
-	// LSA 原始作者签名 + 证书自举（设计 §7）：v56 起只签 v3。
+	// LSA 原始作者签名 + 证书自举（设计 §7）：v3 恒签，带 capacity 时另签 v4。
 	if id := identity.Current(); id != nil {
-		if err := SignTopologyLSAV3(id.Certificate.PrivateKey, &own); err != nil {
-			util.LogModuleWarn("mesh", "sign own LSA v3 (bootstrap): %v", err)
+		if err := SignTopologyLSA(id.Certificate.PrivateKey, &own); err != nil {
+			util.LogModuleWarn("mesh", "sign own LSA (bootstrap): %v", err)
 		}
 	}
 
@@ -4350,6 +4421,8 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 			Caps:      l.Caps,
 			SignedV3:  l.SignedV3,
 			SigV3:     l.SigV3,
+			SignedV4:  l.SignedV4,
+			SigV4:     l.SigV4,
 		})
 		for _, r := range l.Routes {
 			if _, canon, ok := canonicalCIDR(r); ok {
@@ -4395,6 +4468,10 @@ type LinkQualityInfo struct {
 	// LegMTU is the declared underlay path MTU of this edge's direction
 	// (0 = undeclared/unconstrained).
 	LegMTU uint16
+	// CapacityBps is the directional delivered throughput of this edge
+	// (0 = unknown). It is a tie-break/owner-selection input only; SPF cost
+	// stays latency/loss based so load never feeds back into routes.
+	CapacityBps uint64
 }
 
 // TopologyGraph represents the global topology with link qualities.
@@ -4460,6 +4537,7 @@ func (m *MeshManager) buildTopologyGraph(allPeers []*PeerInfo, lsas []*NodeLSA) 
 			if adv := quality.AdvertisedCost(raw, hasData); adv > 0 {
 				link.Cost = float64(adv)
 			}
+			link.CapacityBps = quality.CapacityStats()
 		} else {
 			link.Cost = 1000
 		}
@@ -4507,6 +4585,8 @@ func (m *MeshManager) buildTopologyGraph(allPeers []*PeerInfo, lsas []*NodeLSA) 
 					LossRate:  gossipLink.LossRate,
 					LegMTU:    gossipLink.LegMTU,
 					Cost:      cost,
+					// Origin-measured outgoing capacity (0 = unknown / old node).
+					CapacityBps: gossipLink.CapacityBps,
 				}
 
 				if graph.Edges[fromNode] == nil {
@@ -4521,6 +4601,10 @@ func (m *MeshManager) buildTopologyGraph(allPeers []*PeerInfo, lsas []*NodeLSA) 
 	// Collapse the two directional declarations of every node pair into one
 	// symmetric leg budget before routing reads the graph.
 	graph.normaliseUndirectedLegMTU()
+	// Capacity is also a physical property of the wire pair. The download
+	// direction is the reverse of the SPF path, and a node only measures its
+	// own outgoing direction, so a pair is bounded by the slower direction.
+	graph.normaliseUndirectedCapacity()
 
 	// Diagnostic: log final graph state
 	if ForwardingTraceEnabled() {
@@ -4582,6 +4666,61 @@ func (g *TopologyGraph) normaliseUndirectedLegMTU() {
 	}
 }
 
+// normaliseUndirectedCapacity merges each node pair's two directional
+// capacity measurements into one symmetric value, mirroring
+// normaliseUndirectedLegMTU.
+//
+// Router-to-router traffic is usually a download in one direction and an ACK
+// stream in the other, but a pair's wire is shared. Each node only measures
+// its own outgoing direction, so the conservative and direction-independent
+// estimate for "how fast can this pair move bytes" is the slower measured
+// direction. 0 = unknown and never narrows a pair.
+func (g *TopologyGraph) normaliseUndirectedCapacity() {
+	seen := make(map[[2]string]bool)
+	for from, neighbors := range g.Edges {
+		for to := range neighbors {
+			a, b := from, to
+			if a > b {
+				a, b = b, a
+			}
+			key := [2]string{a, b}
+			if seen[key] || a == b {
+				continue
+			}
+			seen[key] = true
+
+			merged := uint64(0)
+			for _, l := range g.Edges[a][b] {
+				merged = minCapacity(merged, l.CapacityBps)
+			}
+			for _, l := range g.Edges[b][a] {
+				merged = minCapacity(merged, l.CapacityBps)
+			}
+			if merged == 0 {
+				continue
+			}
+			for _, l := range g.Edges[a][b] {
+				l.CapacityBps = merged
+			}
+			for _, l := range g.Edges[b][a] {
+				l.CapacityBps = merged
+			}
+		}
+	}
+}
+
+// minCapacity combines two directional capacities where 0 means "unmeasured",
+// i.e. no constraint. A measured edge always replaces an unknown one.
+func minCapacity(a, b uint64) uint64 {
+	if a == 0 {
+		return b
+	}
+	if b == 0 || a < b {
+		return a
+	}
+	return b
+}
+
 // linkCost computes the per-link cost (design: link_quality_v2 §A2/§B, revised
 // 2026-12-12):
 //
@@ -4622,6 +4761,9 @@ type dijkstraResult struct {
 	// PathMTU is the minimum declared leg MTU along the path (0 = every edge
 	// is undeclared, i.e. unconstrained).
 	PathMTU uint16
+	// CapacityBps is the path bottleneck capacity: the smallest measured edge
+	// capacity along the path (0 = no edge on the path was measured).
+	CapacityBps uint64
 }
 
 // dijkstra computes shortest paths from source to all other nodes.
@@ -4632,6 +4774,7 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 		nextHop string
 		linkNIC *LinkNIC // LinkNIC for the first hop (direct link)
 		pathMTU uint16   // min declared leg MTU along path (0 = unconstrained)
+		pathCap uint64   // min measured edge capacity along path (0 = unknown)
 		visited bool
 	}
 
@@ -4681,14 +4824,17 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 				var nextHop string
 				var linkNIC *LinkNIC
 				var pathMTU uint16
+				var pathCap uint64
 				if minNode == source {
 					nextHop = toNode           // direct neighbor
 					linkNIC = bestLink.LinkNIC // direct link has LinkNIC
 					pathMTU = bestLink.LegMTU
+					pathCap = bestLink.CapacityBps
 				} else {
 					nextHop = nodes[minNode].nextHop // inherit next hop
 					linkNIC = nodes[minNode].linkNIC // inherit first hop's LinkNIC
 					pathMTU = minPathMTU(nodes[minNode].pathMTU, bestLink.LegMTU)
+					pathCap = minCapacity(nodes[minNode].pathCap, bestLink.CapacityBps)
 				}
 
 				// Update if better cost, or same cost with lexicographically smaller nextHop (deterministic tie-breaking)
@@ -4697,6 +4843,7 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 					nodes[toNode].nextHop = nextHop
 					nodes[toNode].linkNIC = linkNIC
 					nodes[toNode].pathMTU = pathMTU
+					nodes[toNode].pathCap = pathCap
 				}
 			}
 		}
@@ -4707,10 +4854,11 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 	for nodeID, info := range nodes {
 		if nodeID != source && info.cost < 1e18 {
 			result[nodeID] = dijkstraResult{
-				NextHop: info.nextHop,
-				LinkNIC: info.linkNIC,
-				Cost:    info.cost,
-				PathMTU: info.pathMTU,
+				NextHop:     info.nextHop,
+				LinkNIC:     info.linkNIC,
+				Cost:        info.cost,
+				PathMTU:     info.pathMTU,
+				CapacityBps: info.pathCap,
 			}
 		}
 	}

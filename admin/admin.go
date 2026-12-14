@@ -822,6 +822,39 @@ func buildTLSConfigFromIdentity(id *identity.Identity, authEnabled bool) *tls.Co
 	return cfg
 }
 
+const (
+	defaultAdminPort       = 39999
+	adminPortFallbackTries = 9 // 39998 .. 39990
+)
+
+// listenAdminConsole binds addr, auto-backing off the default console port
+// when it is already in use. An explicitly configured non-default port fails
+// fast: silently moving it would mask a misconfiguration.
+func listenAdminConsole(addr string, listen func(network, addr string) (net.Listener, error)) (net.Listener, string, error) {
+	ln, err := listen("tcp", addr)
+	if err == nil {
+		return ln, addr, nil
+	}
+	if !isAddrInUse(err) {
+		return nil, "", err
+	}
+	host, portStr, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil || portStr != strconv.Itoa(defaultAdminPort) {
+		return nil, "", err
+	}
+	for port := defaultAdminPort - 1; port > defaultAdminPort-1-adminPortFallbackTries; port-- {
+		next := net.JoinHostPort(host, strconv.Itoa(port))
+		ln, lerr := listen("tcp", next)
+		if lerr == nil {
+			return ln, next, nil
+		}
+		if !isAddrInUse(lerr) {
+			return nil, "", err
+		}
+	}
+	return nil, "", err
+}
+
 // Start launches the admin HTTP server.
 func (s *AdminServer) Start() error {
 	util.Logger.Printf("[INFO] [admin] Start() method entered, Enabled=%v", s.config.Enabled)
@@ -969,9 +1002,25 @@ func (s *AdminServer) Start() error {
 		}
 	}
 	util.LogModuleInfo("admin", "starting network listener on %s", addr)
-	ln, err := net.Listen("tcp", addr)
+	ln, boundAddr, err := listenAdminConsole(addr, net.Listen)
 	if err != nil {
 		return fmt.Errorf("admin listen on %s fail: %w", addr, err)
+	}
+	if boundAddr != addr {
+		util.LogModuleWarn("admin", "console port in use, moved admin listener from %s to %s", addr, boundAddr)
+		s.mu.Lock()
+		s.config.Addr = boundAddr
+		cfg := *s.config
+		if _, portStr, perr := net.SplitHostPort(boundAddr); perr == nil {
+			if p, aerr := strconv.Atoi(portStr); aerr == nil {
+				s.adminPort = p
+			}
+		}
+		s.mu.Unlock()
+		if err := db.PutAdminConfig(&cfg); err != nil {
+			util.LogModuleWarn("admin", "persist admin addr %s fail: %v", boundAddr, err)
+		}
+		addr = boundAddr
 	}
 	s.ln = ln
 

@@ -116,6 +116,13 @@ type udpLegTransport struct {
 	lastOutNano  int64  // atomic, UnixNano
 	firstOutNano int64  // atomic, UnixNano; first datagram of the current leg episode
 	silentWarned int32  // atomic
+
+	// pacer spreads cwnd-sized data bursts over the path instead of emitting
+	// them back to back, where an upstream rate shaper would tail-drop them.
+	// It follows the observed send rate and never caps sustained throughput;
+	// see leg_pacer.go.
+	pacer   *legPacer
+	paceOff bool // PHAETHON_LEG_PACE_OFF test switch, read once at construction
 }
 
 type legRecvResult struct {
@@ -131,14 +138,16 @@ type legRecvResult struct {
 // session (the proxy's own password; empty keeps datagrams plaintext).
 func newUDPLegTransport(base frame.FrameTransport, active bool, legSecret string, peerIP net.IP, declaredMTU uint16) *udpLegTransport {
 	t := &udpLegTransport{
-		base:   base,
-		fsm:    newUDPLegFSM(active, true, udpLegTimings{}),
-		active: active,
-		peerIP: peerIP,
-		ctrlCh: make(chan legRecvResult, 16),
-		dataCh: make(chan legRecvResult, 64),
-		legCh:  make(chan legRecvResult, 256),
-		closed: make(chan struct{}),
+		base:    base,
+		fsm:     newUDPLegFSM(active, true, udpLegTimings{}),
+		active:  active,
+		peerIP:  peerIP,
+		ctrlCh:  make(chan legRecvResult, 16),
+		dataCh:  make(chan legRecvResult, 64),
+		legCh:   make(chan legRecvResult, 256),
+		closed:  make(chan struct{}),
+		pacer:   newLegPacer(),
+		paceOff: legPaceEnvOff(),
 	}
 	t.declaredMTU.Store(uint32(declaredMTU))
 	t.prober = newPMTUProber(declaredMTU, defaultPMTUTimings)
@@ -460,6 +469,19 @@ func (t *udpLegTransport) resetProber(now time.Time) {
 // and must never surface as session write errors (the TCP leg is the session).
 func (t *udpLegTransport) writeLeg(frameType byte, payload []byte) error {
 	dgram := t.cryptoSeal(frame.EncodeDatagram(frameType, payload))
+	// Spread data bursts; control/probe frames are already sparse and must not
+	// be delayed (probe RTT and leg liveness depend on their timing).
+	if frameType == frame.FrameMeshPacket && !t.paceOff {
+		if wait := t.pacer.take(len(dgram)); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-t.closed:
+				timer.Stop()
+				return nil
+			}
+		}
+	}
 	if limit := t.maxDgramBudget(); len(dgram) > limit {
 		// Bug indicator: the route layer should keep every frame inside the
 		// declared leg budget. Do not switch carriers by frame size — that

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"crypto/ecdsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
@@ -26,7 +28,7 @@ func setupCA(t *testing.T) string {
 func TestIssueProducesLoadableIdentity(t *testing.T) {
 	caDir := setupCA(t)
 	out := filepath.Join(t.TempDir(), "identity")
-	if err := cmdIssue(caDir, "vm", out, false, nil, ""); err != nil {
+	if err := cmdIssue(caDir, "vm", out, false, nil, "", ""); err != nil {
 		t.Fatalf("issue: %v", err)
 	}
 	certPEM, err := os.ReadFile(filepath.Join(out, "node.crt"))
@@ -66,13 +68,13 @@ func TestIssueProducesLoadableIdentity(t *testing.T) {
 func TestIssueDuplicateRejected(t *testing.T) {
 	caDir := setupCA(t)
 	out := t.TempDir()
-	if err := cmdIssue(caDir, "qg", out, false, nil, ""); err != nil {
+	if err := cmdIssue(caDir, "qg", out, false, nil, "", ""); err != nil {
 		t.Fatalf("issue 1: %v", err)
 	}
-	if err := cmdIssue(caDir, "qg", out, false, nil, ""); err == nil {
+	if err := cmdIssue(caDir, "qg", out, false, nil, "", ""); err == nil {
 		t.Fatal("duplicate issue without renew must fail")
 	}
-	if err := cmdIssue(caDir, "qg", out, true, nil, ""); err != nil {
+	if err := cmdIssue(caDir, "qg", out, true, nil, "", ""); err != nil {
 		t.Fatalf("renew issue: %v", err)
 	}
 	reg, err := loadRegistry(caDir)
@@ -117,7 +119,7 @@ func TestNamespaceValidation(t *testing.T) {
 func TestRosterCmdProducesVerifiableRoster(t *testing.T) {
 	caDir := setupCA(t)
 	out := t.TempDir()
-	if err := cmdIssue(caDir, "vm", out, false, nil, ""); err != nil {
+	if err := cmdIssue(caDir, "vm", out, false, nil, "", ""); err != nil {
 		t.Fatalf("issue: %v", err)
 	}
 	rosterFile := filepath.Join(t.TempDir(), "roster.json")
@@ -154,6 +156,15 @@ func TestRosterCmdProducesVerifiableRoster(t *testing.T) {
 	}
 }
 
+func hasDNSName(cert *x509.Certificate, want string) bool {
+	for _, n := range cert.DNSNames {
+		if n == want {
+			return true
+		}
+	}
+	return false
+}
+
 func TestSplitSANs(t *testing.T) {
 	dns, ips := splitSANs([]string{"api.example.com", "100.64.0.9", " ylaio.phn ", ""})
 	if len(dns) != 2 || dns[0] != "api.example.com" || dns[1] != "ylaio.phn" {
@@ -168,11 +179,11 @@ func TestSplitSANs(t *testing.T) {
 // retire 前必须继续出现在 roster 里（多指纹灰度），retire 后收窄为单指纹。
 func TestRenewWithSANKeepsRetiringUntilRetire(t *testing.T) {
 	caDir := setupCA(t)
-	if err := cmdIssue(caDir, "ylaio", filepath.Join(t.TempDir(), "id1"), false, nil, ""); err != nil {
+	if err := cmdIssue(caDir, "ylaio", filepath.Join(t.TempDir(), "id1"), false, nil, "", ""); err != nil {
 		t.Fatalf("issue old: %v", err)
 	}
 	out2 := filepath.Join(t.TempDir(), "id2")
-	if err := cmdIssue(caDir, "ylaio", out2, true, []string{"api.example.com", "100.64.0.9"}, ""); err != nil {
+	if err := cmdIssue(caDir, "ylaio", out2, true, []string{"api.example.com", "100.64.0.9"}, "", ""); err != nil {
 		t.Fatalf("issue new: %v", err)
 	}
 
@@ -183,8 +194,10 @@ func TestRenewWithSANKeepsRetiringUntilRetire(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse renewed identity: %v", err)
 	}
-	if len(id.Leaf.DNSNames) != 1 || id.Leaf.DNSNames[0] != "api.example.com" {
-		t.Fatalf("DNS SANs = %v", id.Leaf.DNSNames)
+	for _, want := range []string{"ylaio.phn", "ylaio", "api.example.com"} {
+		if !hasDNSName(id.Leaf, want) {
+			t.Fatalf("DNS SANs = %v，缺少 %s", id.Leaf.DNSNames, want)
+		}
 	}
 	if len(id.Leaf.IPAddresses) != 1 || id.Leaf.IPAddresses[0].String() != "100.64.0.9" {
 		t.Fatalf("IP SANs = %v", id.Leaf.IPAddresses)
@@ -224,7 +237,7 @@ func TestRenewWithSANKeepsRetiringUntilRetire(t *testing.T) {
 func TestOpsEntryInRoster(t *testing.T) {
 	caDir := setupCA(t)
 	out := t.TempDir()
-	if err := cmdIssue(caDir, "clientop", out, false, nil, ""); err != nil {
+	if err := cmdIssue(caDir, "clientop", out, false, nil, "", ""); err != nil {
 		t.Fatalf("issue ops cert: %v", err)
 	}
 	certPath := filepath.Join(out, "node.crt")
@@ -272,7 +285,7 @@ func TestOpsEntryInRoster(t *testing.T) {
 func TestRevokeAllowsReissue(t *testing.T) {
 	caDir := setupCA(t)
 	out := t.TempDir()
-	if err := cmdIssue(caDir, "gg", out, false, nil, ""); err != nil {
+	if err := cmdIssue(caDir, "gg", out, false, nil, "", ""); err != nil {
 		t.Fatalf("issue: %v", err)
 	}
 	if err := cmdRevoke(caDir, "gg"); err != nil {
@@ -283,7 +296,7 @@ func TestRevokeAllowsReissue(t *testing.T) {
 		t.Fatal("revoke without active cert must fail")
 	}
 	// 吊销后允许重新签发（身份恢复 = 新密钥重签）。
-	if err := cmdIssue(caDir, "gg", out, false, nil, ""); err != nil {
+	if err := cmdIssue(caDir, "gg", out, false, nil, "", ""); err != nil {
 		t.Fatalf("reissue after revoke: %v", err)
 	}
 	reg, err := loadRegistry(caDir)
@@ -298,6 +311,98 @@ func TestRevokeAllowsReissue(t *testing.T) {
 	}
 	if active != 1 {
 		t.Fatalf("active entries for gg = %d, want 1", active)
+	}
+}
+
+// TestReuseKeyRenewKeepsPublicKeyAndSANs：同公钥重签不更换私钥，新旧证书
+// 公钥相同，新证书带标准控制台 SAN；旧指纹作为 retiring 保留在 roster。
+func TestReuseKeyRenewKeepsPublicKeyAndSANs(t *testing.T) {
+	caDir := setupCA(t)
+	out := filepath.Join(t.TempDir(), "identity")
+	if err := cmdIssue(caDir, "mb", out, false, nil, "", ""); err != nil {
+		t.Fatalf("issue old: %v", err)
+	}
+	oldCertPEM, _ := os.ReadFile(filepath.Join(out, "node.crt"))
+	oldKeyPEM, _ := os.ReadFile(filepath.Join(out, "node.key"))
+	caPEM, _ := os.ReadFile(filepath.Join(out, "ca.crt"))
+	oldID, err := identity.Parse(oldCertPEM, oldKeyPEM, caPEM)
+	if err != nil {
+		t.Fatalf("parse old identity: %v", err)
+	}
+	if !hasDNSName(oldID.Leaf, "mb.phn") || !hasDNSName(oldID.Leaf, "mb") {
+		t.Fatalf("默认 SAN 缺少控制台 DNS 名: %v", oldID.Leaf.DNSNames)
+	}
+
+	if err := cmdIssue(caDir, "mb", out, true, []string{"mb.example.com"}, "", filepath.Join(out, "node.key")); err != nil {
+		t.Fatalf("renew with reused key: %v", err)
+	}
+	newCertPEM, _ := os.ReadFile(filepath.Join(out, "node.crt"))
+	newKeyPEM, _ := os.ReadFile(filepath.Join(out, "node.key"))
+	if !bytes.Equal(oldKeyPEM, newKeyPEM) {
+		t.Fatal("同公钥重签不应改写 node.key")
+	}
+	newID, err := identity.Parse(newCertPEM, newKeyPEM, caPEM)
+	if err != nil {
+		t.Fatalf("parse renewed identity: %v", err)
+	}
+	oldPub, okOld := oldID.Leaf.PublicKey.(*ecdsa.PublicKey)
+	newPub, okNew := newID.Leaf.PublicKey.(*ecdsa.PublicKey)
+	if !okOld || !okNew || !oldPub.Equal(newPub) {
+		t.Fatal("重签后公钥发生变化")
+	}
+	for _, want := range []string{"mb.phn", "mb", "mb.example.com"} {
+		if !hasDNSName(newID.Leaf, want) {
+			t.Fatalf("重签 SAN 缺少 %s: %v", want, newID.Leaf.DNSNames)
+		}
+	}
+	reg, err := loadRegistry(caDir)
+	if err != nil {
+		t.Fatalf("load registry: %v", err)
+	}
+	retiring := 0
+	for _, e := range reg.Nodes {
+		if e.NodeID == "mb" && e.Retiring {
+			retiring++
+		}
+	}
+	if retiring != 1 {
+		t.Fatalf("retiring entries for mb = %d, want 1", retiring)
+	}
+}
+
+// TestReuseKeyRejectsOtherNode：复用私钥必须与目标 nodeID 的既有证书一致，
+// 防止把 vm 的私钥误签成 qg。
+func TestReuseKeyRejectsOtherNode(t *testing.T) {
+	caDir := setupCA(t)
+	out := filepath.Join(t.TempDir(), "identity")
+	if err := cmdIssue(caDir, "vm", out, false, nil, "", ""); err != nil {
+		t.Fatalf("issue vm: %v", err)
+	}
+	if err := cmdIssue(caDir, "qg", out, true, nil, "", filepath.Join(out, "node.key")); err == nil {
+		t.Fatal("复用他节点私钥必须被拒绝")
+	}
+}
+
+// TestDefaultSANsDerivesLIPFromPolicy：标准 SAN 从策略 subnet 推导 LIP（subnet+9）。
+func TestDefaultSANsDerivesLIPFromPolicy(t *testing.T) {
+	caDir := setupCA(t)
+	policy := identity.PolicyLSA{
+		Epoch:   1,
+		Entries: []identity.PolicyEntry{{NodeID: "qg", Subnet: "100.0.0.0/16"}},
+	}
+	data, err := json.MarshalIndent(policy, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(caDir, policyFile), data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	sans := defaultSANs(caDir, "qg")
+	joined := strings.Join(sans, ",")
+	for _, want := range []string{"qg.phn", "qg", "100.0.0.9"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("defaultSANs = %v，缺少 %s", sans, want)
+		}
 	}
 }
 
@@ -316,7 +421,7 @@ func TestIntermediateRoles(t *testing.T) {
 	}
 
 	out := filepath.Join(t.TempDir(), "identity")
-	if err := cmdIssue(caDir, "vm", out, false, nil, roleNodeIssuing); err != nil {
+	if err := cmdIssue(caDir, "vm", out, false, nil, roleNodeIssuing, ""); err != nil {
 		t.Fatalf("issue via node-issuing: %v", err)
 	}
 	certPEM, _ := os.ReadFile(filepath.Join(out, "node.crt"))
@@ -356,7 +461,7 @@ func TestIntermediateRoles(t *testing.T) {
 		t.Fatal("node-issuing CA verified roster")
 	}
 
-	if err := cmdIssue(caDir, "qg", filepath.Join(t.TempDir(), "id"), false, nil, roleMessageSigning); err == nil {
+	if err := cmdIssue(caDir, "qg", filepath.Join(t.TempDir(), "id"), false, nil, roleMessageSigning, ""); err == nil {
 		t.Fatal("message-signing CA issued a leaf")
 	}
 	if err := cmdRoster(caDir, 8, filepath.Join(t.TempDir(), "roster.json"), roleNodeIssuing); err == nil {

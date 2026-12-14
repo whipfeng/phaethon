@@ -8,7 +8,7 @@
 // 用法：
 //
 //	ca-issue init   [--ca-dir DIR]                      # 首次生成 CA（已存在则报错）
-//	ca-issue issue  [--ca-dir DIR] --node ID [--out DIR] [--renew]
+//	ca-issue issue  [--ca-dir DIR] --node ID [--out DIR] [--renew] [--key FILE] [--san NAME|IP ...]
 //	ca-issue revoke [--ca-dir DIR] --node ID            # 登记层面吊销（名单下发在 S5）
 //	ca-issue list   [--ca-dir DIR]
 package main
@@ -45,6 +45,9 @@ const (
 	opsFile = "ops.json"
 	// nodeIDTTL 证书有效期；轮换走 issue --renew（旧证书登记层面失效）。
 	nodeIDTTL = 365 * 24 * time.Hour
+
+	// policyFile 是已签名的策略快照；签发时据此推导节点 LIP（subnet+9）作为 SAN。
+	policyFile = "policy.json"
 
 	// 中间 CA 角色：node-issuing 只签 leaf，message-signing 只签 roster/policy。
 	// 两把私钥分离，任一失陷都不能越权。
@@ -104,8 +107,9 @@ func main() {
 	node := fs.String("node", "", "节点 nodeID")
 	out := fs.String("out", "", "identity 三文件输出目录（issue 用，缺省 dist/identity/<nodeID>）")
 	renew := fs.Bool("renew", false, "允许为已有 active 证书的 nodeID 重签（旧指纹标记 retiring，收窄前仍参与 roster）")
+	keyPath := fs.String("key", "", "复用已有节点私钥做同公钥重签（不更换 key；缺省生成新 key）")
 	var sans stringList
-	fs.Var(&sans, "san", "证书 SAN（可重复；IP 自动识别为 IP SAN，其余为 DNS SAN）")
+	fs.Var(&sans, "san", "额外证书 SAN（可重复；IP 自动识别为 IP SAN，其余为 DNS SAN；标准控制台 SAN 自动补齐）")
 	epoch := fs.Uint64("epoch", defaultRosterEpoch(), "名单/策略 epoch（必须大于全网当前值）")
 	in := fs.String("in", filepath.Join("scripts", ".ca", "policy-src.json"), "策略源文件（policy 用：entries 列表，无签名）")
 	certPath := fs.String("cert", "", "运维证书路径（ops 用）")
@@ -133,7 +137,7 @@ func main() {
 		if outDir == "" {
 			outDir = filepath.Join("dist", "identity", *node)
 		}
-		err = cmdIssue(*caDir, *node, outDir, *renew, sans, *issuer)
+		err = cmdIssue(*caDir, *node, outDir, *renew, sans, *issuer, *keyPath)
 	case "intermediate":
 		if *role == "" {
 			fatal("intermediate 需要 --role node-issuing|message-signing")
@@ -174,7 +178,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "用法: ca-issue <init|issue|intermediate|retire|revoke|list|roster|policy|ops> [--ca-dir DIR] [--node ID] [--out DIR|FILE] [--in FILE] [--cert FILE] [--role ROLE] [--issuer ROLE] [--signer ROLE] [--renew] [--san NAME|IP ...] [--epoch N]")
+	fmt.Fprintln(os.Stderr, "用法: ca-issue <init|issue|intermediate|retire|revoke|list|roster|policy|ops> [--ca-dir DIR] [--node ID] [--out DIR|FILE] [--in FILE] [--cert FILE] [--role ROLE] [--issuer ROLE] [--signer ROLE] [--renew] [--key FILE] [--san NAME|IP ...] [--epoch N]")
 }
 
 func fatal(format string, args ...interface{}) {
@@ -359,7 +363,7 @@ func publicKeyMatches(key *ecdsa.PrivateKey, cert *x509.Certificate) bool {
 	return ok && pub.Equal(&key.PublicKey)
 }
 
-func cmdIssue(caDir, nodeID, outDir string, renew bool, sans []string, issuer string) error {
+func cmdIssue(caDir, nodeID, outDir string, renew bool, sans []string, issuer, keyPath string) error {
 	if err := validateNodeID(nodeID); err != nil {
 		return err
 	}
@@ -395,14 +399,23 @@ func cmdIssue(caDir, nodeID, outDir string, renew bool, sans []string, issuer st
 		}
 	}
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return fmt.Errorf("generate node key: %w", err)
+	var key *ecdsa.PrivateKey
+	if keyPath != "" {
+		key, err = loadReusableKey(keyPath, outDir, nodeID)
+		if err != nil {
+			return err
+		}
+	} else {
+		key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return fmt.Errorf("generate node key: %w", err)
+		}
 	}
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 80))
 	if err != nil {
 		return fmt.Errorf("generate serial: %w", err)
 	}
+	sans = mergeSANs(defaultSANs(caDir, nodeID), sans)
 	dnsNames, ipAddrs := splitSANs(sans)
 	tpl := &x509.Certificate{
 		SerialNumber: serial,
@@ -599,6 +612,115 @@ func splitSANs(sans []string) ([]string, []net.IP) {
 		dns = append(dns, s)
 	}
 	return dns, ips
+}
+
+// loadReusableKey 读取同公钥重签用的节点私钥，并用输出目录已有的 node.crt
+// 校验 CN 与公钥，防止把别的节点私钥签成当前 nodeID。
+func loadReusableKey(keyPath, outDir, nodeID string) (*ecdsa.PrivateKey, error) {
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("读取复用私钥 %s: %w", keyPath, err)
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		return nil, fmt.Errorf("%s 无 PEM 内容", keyPath)
+	}
+	var key *ecdsa.PrivateKey
+	if block.Type == "EC PRIVATE KEY" {
+		key, err = x509.ParseECPrivateKey(block.Bytes)
+	} else {
+		var any interface{}
+		any, err = x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err == nil {
+			var ok bool
+			key, ok = any.(*ecdsa.PrivateKey)
+			if !ok {
+				return nil, fmt.Errorf("%s 类型 %T 非 ECDSA", keyPath, any)
+			}
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", keyPath, err)
+	}
+
+	certPath := filepath.Join(outDir, "node.crt")
+	certPEM, readErr := os.ReadFile(certPath)
+	if os.IsNotExist(readErr) {
+		return key, nil
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("读取 %s: %w", certPath, readErr)
+	}
+	certBlock, _ := pem.Decode(certPEM)
+	if certBlock == nil {
+		return nil, fmt.Errorf("%s 无 CERTIFICATE PEM", certPath)
+	}
+	cert, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", certPath, err)
+	}
+	if cert.Subject.CommonName != nodeID {
+		return nil, fmt.Errorf("复用私钥对应证书 CN=%q，与 --node %q 不一致", cert.Subject.CommonName, nodeID)
+	}
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || !pub.Equal(&key.PublicKey) {
+		return nil, fmt.Errorf("私钥 %s 与 %s 不匹配", keyPath, certPath)
+	}
+	return key, nil
+}
+
+// defaultSANs 返回节点证书的标准 SAN：控制台域名、短名，以及由策略 subnet
+// 推导的 LIP（subnet+9）。控制台 URL 走 https://<node>.phn，DNS 名必须覆盖；
+// 直接按 IP 访问时依赖 IP SAN。policy.json 缺失或未收录该节点时只返回 DNS 名。
+func defaultSANs(caDir, nodeID string) []string {
+	sans := []string{nodeID + ".phn", nodeID}
+	raw, err := os.ReadFile(filepath.Join(caDir, policyFile))
+	if err != nil {
+		return sans
+	}
+	var policy identity.PolicyLSA
+	if err := json.Unmarshal(raw, &policy); err != nil {
+		return sans
+	}
+	for _, e := range policy.Entries {
+		if e.NodeID == nodeID {
+			if ip := consoleAddrForSubnet(e.Subnet); ip != "" {
+				sans = append(sans, ip)
+			}
+			break
+		}
+	}
+	return sans
+}
+
+// consoleAddrForSubnet 与 mesh.ConsoleAddrForSubnet 同口径：第四字节置 9。
+func consoleAddrForSubnet(subnet string) string {
+	_, network, err := net.ParseCIDR(subnet)
+	if err != nil || network.IP.To4() == nil {
+		return ""
+	}
+	ip := make(net.IP, net.IPv4len)
+	copy(ip, network.IP.To4())
+	ip[3] = 9
+	if !network.Contains(ip) {
+		return ""
+	}
+	return ip.String()
+}
+
+// mergeSANs 合并标准 SAN 与调用方追加项，保持首次出现顺序并去重。
+func mergeSANs(defaults, extra []string) []string {
+	seen := make(map[string]bool, len(defaults)+len(extra))
+	out := make([]string, 0, len(defaults)+len(extra))
+	for _, s := range append(append([]string(nil), defaults...), extra...) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }
 
 // cmdRoster 从登记清单的 active/retiring 条目生成 CA 签名的名单（identity.RosterLSA），

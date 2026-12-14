@@ -17,8 +17,18 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
+
+type stringList []string
+
+func (s *stringList) String() string { return fmt.Sprint([]string(*s)) }
+
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
 
 func main() {
 	cert := flag.String("cert", "client-all.crt", "mTLS 客户端证书 PEM")
@@ -28,6 +38,8 @@ func main() {
 	body := flag.String("body", "", "JSON 请求体")
 	upload := flag.String("upload", "", "multipart 上传文件路径")
 	field := flag.String("field", "file", "multipart 字段名")
+	var forms stringList
+	flag.Var(&forms, "form", "multipart 文本字段 key=value（可重复，需配合 -upload）")
 	flag.Parse()
 	if *url == "" {
 		fmt.Fprintln(os.Stderr, "需要 -url")
@@ -56,6 +68,18 @@ func main() {
 		pr, pw := io.Pipe()
 		mw := multipart.NewWriter(pw)
 		go func() {
+			var err error
+			for _, kv := range forms {
+				k, v, ok := strings.Cut(kv, "=")
+				if !ok {
+					pw.CloseWithError(fmt.Errorf("无效 -form %q（需要 key=value）", kv))
+					return
+				}
+				if err = mw.WriteField(k, v); err != nil {
+					pw.CloseWithError(err)
+					return
+				}
+			}
 			part, err := mw.CreateFormFile(*field, filepath.Base(*upload))
 			if err == nil {
 				_, err = io.Copy(part, f)

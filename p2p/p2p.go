@@ -1831,12 +1831,18 @@ func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecr
 			t = paced
 		}
 	}
+	var legTransport *udpLegTransport
 	stripe := newStripeTransport(t, stripeConfig{
 		sendControl: sendCtrl,
 		onCredit:    wakeWriteLoop,
 		onRate: func(r float64) {
 			if paced != nil {
 				paced.SetRate(0.9 * r)
+			}
+		},
+		onLegPace: func(r float64) {
+			if legTransport != nil {
+				legTransport.SetPaceRate(r)
 			}
 		},
 		name: "passive:" + peer.ID,
@@ -1855,6 +1861,8 @@ func (m *P2PManager) HandleP2PTransport(t frame.FrameTransport, address, legSecr
 	// active side's declaration once it arrives.
 	wrapped := newUDPLegTransport(meshLeg, false, legSecret, nil, 0)
 	wrapped.SetPMTUProbeGate(pmtuProbeGate(peer)) // 测试开关：PHAETHON_PMTU_PROBE_OFF 可强制关探测
+	wrapped.SetLegMeter(stripe.legSent, stripe.legRecv)
+	legTransport = wrapped
 	peer.leg = wrapped
 	peer.transport = wrapped
 	m.mu.Lock()
@@ -2241,6 +2249,7 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 			default:
 			}
 		}
+		var legTransport *udpLegTransport
 		stripe := newStripeTransport(transport, stripeConfig{
 			dialLane: func() (uint32, frame.FrameTransport, error) {
 				return m.dialStripeLane(peer, p2pDialer)
@@ -2248,7 +2257,12 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 			udpActive:   peer.udpRoutingActive,
 			sendControl: sendCtrl,
 			onCredit:    wakeWriteLoop,
-			name:        "active:" + peer.ID,
+			onLegPace: func(r float64) {
+				if legTransport != nil {
+					legTransport.SetPaceRate(r)
+				}
+			},
+			name: "active:" + peer.ID,
 		})
 		peer.stripe = stripe
 
@@ -2280,6 +2294,8 @@ func (m *P2PManager) StartPeer(proxy *config.Proxy) {
 			} else {
 				wrapped := newUDPLegTransport(meshLeg, true, p2pLegSecret(proxy), peerIP, uint16(proxy.PathMTUValue()))
 				wrapped.SetPMTUProbeGate(pmtuProbeGate(peer)) // 测试开关：PHAETHON_PMTU_PROBE_OFF 可强制关探测
+				wrapped.SetLegMeter(stripe.legSent, stripe.legRecv)
+				legTransport = wrapped
 				// The proxy snapshot passed to StartPeer is not refreshed on a
 				// path-mtu PATCH, so poll the live config instead.
 				wrapped.SetDeclaredMTUSource(func() uint16 {

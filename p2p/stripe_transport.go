@@ -150,6 +150,10 @@ type stripeConfig struct {
 	// by the optional generic pacer below the stripe (experimental; see
 	// frame.PacedTransport).
 	onRate func(float64)
+	// onLegPace installs the UDP leg's pacing rate (bytes/s), derived from the
+	// peer-reported delivery of leg bytes (laneIDUDPLeg). The leg is the only
+	// async carrier: a kernel TCP carrier paces itself via TSQ.
+	onLegPace func(float64)
 	// name is the peer identifier for diagnostic logs.
 	name string
 }
@@ -179,7 +183,6 @@ type stripeLane struct {
 	flow       laneFlow     // in-flight accounting for this lane
 	diagTx     int64        // previous tx snapshot for diag logging
 	pinned     atomic.Int32 // flows currently pinned to this lane via affinity
-	pacer      *lanePacer   // per-lane async shaper (nil when lab pacing is off)
 	// warm marks a pre-created carrier (warmLanes). Warm lanes are deliberate
 	// and exempt from the idle age-out in controllerTick: removing them only
 	// for the warm loop to re-add a tick later is a reconnect + affinity-drop
@@ -248,7 +251,10 @@ type stripeTransport struct {
 	closeOnce sync.Once
 
 	// LaneAck metering + write gate (§3 B1/B2)
-	primaryFlow    laneFlow
+	primaryFlow laneFlow
+	// legFlow meters the UDP leg directly: its data writes bypass the stripe
+	// lane queues, so only an explicit hook upstream can measure delivery.
+	legFlow        laneFlow
 	ackRequested   atomic.Bool // peer declared wantTx (gossip): report our rx
 	peerWantsTx    atomic.Bool // we include rx in gossip only when asked
 	peerWantsGauge atomic.Bool
@@ -304,7 +310,6 @@ type stripeTransport struct {
 	primaryDataQ      chan primaryWrite
 	primaryCtrlQ      chan primaryWrite
 	primaryQueueDrops atomic.Uint64
-	primaryPacer      *lanePacer // async shaper for the primary writer (lab)
 }
 
 // primaryWrite is one queued write for the primary carrier writer.
@@ -329,7 +334,6 @@ func newStripeTransport(base frame.FrameTransport, cfg stripeConfig) *stripeTran
 		peerGauge:    atomic.Int32{},
 		primaryDataQ: make(chan primaryWrite, primaryDataDepth),
 		primaryCtrlQ: make(chan primaryWrite, primaryCtrlDepth),
-		primaryPacer: newLanePacer(),
 	}
 	t.peerGauge.Store(-1)
 	go t.baseReadLoop()
@@ -372,7 +376,6 @@ func (t *stripeTransport) attachLaneKind(id uint32, tr frame.FrameTransport, war
 		transport: tr,
 		queue:     make(chan []frame.Frame, stripeLaneQueueDepth),
 		done:      make(chan struct{}),
-		pacer:     newLanePacer(),
 		warm:      warm,
 	}
 	l.probe.outstanding = make(map[uint32]time.Time)
@@ -788,11 +791,6 @@ func (t *stripeTransport) writePrimary(w primaryWrite) {
 		for _, f := range w.frames {
 			n += len(f.Payload)
 		}
-		if t.primaryPacer != nil && LanePacingEnabled() {
-			if !t.primaryPacer.wait(n, t.closed, t.closed) {
-				return
-			}
-		}
 		err = t.base.SendBatch(w.frames)
 		t.primaryFlow.onSent(n, w.enqueuedAt)
 		t.sampleSojourn(w.enqueuedAt)
@@ -1050,22 +1048,8 @@ func (t *stripeTransport) laneWriter(l *stripeLane) {
 			return
 		case batch := <-l.queue:
 			var totalBytes int
-			dataBytes := 0
-			hasControl := false
 			for _, f := range batch {
 				totalBytes += len(f.Payload)
-				if frame.IsControlFrame(f.Type) {
-					hasControl = true
-				} else {
-					dataBytes += len(f.Payload)
-				}
-			}
-			// Lab async pacing: only data batches wait, and only in this
-			// lane's own goroutine. Control frames always bypass.
-			if !hasControl && dataBytes > 0 && l.pacer != nil && LanePacingEnabled() {
-				if !l.pacer.wait(dataBytes, l.done, t.closed) {
-					return
-				}
 			}
 			if err := l.transport.SendBatch(batch); err != nil {
 				util.LogModuleWarn("p2p", "[STRIPE] lane %d write failed, removing lane: %v", l.id, err)
@@ -1694,19 +1678,22 @@ func (t *stripeTransport) setLowatAll(n int) bool {
 	return applied
 }
 
-// updateLanePacers feeds each lane's measured delivery rate to its shaper.
-// Runs on the lowat 200ms tick; no-op unless lab pacing is enabled.
+// updateLanePacers feeds the UDP leg's measured delivery rate to its pacer.
+// The rate comes from the leg's own ack flow (laneIDUDPLeg): a windowed max of
+// peer-reported rx deltas, so the pacer cannot ratchet itself down and still
+// drains after a real capacity drop. PHAETHON_LEG_PACE_OFF / the admin switch
+// parks the pacer.
 func (t *stripeTransport) updateLanePacers() {
-	if !LanePacingEnabled() {
-		return
-	}
-	if t.primaryPacer != nil {
-		t.primaryPacer.setRate(t.primaryFlow.snapshot().rate)
-	}
-	for _, l := range t.snapshotLanes() {
-		if l.pacer != nil {
-			l.pacer.setRate(l.flow.snapshot().rate)
+	rate := 0.0
+	if LanePacingEnabled() {
+		s := t.legFlow.snapshot()
+		rate = s.paceRate
+		if rate <= 0 {
+			rate = s.rate
 		}
+	}
+	if t.cfg.onLegPace != nil {
+		t.cfg.onLegPace(rate)
 	}
 }
 

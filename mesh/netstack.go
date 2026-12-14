@@ -2210,6 +2210,12 @@ func (n *Netstack) handleWriteLoopPacket(pkt *stack.PacketBuffer) bool {
 		return true
 	}
 
+	// Forwarded flows have no TCP endpoint to derive MSS from the route, so
+	// clamp SYN/SYN-ACK options to the overlay MTU before the host kernel sees
+	// them. Without this the LAN peer keeps a 1500-byte MSS and every full
+	// segment written to the 1400-byte TUN is dropped on ingress.
+	ClampTCPSMSS(data, InnerMTU)
+
 	dstIP := net.IP(data[16:20])
 	srcIP := net.IP(data[12:16])
 

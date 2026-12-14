@@ -27,12 +27,6 @@ func pmtuProbeEnvOff() bool {
 	return envOn("PHAETHON_PMTU_PROBE_OFF")
 }
 
-// legPaceEnvOff reports PHAETHON_LEG_PACE_OFF=1: keep sender pacing off so the
-// pre-pacing send pattern can be A/B tested on an unchanged peer.
-func legPaceEnvOff() bool {
-	return envOn("PHAETHON_LEG_PACE_OFF")
-}
-
 // pmtuProbeGate wraps the peer's advertised probe capability with the test
 // switch. Install via SetPMTUProbeGate on every UDP leg wrap.
 func pmtuProbeGate(peer *Peer) func() bool {

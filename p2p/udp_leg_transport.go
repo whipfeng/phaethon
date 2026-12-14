@@ -117,12 +117,43 @@ type udpLegTransport struct {
 	firstOutNano int64  // atomic, UnixNano; first datagram of the current leg episode
 	silentWarned int32  // atomic
 
-	// pacer spreads cwnd-sized data bursts over the path instead of emitting
-	// them back to back, where an upstream rate shaper would tail-drop them.
-	// It follows the observed send rate and never caps sustained throughput;
-	// see leg_pacer.go.
-	pacer   *legPacer
-	paceOff bool // PHAETHON_LEG_PACE_OFF test switch, read once at construction
+	// pacer spaces data datagrams at the peer's delivery-rate estimate instead
+	// of emitting a cwnd-sized batch back to back, where an upstream rate
+	// shaper would tail-drop it; see leg_pacer.go.
+	pacer *legPacer
+
+	// legMeter feeds the stripe legFlow (laneIDUDPLeg): tx counts data
+	// datagrams that actually left the socket, rx counts inbound data
+	// datagrams so the peer's ack can derive a delivery rate. Nil until
+	// StartPeer wires it.
+	legMeter atomic.Pointer[legFlowMeter]
+}
+
+// legFlowMeter is the stripe layer's byte accounting for the UDP leg.
+type legFlowMeter struct {
+	onTx func(int)
+	onRx func(int)
+}
+
+// SetLegMeter installs leg byte accounting. Both callbacks receive payload
+// bytes (the same unit the lane ACK reports), not wire bytes.
+func (t *udpLegTransport) SetLegMeter(onTx, onRx func(int)) {
+	if onTx == nil && onRx == nil {
+		return
+	}
+	t.legMeter.Store(&legFlowMeter{onTx: onTx, onRx: onRx})
+}
+
+func (t *udpLegTransport) meterTx(n int) {
+	if m := t.legMeter.Load(); m != nil && m.onTx != nil {
+		m.onTx(n)
+	}
+}
+
+func (t *udpLegTransport) meterRx(n int) {
+	if m := t.legMeter.Load(); m != nil && m.onRx != nil {
+		m.onRx(n)
+	}
 }
 
 type legRecvResult struct {
@@ -138,16 +169,15 @@ type legRecvResult struct {
 // session (the proxy's own password; empty keeps datagrams plaintext).
 func newUDPLegTransport(base frame.FrameTransport, active bool, legSecret string, peerIP net.IP, declaredMTU uint16) *udpLegTransport {
 	t := &udpLegTransport{
-		base:    base,
-		fsm:     newUDPLegFSM(active, true, udpLegTimings{}),
-		active:  active,
-		peerIP:  peerIP,
-		ctrlCh:  make(chan legRecvResult, 16),
-		dataCh:  make(chan legRecvResult, 64),
-		legCh:   make(chan legRecvResult, 256),
-		closed:  make(chan struct{}),
-		pacer:   newLegPacer(),
-		paceOff: legPaceEnvOff(),
+		base:   base,
+		fsm:    newUDPLegFSM(active, true, udpLegTimings{}),
+		active: active,
+		peerIP: peerIP,
+		ctrlCh: make(chan legRecvResult, 16),
+		dataCh: make(chan legRecvResult, 64),
+		legCh:  make(chan legRecvResult, 256),
+		closed: make(chan struct{}),
+		pacer:  newLegPacer(),
 	}
 	t.declaredMTU.Store(uint32(declaredMTU))
 	t.prober = newPMTUProber(declaredMTU, defaultPMTUTimings)
@@ -234,6 +264,14 @@ func (t *udpLegTransport) SetKernelBacklogLimit(n int) bool {
 		return tuner.SetKernelBacklogLimit(n)
 	}
 	return false
+}
+
+// SetPaceRate installs the sender's delivery-rate estimate (bytes/s). The
+// stripe layer refreshes it from lane ACKs; the leg spends it on the wire so a
+// write batch does not leave as one burst. Pacing is per datagram, so the batch
+// size does not matter.
+func (t *udpLegTransport) SetPaceRate(rate float64) {
+	t.pacer.setRate(rate)
 }
 
 // --- send path ---
@@ -471,7 +509,7 @@ func (t *udpLegTransport) writeLeg(frameType byte, payload []byte) error {
 	dgram := t.cryptoSeal(frame.EncodeDatagram(frameType, payload))
 	// Spread data bursts; control/probe frames are already sparse and must not
 	// be delayed (probe RTT and leg liveness depend on their timing).
-	if frameType == frame.FrameMeshPacket && !t.paceOff {
+	if frameType == frame.FrameMeshPacket && LanePacingEnabled() {
 		if wait := t.pacer.take(len(dgram)); wait > 0 {
 			timer := time.NewTimer(wait)
 			select {
@@ -510,6 +548,8 @@ func (t *udpLegTransport) writeLeg(frameType byte, payload []byte) error {
 		if _, err := pc.WriteTo(dgram, dst); err != nil {
 			atomic.AddUint64(&t.legDrops, 1)
 			util.LogModuleDebug("p2p", "[UDP-LEG] write drop: %v", err)
+		} else if frameType == frame.FrameMeshPacket {
+			t.meterTx(len(payload))
 		}
 		atomic.AddUint64(&t.legOut, 1)
 		atomic.StoreInt64(&t.lastOutNano, time.Now().UnixNano())
@@ -532,6 +572,8 @@ func (t *udpLegTransport) writeLeg(frameType byte, payload []byte) error {
 	if _, err := pc.WriteTo(dgram, addr); err != nil {
 		atomic.AddUint64(&t.legDrops, 1)
 		util.LogModuleDebug("p2p", "[UDP-LEG] passive send drop: %v", err)
+	} else if frameType == frame.FrameMeshPacket {
+		t.meterTx(len(payload))
 	}
 	atomic.AddUint64(&t.legOut, 1)
 	atomic.StoreInt64(&t.lastOutNano, time.Now().UnixNano())
@@ -646,6 +688,9 @@ func (t *udpLegTransport) pcReadLoop(pc net.PacketConn) {
 		t.fsmMu.Unlock()
 		atomic.AddUint64(&t.legIn, 1)
 		atomic.StoreInt64(&t.lastInNano, time.Now().UnixNano())
+		if ft == frame.FrameMeshPacket {
+			t.meterRx(len(payload))
+		}
 		// Path-MTU probes are leg-layer signalling: handle them in place and
 		// never surface to the session. They still refresh liveness above, so a
 		// quiet leg kept alive by probes does not look like a black hole.

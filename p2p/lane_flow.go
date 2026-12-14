@@ -21,18 +21,29 @@ import (
 // (carrier buffers, proxies, network).
 
 const (
-	laneAckInterval    = 50 * time.Millisecond
-	laneRTTSampleGap   = 10 * time.Millisecond
-	laneRTTRingCap     = 256
-	laneRateWindow     = 200 * time.Millisecond
-	laneMinRTTBucket   = time.Minute
-	laneMinRTTBuckets  = 10
-	laneDiagInterval   = 5 * time.Second
-	laneDiagInflight   = 64 << 10
-	laneDiagRTT        = 500 * time.Millisecond
-	laneAckEntrySize   = 12
-	laneAckMaxEntries  = 64
-	laneIDPrimary      = uint32(0)
+	laneAckInterval  = 50 * time.Millisecond
+	laneRTTSampleGap = 10 * time.Millisecond
+	laneRTTRingCap   = 256
+	laneRateWindow   = 200 * time.Millisecond
+	// lanePaceRateSamples sizes the windowed max the leg pacer consumes:
+	// 10 × 200ms ≈ 2s. A max filter keeps a pacer from ratcheting itself down
+	// (its own output would otherwise become the next "measurement") while
+	// still draining after a real capacity drop.
+	lanePaceRateSamples = 10
+	laneMinRTTBucket    = time.Minute
+	laneMinRTTBuckets   = 10
+	laneDiagInterval    = 5 * time.Second
+	laneDiagInflight    = 64 << 10
+	laneDiagRTT         = 500 * time.Millisecond
+	laneAckEntrySize    = 12
+	laneAckMaxEntries   = 64
+	laneIDPrimary       = uint32(0)
+	// laneIDUDPLeg reserves one ack entry for the UDP leg itself. The leg
+	// bypasses stripe lane splitting (data writes go straight to writeLeg), so
+	// its delivery rate needs its own accounting. Peers that do not know the ID
+	// ignore it (flowByID returns nil), which keeps the rate at zero and the
+	// leg pacer parked — the pre-pacing behaviour.
+	laneIDUDPLeg       = ^uint32(0)
 	laneAckFrameType   = frame.FrameLaneAck
 	laneGaugeFrameType = frame.FrameLaneGauge
 )
@@ -70,6 +81,9 @@ type laneFlow struct {
 	rate        float64 // bytes/s delivered (max-biased EMA)
 	rateAcked   uint64
 	rateAt      time.Time
+	paceRing    [lanePaceRateSamples]float64
+	paceHead    int
+	paceN       int
 	lastAckAt   time.Time
 	rxReported  uint64 // receiver side: last rx sent in an ack
 
@@ -148,8 +162,27 @@ func (f *laneFlow) onAck(rx uint64, now time.Time) {
 		} else {
 			f.rate += 0.25 * (s - f.rate)
 		}
+		f.paceRing[f.paceHead] = s
+		f.paceHead = (f.paceHead + 1) % lanePaceRateSamples
+		if f.paceN < lanePaceRateSamples {
+			f.paceN++
+		}
 		f.rateAt, f.rateAcked = now, rx
 	}
+}
+
+// paceRateLocked is the windowed max of delivery-rate samples. It is the rate
+// fed to the async leg pacer: pacing at a max filter is stable (delivering at
+// the estimate reproduces the estimate) where pacing at a decaying EMA would
+// walk itself down.
+func (f *laneFlow) paceRateLocked() float64 {
+	m := 0.0
+	for i := 0; i < f.paceN; i++ {
+		if v := f.paceRing[i]; v > m {
+			m = v
+		}
+	}
+	return m
 }
 
 // foldMinRTTLocked keeps per-minute RTT minima over the last 10 minutes
@@ -332,6 +365,7 @@ type laneFlowSnapshot struct {
 	gated                 bool
 	srtt, lastRTT, minRTT time.Duration
 	rate                  float64
+	paceRate              float64
 }
 
 func (f *laneFlow) snapshot() laneFlowSnapshot {
@@ -340,7 +374,7 @@ func (f *laneFlow) snapshot() laneFlowSnapshot {
 	defer f.mu.Unlock()
 	s := laneFlowSnapshot{
 		tx: int64(tx), gated: f.gated, srtt: f.srtt, lastRTT: f.lastRTT,
-		minRTT: f.minRTTLocked(), rate: f.rate,
+		minRTT: f.minRTTLocked(), rate: f.rate, paceRate: f.paceRateLocked(),
 	}
 	if f.gated {
 		s.inflight = int64(tx - f.acked)
@@ -413,6 +447,9 @@ func (t *stripeTransport) flowByID(id uint32) *laneFlow {
 	if id == laneIDPrimary {
 		return &t.primaryFlow
 	}
+	if id == laneIDUDPLeg {
+		return &t.legFlow
+	}
 	for _, l := range t.snapshotLanes() {
 		if l.id == id {
 			return &l.flow
@@ -420,6 +457,12 @@ func (t *stripeTransport) flowByID(id uint32) *laneFlow {
 	}
 	return nil
 }
+
+// legSent/legRecv meter UDP leg payload bytes into the leg flow. The leg's
+// writes bypass the stripe lane queues, so these are the only tx/rx feeds it
+// gets; the peer's LaneAck for laneIDUDPLeg closes the loop.
+func (t *stripeTransport) legSent(n int) { t.legFlow.onSent(n, time.Now()) }
+func (t *stripeTransport) legRecv(n int) { t.legFlow.onRecv(n) }
 
 // requestLaneAcks is gone (§3.2 终审): the empty-payload trigger was a
 // handshake; capability/want declarations now ride gossip (LaneAck/WantTx),
@@ -472,6 +515,7 @@ func (t *stripeTransport) sendLaneAcks() {
 		}
 	}
 	add(laneIDPrimary, &t.primaryFlow)
+	add(laneIDUDPLeg, &t.legFlow)
 	for _, l := range t.snapshotLanes() {
 		add(l.id, &l.flow)
 	}
@@ -580,6 +624,7 @@ func (t *stripeTransport) laneGossipFields() (capable, wantTx, wantGauge bool, r
 			}
 		}
 		add(laneIDPrimary, &t.primaryFlow)
+		add(laneIDUDPLeg, &t.legFlow)
 		for _, l := range t.snapshotLanes() {
 			add(l.id, &l.flow)
 		}

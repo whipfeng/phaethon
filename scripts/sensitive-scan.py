@@ -189,6 +189,30 @@ class Hashes:
             f.write("\n".join(lines) + "\n")
 
 
+_SHORT_NEEDLE_MAX = 7
+
+
+def _short_needle_boundary_ok(token, i, length):
+    """短特征串（端口/用户名/短域名）必须处于词边界。
+
+    否则会误伤 go.sum/go.mod 摘要、十六进制哈希、长数字时间戳：
+    例如 SSH 端口号会命中依赖版本号中的长数字串。
+    仅用 ASCII 判断边界，保证特征串紧邻中文时仍可命中。
+    """
+    if length > _SHORT_NEEDLE_MAX:
+        return True
+    if i > 0:
+        left = token[i - 1]
+        if left.isascii() and left.isalnum():
+            return False
+    end = i + length
+    if end < len(token):
+        right = token[end]
+        if right.isascii() and right.isalnum():
+            return False
+    return True
+
+
 def check_line(line, hashes):
     labels = cred_labels(line)
     for m in IPV4_RE.finditer(line):
@@ -208,6 +232,8 @@ def check_line(line, hashes):
             if length > len(token):
                 continue
             for i in range(len(token) - length + 1):
+                if not _short_needle_boundary_ok(token, i, length):
+                    continue
                 if sha(token[i : i + length]) in shas:
                     labels.append("环境特征串")
                     return sorted(set(labels))

@@ -122,6 +122,13 @@ func (f *laneFlow) onSent(n int, now time.Time) {
 
 func (f *laneFlow) onRecv(n int) { f.rx.Add(uint64(n)) }
 
+// ackedCount returns the peer-reported cumulative delivered bytes.
+func (f *laneFlow) ackedCount() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.acked
+}
+
 // onAck folds one peer-reported cumulative rx count into the flow.
 func (f *laneFlow) onAck(rx uint64, now time.Time) {
 	f.mu.Lock()
@@ -491,6 +498,7 @@ func (t *stripeTransport) flowLoop() {
 				l.flow.stallCheck(now, l.id, t.cfg.name)
 			}
 			t.notifyCredit()
+			t.observeLink(now)
 			if t.cfg.onRate != nil {
 				t.cfg.onRate(t.primaryFlow.snapshot().rate)
 			}

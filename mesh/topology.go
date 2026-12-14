@@ -117,6 +117,11 @@ type GossipLink struct {
 	// outbound direction (0/omitted = undeclared). Relayed verbatim; the
 	// origin is its only authority.
 	LegMTU uint16 `json:"legMtu,omitempty"`
+	// CapacityBps is the origin's measured delivered throughput for this
+	// link's OUTGOING direction in bytes/s (0/omitted = unknown). It is a
+	// windowed peak of ACKed bytes, not an instantaneous rate, so it does not
+	// couple queueing load into routing cost (see docs/plans/mesh-link-capacity-routing.md).
+	CapacityBps uint64 `json:"capacityBps,omitempty"`
 }
 
 // GossipNeighbor represents a direct neighbor with multiple links.
@@ -142,6 +147,11 @@ type GossipClaimedSubnet struct {
 	// 转发者必须原样保留 SignedV3；接收方只接受通过 v3 验签的 LSA。
 	SignedV3 json.RawMessage `json:"signedV3,omitempty"`
 	SigV3    []byte          `json:"sigV3,omitempty"`
+	// SignedV4/SigV4 是携带链路能力（capacityBps）的 v4 签名父字段。不带
+	// capacity 的 LSA 不产生 v4；转发者原样保留。旧节点忽略这两个字段，
+	// 只用 SignedV3 验签。
+	SignedV4 json.RawMessage `json:"signedV4,omitempty"`
+	SigV4    []byte          `json:"sigV4,omitempty"`
 	// Caps 是发送方声明的节点能力（非签名，只用于传输格式选择，不参与
 	// SignedV3）。旧节点忽略；伪造该字段最多导致格式选择错误/建链失败。
 	Caps []string `json:"caps,omitempty"`
@@ -341,6 +351,11 @@ type NodeLSA struct {
 	SignedV3   json.RawMessage
 	SigV3      []byte
 	V3Verified bool
+	// SignedV4/SigV4 是携带 capacity 的签名父字段；relay 原样保留。
+	SignedV4 json.RawMessage
+	SigV4    []byte
+	// V4Verified 表示本副本通过 v4 验签（capacity 已在签名覆盖范围内）。
+	V4Verified bool
 
 	// rev 是本条 LSA 最近一次入表/更新时的 Topology.lsaRev 快照，供增量洪泛
 	// （ChangedSince）判断"该条目是否已经广播过"。
@@ -632,16 +647,19 @@ func (t *Topology) revalidateLSAsForOriginLocked(origin string, cert *x509.Certi
 		if typ != LSATypeTopology || l.Origin != origin || l.V3Verified {
 			continue
 		}
-		if len(l.SigV3) == 0 || len(l.SignedV3) == 0 {
-			continue // 无 v3 签名：optional 保留 unverified，required 由开关清理
+		if (len(l.SigV3) == 0 || len(l.SignedV3) == 0) &&
+			(len(l.SigV4) == 0 || len(l.SignedV4) == 0) {
+			continue // 无签名：optional 保留 unverified，required 由开关清理
 		}
 		claim := GossipClaimedSubnet{
 			NodeID: l.Origin, Version: l.Version, Subnet: l.Subnet,
 			Neighbors: l.Neighbors, Routes: l.Routes, Domains: l.Domains,
 			SignedV3: l.SignedV3, SigV3: l.SigV3,
+			SignedV4: l.SignedV4, SigV4: l.SigV4,
 		}
-		if _, err := VerifyTopologyLSAV3(&claim, cert); err == nil {
-			l.V3Verified = true
+		if _, err := VerifyTopologyLSA(&claim, cert); err == nil {
+			l.V3Verified = len(l.SigV3) > 0
+			l.V4Verified = len(l.SigV4) > 0
 			l.Unverified = false
 			continue
 		}
@@ -1585,8 +1603,9 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 			}
 		}
 		if originCert != nil && identity.Current() != nil &&
-			(len(cs.SigV3) > 0 || len(cs.SignedV3) > 0) {
-			body, err := VerifyTopologyLSAV3(&cs, originCert)
+			(len(cs.SigV3) > 0 || len(cs.SignedV3) > 0 ||
+				len(cs.SigV4) > 0 || len(cs.SignedV4) > 0) {
+			body, err := VerifyTopologyLSA(&cs, originCert)
 			if err != nil {
 				util.LogModuleWarn("mesh", "LSA from %s rejected: %v", cs.NodeID, err)
 				continue
@@ -1644,7 +1663,10 @@ func (t *Topology) UpdateGossip(sender PeerSender, info GossipInfo) (accepted, c
 			Caps:       normalizeCaps(cs.Caps),
 			SignedV3:   cs.SignedV3,
 			SigV3:      cs.SigV3,
-			V3Verified: verifiedV3,
+			SignedV4:   cs.SignedV4,
+			SigV4:      cs.SigV4,
+			V3Verified: verifiedV3 && len(cs.SigV3) > 0,
+			V4Verified: verifiedV3 && len(cs.SigV4) > 0,
 			Unverified: !verifiedV3,
 			via:        senderID,
 		}
@@ -1739,7 +1761,8 @@ func compareGossipNeighbors(a, b GossipNeighbor) bool {
 			a.Links[i].RemoteSeq != b.Links[i].RemoteSeq ||
 			a.Links[i].FriendlyName != b.Links[i].FriendlyName ||
 			a.Links[i].Cost != b.Links[i].Cost ||
-			a.Links[i].LegMTU != b.Links[i].LegMTU {
+			a.Links[i].LegMTU != b.Links[i].LegMTU ||
+			a.Links[i].CapacityBps != b.Links[i].CapacityBps {
 			return false
 		}
 	}

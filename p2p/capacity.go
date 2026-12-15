@@ -40,8 +40,16 @@ const (
 	// sits between an inner TCP ACK with headers (~60 B) and a full-MSS data
 	// frame (>1 KB).
 	capacityMinMeanFrameBytes = 512
-	forwardLossSlotDur        = 5 * time.Second
-	forwardLossSlots          = 12 // 60 seconds
+	// capacityIdleTickRatio is the app-limited gate, the BBR is_app_limited
+	// analogue. A direction whose outbound queues are empty and whose credit
+	// gate is open is limited by the application, not the path, so its
+	// delivered rate understates the link and must not enter the windowed max.
+	// Ticks arrive every 50ms; an interval is app-limited when more than
+	// 1/capacityIdleTickRatio of them saw no offered backlog (10% tolerance for
+	// burst boundaries).
+	capacityIdleTickRatio = 10
+	forwardLossSlotDur    = 5 * time.Second
+	forwardLossSlots      = 12 // 60 seconds
 	// forwardLossMinSent is the traffic needed in the window before the
 	// forward-loss ratio is trusted; below it the caller falls back to ping
 	// loss (a near-idle link cannot measure delivery loss).
@@ -77,11 +85,21 @@ type capacityState struct {
 	lastAcked  uint64
 	lastFrames uint64
 	primed     bool
+
+	// intervalTicks/idleTicks classify the current bucket interval. idleTicks
+	// counts ticks on which the sender had nothing queued and its credit gate
+	// was open (application-limited); both reset whenever an interval is
+	// evaluated.
+	intervalTicks int
+	idleTicks     int
 }
 
 // observe folds the current cumulative counters into the windows. It is called
 // on the 50ms lane tick; new buckets are emitted once per bucket interval.
-func (c *capacityState) observe(now time.Time, tx, acked, frames uint64) {
+// busy reports whether the direction had data waiting on the path at this
+// instant (queues non-empty or credit gate closed); an interval with more than
+// 1/capacityIdleTickRatio idle ticks is app-limited and is not sampled.
+func (c *capacityState) observe(now time.Time, tx, acked, frames uint64, busy bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -90,8 +108,13 @@ func (c *capacityState) observe(now time.Time, tx, acked, frames uint64) {
 		// or a detached flow: restart from the new baseline without emitting a
 		// bogus negative delta.
 		c.lastAt, c.lastTx, c.lastAcked, c.lastFrames = now, tx, acked, frames
+		c.intervalTicks, c.idleTicks = 0, 0
 		c.primed = true
 		return
+	}
+	c.intervalTicks++
+	if !busy {
+		c.idleTicks++
 	}
 	dt := now.Sub(c.lastAt)
 	if dt < capacityBucketDur {
@@ -101,14 +124,18 @@ func (c *capacityState) observe(now time.Time, tx, acked, frames uint64) {
 	sent := tx - c.lastTx
 	delivered := acked - c.lastAcked
 	sentFrames := frames - c.lastFrames
+	appLimited := c.idleTicks*capacityIdleTickRatio > c.intervalTicks
 	c.lastAt, c.lastTx, c.lastAcked, c.lastFrames = now, tx, acked, frames
+	c.intervalTicks, c.idleTicks = 0, 0
 
 	// Offer gate: only a direction that sent data-sized frames sampled the
 	// link. An ACK-only direction stays unmeasured (0) instead of being
 	// recorded as "slow", which is what let the undirected pair merge turn the
-	// reverse flow's ACK rate into the link's capacity.
+	// reverse flow's ACK rate into the link's capacity. An app-limited
+	// interval is likewise unmeasured: the path may have had more to give than
+	// the sender asked for.
 	hasOffer := sentFrames > 0 && sent/sentFrames >= capacityMinMeanFrameBytes
-	if delivered > 0 && hasOffer {
+	if delivered > 0 && hasOffer && !appLimited {
 		if bps := uint64(float64(delivered) / dt.Seconds()); bps >= capacityMinBps {
 			c.buckets[c.head] = capacityBucket{at: now, bps: bps}
 			c.head = (c.head + 1) % capacityWindowBuckets

@@ -564,6 +564,13 @@ func (t *stripeTransport) logLaneDiag() {
 // lane is gated yet (peer never acked / doesn't support LaneAck) — the gate
 // stays open and behavior matches the pre-B2 era.
 func (t *stripeTransport) writeCredit() int64 {
+	return t.writeCreditFor(t.snapshotLanes())
+}
+
+// writeCreditFor is writeCredit over a caller-supplied lane snapshot, so the
+// telemetry tick can share one snapshot between the counter sum and the
+// backlog signal.
+func (t *stripeTransport) writeCreditFor(lanes []*stripeLane) int64 {
 	var credit int64
 	any := false
 	consider := func(f *laneFlow) {
@@ -578,7 +585,7 @@ func (t *stripeTransport) writeCredit() int64 {
 		credit += cap - inflight
 	}
 	consider(&t.primaryFlow)
-	for _, l := range t.snapshotLanes() {
+	for _, l := range lanes {
 		consider(&l.flow)
 	}
 	if !any {

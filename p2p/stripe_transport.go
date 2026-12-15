@@ -330,17 +330,34 @@ func (t *stripeTransport) ReadQueueDrops() uint64 { return t.readQueueDrops.Load
 // observeLink folds the aggregate flow counters into the capacity/forward-loss
 // windows. Called on the lane tick (50ms) while the session is alive.
 func (t *stripeTransport) observeLink(now time.Time) {
-	tx, acked, frames := t.totalLinkCounters()
-	t.capacity.observe(now, tx, acked, frames)
+	lanes := t.snapshotLanes()
+	tx, acked, frames := t.totalLinkCounters(lanes)
+	t.capacity.observe(now, tx, acked, frames, t.linkBacklogged(lanes))
+}
+
+// linkBacklogged reports whether the direction had more to send than the path
+// accepted at this instant: a non-empty primary/lane queue, or a closed peer
+// credit gate. This is the busy signal for app-limited sampling — when it is
+// false the sender, not the path, is the limit.
+func (t *stripeTransport) linkBacklogged(lanes []*stripeLane) bool {
+	if len(t.primaryDataQ) > 0 {
+		return true
+	}
+	for _, l := range lanes {
+		if len(l.queue) > 0 {
+			return true
+		}
+	}
+	return t.writeCreditFor(lanes) <= 0
 }
 
 // totalLinkCounters sums payload bytes, peer-confirmed delivered bytes and
 // frames written over the primary carrier, every stripe lane, and the UDP leg.
-func (t *stripeTransport) totalLinkCounters() (tx, acked, frames uint64) {
+func (t *stripeTransport) totalLinkCounters(lanes []*stripeLane) (tx, acked, frames uint64) {
 	tx = t.primaryFlow.tx.Load() + t.legFlow.tx.Load()
 	acked = t.primaryFlow.ackedCount() + t.legFlow.ackedCount()
 	frames = t.primaryFlow.txFrames.Load() + t.legFlow.txFrames.Load()
-	for _, l := range t.snapshotLanes() {
+	for _, l := range lanes {
 		tx += l.flow.tx.Load()
 		acked += l.flow.ackedCount()
 		frames += l.flow.txFrames.Load()

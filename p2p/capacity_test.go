@@ -9,13 +9,13 @@ func TestCapacityPrimingAndBucket(t *testing.T) {
 	c := &capacityState{}
 	t0 := time.Unix(1_800_000_000, 0)
 
-	c.observe(t0, 1000, 900, 1) // prime only
+	c.observe(t0, 1000, 900, 1, true) // prime only
 	if got := c.capacity(t0); got != 0 {
 		t.Fatalf("capacity after priming = %d, want 0", got)
 	}
 
 	// 1 MiB delivered over 5s ≈ 209715 B/s in 1024 data-sized frames.
-	c.observe(t0.Add(5*time.Second), 1000+(1<<20), 900+(1<<20), 1+1024)
+	c.observe(t0.Add(5*time.Second), 1000+(1<<20), 900+(1<<20), 1+1024, true)
 	got := c.capacity(t0.Add(5 * time.Second))
 	want := uint64((1 << 20) / 5)
 	if got != want {
@@ -26,16 +26,16 @@ func TestCapacityPrimingAndBucket(t *testing.T) {
 func TestCapacityWindowedMax(t *testing.T) {
 	c := &capacityState{}
 	t0 := time.Unix(1_800_000_000, 0)
-	c.observe(t0, 0, 0, 0)
-	c.observe(t0.Add(5*time.Second), 100<<10, 100<<10, 100) // ~20 KB/s in 1 KiB frames
+	c.observe(t0, 0, 0, 0, true)
+	c.observe(t0.Add(5*time.Second), 100<<10, 100<<10, 100, true) // ~20 KB/s in 1 KiB frames
 	low := c.capacity(t0.Add(5 * time.Second))
-	c.observe(t0.Add(10*time.Second), 100<<10+(2<<20), 100<<10+(2<<20), 100+2000) // ~419 KB/s
+	c.observe(t0.Add(10*time.Second), 100<<10+(2<<20), 100<<10+(2<<20), 100+2000, true) // ~419 KB/s
 	high := c.capacity(t0.Add(10 * time.Second))
 	if high <= low {
 		t.Fatalf("windowed max did not keep the peak: low=%d high=%d", low, high)
 	}
 	// A later quiet period must not lower the estimate until the window expires.
-	c.observe(t0.Add(15*time.Second), 100<<10+(2<<20), 100<<10+(2<<20), 100+2000)
+	c.observe(t0.Add(15*time.Second), 100<<10+(2<<20), 100<<10+(2<<20), 100+2000, true)
 	if got := c.capacity(t0.Add(15 * time.Second)); got != high {
 		t.Fatalf("quiet sample lowered capacity: got %d want %d", got, high)
 	}
@@ -47,19 +47,19 @@ func TestCapacityWindowedMax(t *testing.T) {
 func TestCapacityCounterRegressionRebaselines(t *testing.T) {
 	c := &capacityState{}
 	t0 := time.Unix(1_800_000_000, 0)
-	c.observe(t0, 1<<30, 1<<30, 1<<20)
-	c.observe(t0.Add(5*time.Second), 1<<30+(1<<20), 1<<30+(1<<20), 1<<20+1024)
+	c.observe(t0, 1<<30, 1<<30, 1<<20, true)
+	c.observe(t0.Add(5*time.Second), 1<<30+(1<<20), 1<<30+(1<<20), 1<<20+1024, true)
 	before := c.capacity(t0.Add(5 * time.Second))
 	if before == 0 {
 		t.Fatal("expected a measured capacity")
 	}
 	// New lane generation: counters restart from zero. No negative delta and no
 	// bogus multi-GB measurement.
-	c.observe(t0.Add(10*time.Second), 10, 10, 1)
+	c.observe(t0.Add(10*time.Second), 10, 10, 1, true)
 	if got := c.capacity(t0.Add(10 * time.Second)); got != before {
 		t.Fatalf("regression changed capacity: got %d want %d", got, before)
 	}
-	c.observe(t0.Add(15*time.Second), 1<<20, 1<<20, 1024)
+	c.observe(t0.Add(15*time.Second), 1<<20, 1<<20, 1024, true)
 	if got := c.capacity(t0.Add(15 * time.Second)); got != (1<<20)/5 {
 		t.Fatalf("post-regression capacity = %d, want %d", got, (1<<20)/5)
 	}
@@ -68,16 +68,16 @@ func TestCapacityCounterRegressionRebaselines(t *testing.T) {
 func TestForwardLoss(t *testing.T) {
 	c := &capacityState{}
 	t0 := time.Unix(1_800_000_000, 0)
-	c.observe(t0, 0, 0, 0)
+	c.observe(t0, 0, 0, 0, true)
 
 	// Below the trust threshold: no verdict.
-	c.observe(t0.Add(5*time.Second), 1<<10, 1<<10, 1)
+	c.observe(t0.Add(5*time.Second), 1<<10, 1<<10, 1, true)
 	if _, ok := c.forwardLoss(t0.Add(5 * time.Second)); ok {
 		t.Fatal("small sample must not produce a loss verdict")
 	}
 
 	// 1 MiB sent, 512 KiB delivered → ~0.5 loss.
-	c.observe(t0.Add(10*time.Second), 1<<10+(1<<20), 1<<10+(512<<10), 1+1024)
+	c.observe(t0.Add(10*time.Second), 1<<10+(1<<20), 1<<10+(512<<10), 1+1024, true)
 	loss, ok := c.forwardLoss(t0.Add(10 * time.Second))
 	if !ok {
 		t.Fatal("expected a loss verdict")
@@ -88,8 +88,8 @@ func TestForwardLoss(t *testing.T) {
 
 	// More delivered than sent (ack coalescing / counter skew) clamps to 0.
 	c2 := &capacityState{}
-	c2.observe(t0, 0, 0, 0)
-	c2.observe(t0.Add(5*time.Second), 1<<20, 2<<20, 1024)
+	c2.observe(t0, 0, 0, 0, true)
+	c2.observe(t0.Add(5*time.Second), 1<<20, 2<<20, 1024, true)
 	loss, ok = c2.forwardLoss(t0.Add(5 * time.Second))
 	if !ok || loss != 0 {
 		t.Fatalf("clamped loss = %f ok=%v, want 0/true", loss, ok)
@@ -103,17 +103,74 @@ func TestForwardLoss(t *testing.T) {
 func TestCapacityIgnoresAckOnlyDirection(t *testing.T) {
 	c := &capacityState{}
 	t0 := time.Unix(1_800_000_000, 0)
-	c.observe(t0, 0, 0, 0)
+	c.observe(t0, 0, 0, 0, true)
 
 	// 60 KiB over 5s in 1000 ACK-sized frames (≈60 B each) ≈ 12 KB/s.
-	c.observe(t0.Add(5*time.Second), 60<<10, 60<<10, 1000)
+	c.observe(t0.Add(5*time.Second), 60<<10, 60<<10, 1000, true)
 	if got := c.capacity(t0.Add(5 * time.Second)); got != 0 {
 		t.Fatalf("ACK-only direction reported capacity %d, want 0 (unmeasured)", got)
 	}
 
 	// The same direction with data-sized frames is a real sample.
-	c.observe(t0.Add(10*time.Second), 60<<10+(300<<10), 60<<10+(300<<10), 1000+300)
+	c.observe(t0.Add(10*time.Second), 60<<10+(300<<10), 60<<10+(300<<10), 1000+300, true)
 	if got := c.capacity(t0.Add(10 * time.Second)); got == 0 {
 		t.Fatal("data-sized frames must produce a capacity sample")
+	}
+}
+
+// feedInterval calls observe on 500ms ticks for one bucket interval, marking
+// the given tick indexes idle (application-limited). Counters continue from
+// the supplied baselines so consecutive intervals accumulate like a live link.
+func feedInterval(c *capacityState, start time.Time, baseTx, baseFrames uint64, idle map[int]bool) (time.Time, uint64, uint64) {
+	const ticks = 10 // 5s / 500ms per tick
+	tx, frames := baseTx, baseFrames
+	for i := 1; i <= ticks; i++ {
+		tx = baseTx + uint64(i)*(1<<20)/ticks
+		frames = baseFrames + uint64(i)*1024/ticks
+		c.observe(start.Add(time.Duration(i)*500*time.Millisecond), tx, tx, frames, !idle[i])
+	}
+	return start.Add(5 * time.Second), tx, frames
+}
+
+// TestCapacitySkipsAppLimitedInterval: data crossed the link at a plausible
+// rate, but the sender never had a backlog, so the path may have had more to
+// give. That interval must not become the link's capacity estimate.
+func TestCapacitySkipsAppLimitedInterval(t *testing.T) {
+	c := &capacityState{}
+	t0 := time.Unix(1_800_000_000, 0)
+	c.observe(t0, 0, 0, 0, true)
+	idle := map[int]bool{}
+	for i := 1; i <= 10; i++ {
+		idle[i] = true
+	}
+	end, tx, frames := feedInterval(c, t0, 0, 0, idle)
+	if got := c.capacity(end); got != 0 {
+		t.Fatalf("app-limited interval reported capacity %d, want 0", got)
+	}
+
+	// A fully backlogged interval afterwards is a real sample.
+	end2, _, _ := feedInterval(c, end, tx, frames, nil)
+	if got := c.capacity(end2); got == 0 {
+		t.Fatal("backlogged interval must produce a capacity sample")
+	}
+}
+
+// TestCapacityAppLimitedBurstTolerance: a single idle tick in ten is a burst
+// boundary, not an app-limited interval; two is the majority signal.
+func TestCapacityAppLimitedBurstTolerance(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+
+	one := &capacityState{}
+	one.observe(t0, 0, 0, 0, true)
+	end, _, _ := feedInterval(one, t0, 0, 0, map[int]bool{3: true})
+	if got := one.capacity(end); got == 0 {
+		t.Fatal("1 idle tick in 10 must still sample")
+	}
+
+	two := &capacityState{}
+	two.observe(t0, 0, 0, 0, true)
+	end, _, _ = feedInterval(two, t0, 0, 0, map[int]bool{3: true, 7: true})
+	if got := two.capacity(end); got != 0 {
+		t.Fatalf("2 idle ticks in 10 must be app-limited, got capacity %d", got)
 	}
 }

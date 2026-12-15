@@ -65,8 +65,9 @@ type laneTxSample struct {
 }
 
 type laneFlow struct {
-	tx atomic.Uint64 // payload bytes written on this lane
-	rx atomic.Uint64 // payload bytes read on this lane
+	tx       atomic.Uint64 // payload bytes written on this lane
+	txFrames atomic.Uint64 // frames written on this lane (capacity offer gate)
+	rx       atomic.Uint64 // payload bytes read on this lane
 
 	mu          sync.Mutex
 	acked       uint64 // peer-reported rx
@@ -109,8 +110,11 @@ func laneCapDiagEnabled() bool {
 	return strings.TrimSpace(os.Getenv("PHAETHON_LANE_DIAG")) == "1"
 }
 
-func (f *laneFlow) onSent(n int, now time.Time) {
+func (f *laneFlow) onSent(n, frames int, now time.Time) {
 	tx := f.tx.Add(uint64(n))
+	if frames > 0 {
+		f.txFrames.Add(uint64(frames))
+	}
 	f.mu.Lock()
 	if now.Sub(f.lastSample) >= laneRTTSampleGap && f.n < laneRTTRingCap {
 		f.samples[(f.head+f.n)%laneRTTRingCap] = laneTxSample{at: now, tx: tx}
@@ -468,7 +472,7 @@ func (t *stripeTransport) flowByID(id uint32) *laneFlow {
 // legSent/legRecv meter UDP leg payload bytes into the leg flow. The leg's
 // writes bypass the stripe lane queues, so these are the only tx/rx feeds it
 // gets; the peer's LaneAck for laneIDUDPLeg closes the loop.
-func (t *stripeTransport) legSent(n int) { t.legFlow.onSent(n, time.Now()) }
+func (t *stripeTransport) legSent(n int) { t.legFlow.onSent(n, 1, time.Now()) }
 func (t *stripeTransport) legRecv(n int) { t.legFlow.onRecv(n) }
 
 // requestLaneAcks is gone (§3.2 终审): the empty-payload trigger was a

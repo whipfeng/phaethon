@@ -97,7 +97,8 @@ type capacityState struct {
 // observe folds the current cumulative counters into the windows. It is called
 // on the 50ms lane tick; new buckets are emitted once per bucket interval.
 // busy reports whether the direction had data waiting on the path at this
-// instant (queues non-empty or credit gate closed); an interval with more than
+// instant — locally queued, blocked by the peer credit gate, or in flight but
+// not yet reported delivered. An interval with more than
 // 1/capacityIdleTickRatio idle ticks is app-limited and is not sampled.
 func (c *capacityState) observe(now time.Time, tx, acked, frames uint64, busy bool) {
 	c.mu.Lock()

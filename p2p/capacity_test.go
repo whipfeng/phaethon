@@ -174,3 +174,29 @@ func TestCapacityAppLimitedBurstTolerance(t *testing.T) {
 		t.Fatalf("2 idle ticks in 10 must be app-limited, got capacity %d", got)
 	}
 }
+
+// TestLinkBacklog: the busy signal must see a full pipe, not just full local
+// queues. A bulk sender on a slow carrier has empty queues while the kernel
+// send buffer holds a bandwidth-delay product of unacked bytes; treating that
+// as idle discarded every bulk interval (regression found 2026-12-15).
+func TestLinkBacklog(t *testing.T) {
+	const open = int64(1 << 62)
+	cases := []struct {
+		name            string
+		primaryQ, laneQ int
+		credit          int64
+		tx, acked       uint64
+		want            bool
+	}{
+		{"idle link", 0, 0, open, 1000, 1000, false},
+		{"primary queue", 1, 0, open, 1000, 1000, true},
+		{"lane queue", 0, 2, open, 1000, 1000, true},
+		{"credit closed", 0, 0, 0, 1000, 1000, true},
+		{"in flight, queues drained", 0, 0, open, 1000 + (1 << 20), 1000, true},
+	}
+	for _, tc := range cases {
+		if got := linkBacklog(tc.primaryQ, tc.laneQ, tc.credit, tc.tx, tc.acked); got != tc.want {
+			t.Fatalf("%s: linkBacklog = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

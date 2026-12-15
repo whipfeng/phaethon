@@ -417,7 +417,7 @@ TUN 入口是 L3 转发，内层 TCP 端到端跨整条 mesh。客户端接收�
 
 - 采样：qg 跑 6 并发期间，每秒抓 deskw/deskll 的 `/api/mesh` `tcpFlowDebug`，
   按目标地址/客户端 VIP 过滤。6 条内层流全部在 deskw 的 netstack 中
-  （local=目标:443，remote=客户端 VIP:端口），确认 owner 终结模型。
+  （local=目标:`<TLS_PORT>`，remote=客户端 VIP:端口），确认 owner 终结模型。
 - 观测（所有流共性）：cwnd 长期停在 **128 段**（`adaptiveMaxCwnd` 的
   4×BDP 低于地板）、ssthresh 89、recovery 全程 `*tcp.sackRecovery`；
   `sndBufUsed` 常驻 0.5–1.0 MiB（上限 1 MiB）；srtt 400–900 ms；
@@ -435,12 +435,12 @@ TUN 入口是 L3 转发，内层 TCP 端到端跨整条 mesh。客户端接收�
 
 ### 13.9 判据实锤：目标 OpenResty `send_timeout 10`（2026-12-17）
 
-环境与配置（来源：mb 的 <PROJECT> 工程环境文件 `<ENV_DOC>`，以及
-目标前端机只读检查）：
+环境与配置（来源：mb 的本地工程环境文件 `<ENV_DOC>`，以及目标前端机
+只读检查）：
 
-- 目标 443 的实际服务是 **OpenResty**（`<OPENRESTY_DIR>`，
-  <SERVICE_USER> 启动，进程名 openresty），不是 `/etc/nginx` 里的旧配置；
-  `/<ENV>` 是静态站点。
+- 目标 TLS 端口（`<TLS_PORT>`）的实际服务是 **OpenResty**（安装目录 `<OPENRESTY_DIR>`，
+  由 `<SERVICE_USER>` 启动，进程名 openresty），不是 `<NGINX_CONF_DIR>` 里的
+  旧配置；`/<ENV>` 是静态站点。
 - `<OPENRESTY_CONF>:36`：
 
   ```

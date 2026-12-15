@@ -70,11 +70,21 @@ func TestSendStallGuardResetsBlockedCarrier(t *testing.T) {
 	}
 }
 
-// TestSendStallGuardDisabledKeepsLegacyBehavior pins the default: without the
-// env switch a slow write is allowed to keep blocking (existing backpressure
-// contract), and the guard never closes the carrier.
-func TestSendStallGuardDisabledKeepsLegacyBehavior(t *testing.T) {
+// TestSendStallGuardDefaultOn pins the shipping default: an unset env applies
+// the 2s limit so a blocked carrier is escaped instead of waiting out an RTO
+// hole (which would trip a 10s upstream write timeout).
+func TestSendStallGuardDefaultOn(t *testing.T) {
 	t.Setenv("PHAETHON_CARRIER_STALL_MS", "")
+	if got := carrierSendStallLimit(); got != carrierSendStallDefault {
+		t.Fatalf("carrierSendStallLimit = %v, want default %v", got, carrierSendStallDefault)
+	}
+}
+
+// TestSendStallGuardExplicitDisableKeepsLegacyBehavior pins the escape hatch:
+// "0" disables the guard, so a slow write keeps blocking (the historical
+// backpressure contract).
+func TestSendStallGuardExplicitDisableKeepsLegacyBehavior(t *testing.T) {
+	t.Setenv("PHAETHON_CARRIER_STALL_MS", "0")
 	conn := newBlockingConn()
 	tr := NewStreamTransport(conn)
 

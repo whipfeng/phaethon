@@ -35,6 +35,7 @@
 发送侧已有：
 
 - `laneFlow.tx`：本端累计写入载荷字节；
+- `laneFlow.txFrames`：本端累计写入帧数（供给侧门槛用）；
 - `laneFlow.acked`：对端通过 `FrameLaneAck` 回报的累计已读字节。
 
 在每个 lane tick（50 ms）调用 `stripeTransport.observeLink`，对
@@ -48,11 +49,15 @@ primary carrier、全部 stripe lane、UDP leg 的计数器求和后交给
 | bucket | 5 s | 差分窗口 |
 | 容量窗口 | 120 buckets（10 min） | 取窗口内最大值 |
 | 容量下限 | 8 KB/s | 低于它不算一次"瓶颈采样" |
+| 供给侧门槛 | 平均帧长 ≥ 512 B | 只发 ACK 量级帧的方向记为未测量 |
 | 前向丢包窗口 | 12 slots（60 s） | (sent−delivered)/sent |
 | 前向丢包最小流量 | 32 KB | 不足则回退 ping 丢包 |
 
 - **容量 = 10 分钟窗口内最大投递速率**（BBR `btlBw` 风格）。本端 pacing 和
   交叉流量只会让某一段采样变低，不会变高，所以 max filter 不会自我衰减。
+- **供给侧门槛**：投递速率只有在发送方向真的承载了数据面大帧时才有意义。
+  下载时回程方向只承载内层 TCP ACK（约 60 B/帧），它的"速率"是反向流的回声，
+  不是带宽采样；此类方向记 0（未测量），而不是记一个低值。
 - **前向丢包 = 最近 60 s 的 `(sent − delivered)/sent`**。稳定在途积压会在
   分子分母同时抵消；积压增长会让比值偏高，即偏向"这条链路更贵"，方向安全。
 - 计数器回退（lane 重建 / 新 generation / flow detach）时只重置基线，不产生
@@ -61,10 +66,13 @@ primary carrier、全部 stripe lane、UDP leg 的计数器求和后交给
 ### 1.3 方向性
 
 容量是 **方向性** 的：节点只测得到自己出方向。一个节点对在 gossip 里会有
-两份值，`normaliseUndirectedCapacity` 按与 `normaliseUndirectedLegMTU` 相同
-的口径合并成 **两侧都非零时的较小值**（0 = 未测，不构成约束）。下载方向是
-SPF 路径的逆向，而 pair 的物理线路是共享的，取较小值是对"这对节点能跑多快"
-的保守、与方向无关的估计。
+两份值，`normaliseUndirectedCapacity` 合并成 **可信测量中的较小值**
+（0 = 未测量，不构成约束）。
+
+合并仍然保留，是因为 target 既可能被下载也可能被上传，而 SPF 只走其中一个
+方向；取较小值是对"这对节点能跑多快"的保守估计。它过去的问题不在合并本身，
+而在把 ACK 回声当成了可信测量：供给侧门槛把这类方向归为 0 后，数据方向的值
+自然生效。
 
 ## 2. 前向丢包与 RTT 口径修复
 
@@ -110,9 +118,10 @@ SPF 路径的逆向，而 pair 的物理线路是共享的，取较小值是对"
 
 1. 每个候选的 cost 换成 `pathCost · bestCapacity / capacity`（容量未知即 0
    时保持原 cost），使选择概率 ∝ capacity/cost；
-2. **容量低于最佳候选 50% 的 owner 直接出局**。仅按比例加权仍会把约 1/3
-   的流分给吞吐低 6 倍的 owner，这正是本次卡顿的直接原因；
-3. 容量未知（0）的 owner 保留在候选集里（探索），测到后才进入同一分层。
+2. **容量只缩放权重，不做硬性淘汰**。被动投递速率是"当时的供给条件下观测到
+   的下限"，不是链路判决；按 50% 直接出局会把测量噪声固化成持续误路由
+   （曾把抖动 0.3 ms 的干净链路剔除，留下抖动 11.5 ms 的 owner）；
+3. 容量未知（0）的 owner 保留在候选集里（探索），保持 1/cost 权重。
 
 容量只影响 owner 选择，不写回 `linkCost`、不影响 Dijkstra 的松弛与 tie-break，
 因此不存在负载反馈引发拓扑振荡的路径。
@@ -135,9 +144,10 @@ SPF 路径的逆向，而 pair 的物理线路是共享的，取较小值是对"
 
 ## 7. 验证
 
-- 单测：`p2p/capacity_test.go`（init/窗口最大/计数器回退/前向丢包钳制）、
+- 单测：`p2p/capacity_test.go`（init/窗口最大/计数器回退/前向丢包钳制/
+  ACK 方向不产生容量采样）、
   `mesh/capacity_routing_test.go`（v3 投影与 v4 覆盖、v4 篡改/剥离拒绝、
-  无向合并、Dijkstra 瓶颈、owner 分层/探索/比例）、
+  无向合并只取可信测量、Dijkstra 瓶颈、owner 比例权重/探索/不硬淘汰）、
   `p2p/link_quality_test.go`（seed 样本数）。
 - `go test ./...` 全绿。
 - 现场：`GET /api/mesh` 的 `bandwidthBps` 随流量出现；卡顿 URL 的

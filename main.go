@@ -917,6 +917,13 @@ func main() {
 	if v, err := strconv.ParseUint(os.Getenv("PHAETHON_CWND_BDP_GAIN"), 10, 64); err == nil && v > 0 {
 		gvtcp.SetCwndBDPGain(v)
 	}
+	// Adaptive window floor (segments). Multi-flow bulk carriers used to pin
+	// every flow at the 128-segment floor, fixing throughput at MSS*128/RTT even
+	// when the carrier had headroom; the fork now defaults to 256 and nodes can
+	// widen or restore it explicitly.
+	if v, err := strconv.ParseUint(os.Getenv("PHAETHON_CWND_CAP_FLOOR"), 10, 64); err == nil && v > 0 {
+		gvtcp.SetCwndCapFloor(v)
+	}
 
 	// If PHAETHON_WORKER is not set, this process is the watchdog.
 	// The watchdog spawns the actual server as a child and monitors it.

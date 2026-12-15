@@ -296,6 +296,8 @@ AP 侧统计、以及旁路与代理的 A/B 中位数；只有空口指标与吞
 
 ### 12.1 目标侧关闭判据：连续无进展约 10 s，不是总时长
 
+> **2026-12-17 修正：本节 10 s 结论被后续实验推翻，见 §13.9。**
+
 - owner 直连（不经 mesh）停读复现：停 6/7/8/9 s 后恢复全部成功；停 10 s
   失败，客户端拿到干净 EOF（partial file），不是 RST。
 - 同一目标经 mesh 的 6 并发：成功流耗时 56–69 s 仍完整，证明目标**没有**
@@ -430,3 +432,38 @@ TUN 入口是 L3 转发，内层 TCP 端到端跨整条 mesh。客户端接收�
   容量 + 目标策略的组合，不是本地队列问题。
 - 另记：两次精确停在 15 MiB 的 HTTP/2 `PROTOCOL_ERROR (err 1)` 仍未解释，
   疑为目标侧/协议边界行为，与本轮链路修复独立。
+
+### 13.9 判据实锤：目标 OpenResty `send_timeout 10`（2026-12-17）
+
+环境与配置（来源：mb 的 <PROJECT> 工程环境文件 `<ENV_DOC>`，以及
+目标前端机只读检查）：
+
+- 目标 443 的实际服务是 **OpenResty**（`<OPENRESTY_DIR>`，
+  <SERVICE_USER> 启动，进程名 openresty），不是 `/etc/nginx` 里的旧配置；
+  `/sdar` 是静态站点。
+- `<OPENRESTY_CONF>:36`：
+
+  ```
+  send_timeout 10;   #服务端向客户端传输数据的超时时间，如果网速较慢或传输量大可以适当放大
+  ```
+
+  即**两次写之间超过 10 s 没有进展就关闭连接**；配置注释本身也说明
+  “网速较慢或传输量大时可以适当放大”。
+
+与实验吻合：
+
+- owner `relay` 日志（失败流）：远端 RST
+  （`wsarecv: An existing connection was forcibly closed by the remote host`），
+  成功流则是全长 `(EOF)`。
+- 直连平滑限速（每次写都有进展）：400 KB/s / 52 s、300 KB/s / 65 s 均完整，
+  说明不是总时长上限；停读测试因 HTTP/2 流控/内核缓冲未在 30–45 s 内触发，
+  但配置事实明确。
+- 机制：6 流并发拥塞时，owner 的 client↔owner TCP 出现 >10 s 的写/读停滞，
+  forwarder 停止读目标 socket，OpenResty 的 send_timeout 到期关闭连接 →
+  客户端 partial。目标并没有“按速率杀慢流”的策略，`send_timeout 10` 才是
+  判据本体。
+
+结论：判据 = OpenResty `send_timeout 10`。破解有两条路：
+1. 环境侧：把该值调大（如 60–300 s）——这是目标机配置变更，需要授权；
+2. 应用侧：避免 owner 的 client↔owner TCP 出现 >10 s 的写停滞（拥塞/恢复
+   行为），这是本仓要继续修的部分。

@@ -398,16 +398,35 @@ TUN 入口是 L3 转发，内层 TCP 端到端跨整条 mesh。客户端接收�
 - v113（含单承载反压）：6 并发多轮结果为 6/6、6/6、2/6、3/6、5/6、4/6，
   仍间歇失败。失败流共同形态：启动后 4–18 s 内 RTT 冲到 1.0–1.3 s，随后
   10 s 无进展被 FIN；失败窗口内本地无任何丢帧计数。
+- **owner 角色修正（重要）**：目标前缀由 owner 本地声明时，路由选择走
+  `LocalStack` 分支（`route_selector.go` 的 `local_advertised`），包交给
+  owner 自己的 gVisor stack，TCP 在这里**终结**，再由 dialer 单独拨目标；
+  不是“SNAT 成 VIP 后写进 TUN 由内核转发”。VIP 只是入口方向 Input-chain
+  SNAT/conntrack 的过路身份。因此 client 138 KB 窗口/端到端 RTT 限制的是
+  **client↔owner** 这段；target↔owner 是本地短 RTT 的独立 TCP。此前“把 owner
+  SNAT 源改成 LAN 地址”的建议基于错误模型，撤回。
 - owner 侧 lane 快照（临时把 p2p 日志开到 debug，deskw→jf）：
   minRTT 29 ms、srtt 112–325 ms、rtt 尖峰 100–749 ms；in-flight 168–592 KB，
   cap 被压到 67–589 KB，rate 0.7–2.8 MB/s。对照 qg↔jf：cap 8192 KB、
-  in-flight 约 100 KB、minRTT 17 ms、rate 2.5–4 MB/s。
-- 结论：剩余瓶颈是 **owner 上行到 jf 链路的时延抖动**，既不是 qg 接收侧，
-  也不是本地队列；session 级 in-flight 门限在抖动时收紧，会同时压低该 owner
-  上所有内层流。
-- 建议的根治方向：把同一目标的并发流分散到多个 owner（当前 deskw/deskll
-  两条独立上行），即重新评估“(src,target) 单 owner”决策。设计文档
-  `mesh_owner_selection_decisions.md` §7 已写明“单目标打满某 owner 时用局部
-  手段分流，不要全局改 key 维度”，本次实测已满足该前提。
-- 仍需外部确认：目标侧慢流判据的精确阈值/时间窗；以及 TUN 路径经 owner
-  SNAT 后的 VIP 源与直连/代理的 LAN 源是否存在策略差异（脱敏对照）。
+  in-flight 约 100 KB、minRTT 17 ms、rate 2.5–4 MB/s —— 瓶颈不在 qg 接收侧，
+  而是 client↔owner 这段承载在并发下的排队。
+
+### 13.8 owner netstack 采样与 cwnd 上限 A/B（2026-12-17 凌晨）
+
+- 采样：qg 跑 6 并发期间，每秒抓 deskw/deskll 的 `/api/mesh` `tcpFlowDebug`，
+  按目标地址/客户端 VIP 过滤。6 条内层流全部在 deskw 的 netstack 中
+  （local=目标:443，remote=客户端 VIP:端口），确认 owner 终结模型。
+- 观测（所有流共性）：cwnd 长期停在 **128 段**（`adaptiveMaxCwnd` 的
+  4×BDP 低于地板）、ssthresh 89、recovery 全程 `*tcp.sackRecovery`；
+  `sndBufUsed` 常驻 0.5–1.0 MiB（上限 1 MiB）；srtt 400–900 ms；
+  `sndWnd` 117 KB→448–867 KB。单流吞吐 ≈ MSS×128/srtt ≈ 370 KB/s，
+  正好是 6 流在约 2.2 MB/s 路径上的公平份额。
+- A/B：fork 的 cwnd 上限地板 128→256（v116），6 并发三轮 **3/6、2/6、3/6**，
+  比 v115 的 6/6、4/6、4/6 更差；回退到 128（v117）后两轮 **4/6、6/6**。
+  结论：路径已到容量，增大窗口只加深排队，不增加吞吐，回退保留 128。
+- 边界结论：6 并发下每流公平份额约 370 KB/s，正好落在目标端“10 秒写进展”
+  判据的边缘；任何 RTT 尖峰/重传都会让个别流掉到判据以下。应用侧可实现缺陷
+  已修完（丢帧 0、接收侧记账、单承载反压、server 侧 WS lowat），剩余是路径
+  容量 + 目标策略的组合，不是本地队列问题。
+- 另记：两次精确停在 15 MiB 的 HTTP/2 `PROTOCOL_ERROR (err 1)` 仍未解释，
+  疑为目标侧/协议边界行为，与本轮链路修复独立。

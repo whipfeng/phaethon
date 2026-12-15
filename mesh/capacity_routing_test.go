@@ -85,8 +85,9 @@ func TestSignVerifyTopologyLSAV4(t *testing.T) {
 	}
 }
 
-// TestNormaliseUndirectedCapacity: both directions collapse to the slower
-// measured value; unknown (0) never narrows.
+// TestNormaliseUndirectedCapacity: the pair takes the slowest *measured*
+// direction, and unknown (0) never narrows. ACK-only directions are reported
+// as unknown by p2p, so a download pair keeps its bulk-direction value.
 func TestNormaliseUndirectedCapacity(t *testing.T) {
 	g := &TopologyGraph{
 		Nodes: map[string]bool{"a": true, "b": true, "c": true},
@@ -140,20 +141,29 @@ func testOwnerPicker(t *testing.T, paths map[string]dijkstraResult) *MeshManager
 	return m
 }
 
-// TestPickWeightedOwnerCapacityTier: an owner measured at <50% of the best is
-// excluded outright, even though proportional weighting would still send it a
-// share.
-func TestPickWeightedOwnerCapacityTier(t *testing.T) {
+// TestPickWeightedOwnerNoHardTier: a slower owner stays eligible and keeps a
+// proportional minority share. Capacity is a weight, not an exclusion verdict:
+// a passive delivered-rate sample is a floor, so excluding on a 2x gap turns
+// measurement noise into a sustained misroute.
+func TestPickWeightedOwnerNoHardTier(t *testing.T) {
 	m := testOwnerPicker(t, map[string]dijkstraResult{
 		"slow": {Cost: 50, CapacityBps: 100_000},
-		"fast": {Cost: 51, CapacityBps: 1_000_000},
+		"fast": {Cost: 50, CapacityBps: 1_000_000},
 	})
 	avail := []RouteEntry{{NodeID: "slow"}, {NodeID: "fast"}}
-	for i := 0; i < 500; i++ {
+	slow := 0
+	const n = 4000
+	for i := 0; i < n; i++ {
 		key := selectionKey{Src: "10.0.0.1", Target: fmt.Sprintf("10.1.%d.%d", i/256, i%256)}
-		if got := m.pickWeightedOwner(key, avail); got != "fast" {
-			t.Fatalf("selected %q, want fast (slow is below the capacity tier)", got)
+		if m.pickWeightedOwner(key, avail) == "slow" {
+			slow++
 		}
+	}
+	if slow == 0 {
+		t.Fatal("slower owner was excluded outright; capacity must only weigh")
+	}
+	if slow > n/2 {
+		t.Fatalf("slower owner got %d/%d, want a minority share", slow, n)
 	}
 }
 

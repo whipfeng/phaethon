@@ -884,14 +884,31 @@ func (t *stripeTransport) enqueuePrimaryControl(ft byte, payload []byte) error {
 	}
 }
 
-// enqueuePrimaryData is non-blocking: a full primary data queue tail-drops the
-// batch (inner TCP retransmits) instead of stalling the shared write loop.
+// enqueuePrimaryData applies backpressure when the primary carrier is the only
+// path, and tail-drops only when dynamic lanes can carry the flow instead.
+//
+// With no lanes, a drop is pure loss for the inner TCP: a bulk run over a
+// single carrier measured PrimaryDrops growing by hundreds of frames, and each
+// drop forced a retransmission that collapsed that flow's cwnd — the slow flows
+// then hit the peer's throughput/idle close. Blocking here stops DRR draining,
+// backs up the data queues and reader goroutines, and lets the kernel receive
+// window close: the same lossless backpressure drrLoop already relies on.
+// With lanes present, a full primary must not stall the shared write loop that
+// also feeds healthy lanes, so the old non-blocking drop stays.
 func (t *stripeTransport) enqueuePrimaryData(frames []frame.Frame) {
 	if len(frames) == 0 {
 		return
 	}
+	w := primaryWrite{frames: frames, enqueuedAt: time.Now()}
+	if len(t.snapshotLanes()) == 0 {
+		select {
+		case t.primaryDataQ <- w:
+		case <-t.closed:
+		}
+		return
+	}
 	select {
-	case t.primaryDataQ <- primaryWrite{frames: frames, enqueuedAt: time.Now()}:
+	case t.primaryDataQ <- w:
 	case <-t.closed:
 	default:
 		t.primaryQueueDrops.Add(1)
@@ -1143,7 +1160,6 @@ func (t *stripeTransport) baseReadLoop() {
 			}
 			return
 		}
-		t.primaryFlow.onRecv(len(payload))
 		if ft == frame.FrameLaneAck {
 			t.handleLaneAck(payload)
 			frame.ReturnBuffer(payload)
@@ -1170,7 +1186,7 @@ func (t *stripeTransport) baseReadLoop() {
 		// Tail-drop on a full dispatch queue instead; the inner TCP retransmits
 		// (mesh is an overlay) while pongs/ACKs and the window keep flowing.
 		select {
-		case t.dataCh <- legRecvResult{frameType: ft, payload: payload}:
+		case t.dataCh <- legRecvResult{frameType: ft, payload: payload, flow: &t.primaryFlow}:
 		case <-t.closed:
 			frame.ReturnBuffer(payload)
 			return
@@ -1199,11 +1215,10 @@ func (t *stripeTransport) laneReadLoop(l *stripeLane) {
 			}
 			return
 		}
-		l.flow.onRecv(len(payload))
 		switch ft {
 		case frame.FrameMeshPacket:
 			select {
-			case t.dataCh <- legRecvResult{frameType: ft, payload: payload}:
+			case t.dataCh <- legRecvResult{frameType: ft, payload: payload, flow: &l.flow}:
 			case <-t.closed:
 				frame.ReturnBuffer(payload)
 				return
@@ -1291,6 +1306,14 @@ func (t *stripeTransport) Recv() (byte, []byte, error) {
 	case r := <-t.ctrlCh:
 		return r.frameType, r.payload, r.err
 	case r := <-t.dataCh:
+		// Lane rx advances when the frame is handed to the session consumer,
+		// not when the carrier read loop dequeued it. Counting at read time
+		// acknowledged bytes still sitting in dataCh, so the peer's in-flight
+		// gate never saw a backed-up receiver and kept pumping frames into the
+		// dispatch queue (measured inner RTT 300-1100ms on a 13ms link).
+		if r.flow != nil {
+			r.flow.onRecv(len(r.payload))
+		}
 		return r.frameType, r.payload, r.err
 	case <-t.closed:
 		return 0, nil, io.ErrClosedPipe

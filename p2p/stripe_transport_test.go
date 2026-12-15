@@ -55,6 +55,106 @@ func TestStripeTransportRecvPassThrough(t *testing.T) {
 	}
 }
 
+// TestStripeRxCountsDeliveryNotCarrierRead pins delivery-time lane accounting:
+// a data frame parked in the dispatch queue must not advance rx (and thus the
+// peer-visible ack) before the session consumer drains it. Counting at carrier
+// read time acknowledged bytes still queued in dataCh, so the peer's in-flight
+// gate never saw a backed-up receiver and kept the dispatch queue deep,
+// inflating the inner TCP RTT far beyond the path RTT.
+func TestStripeRxCountsDeliveryNotCarrierRead(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	tr := newStripeTransport(frame.NewStreamTransport(server), stripeConfig{})
+	defer tr.Close()
+
+	payload := []byte("mesh-payload-16byte")
+	if err := frame.WriteFrame(client, frame.FrameMeshPacket, payload); err != nil {
+		t.Fatalf("WriteFrame: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(tr.dataCh) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(tr.dataCh) == 0 {
+		t.Fatal("frame did not reach the dispatch queue")
+	}
+	if got := tr.primaryFlow.rx.Load(); got != 0 {
+		t.Fatalf("rx advanced to %d before the consumer drained the frame", got)
+	}
+
+	ft, p, err := tr.Recv()
+	if err != nil {
+		t.Fatalf("Recv: %v", err)
+	}
+	if ft != frame.FrameMeshPacket || !bytes.Equal(p, payload) {
+		t.Fatalf("got (%#x,%q)", ft, p)
+	}
+	if got := tr.primaryFlow.rx.Load(); got != uint64(len(payload)) {
+		t.Fatalf("rx = %d after drain, want %d", got, len(payload))
+	}
+}
+
+// blockingSendTransport blocks every send until block is closed, so a test can
+// park the primary writer and fill the primary data queue deterministically.
+type blockingSendTransport struct {
+	base  frame.FrameTransport
+	block chan struct{}
+}
+
+func (b *blockingSendTransport) Send(ft byte, payload []byte, ctrl bool) error {
+	<-b.block
+	return b.base.Send(ft, payload, ctrl)
+}
+
+func (b *blockingSendTransport) SendBatch(frames []frame.Frame) error {
+	<-b.block
+	return b.base.SendBatch(frames)
+}
+
+func (b *blockingSendTransport) Recv() (byte, []byte, error) { return b.base.Recv() }
+func (b *blockingSendTransport) Close() error                { return b.base.Close() }
+
+// TestStripePrimaryBackpressureWithoutLanes pins the single-carrier policy: a
+// full primary queue must block (lossless backpressure) instead of tail-dropping
+// frames. On the only path a drop is real loss for the inner TCP, which then
+// collapses that flow's cwnd and can trip the peer's slow-stream close.
+func TestStripePrimaryBackpressureWithoutLanes(t *testing.T) {
+	peer, server := net.Pipe()
+	defer peer.Close()
+
+	block := make(chan struct{})
+	base := &blockingSendTransport{base: frame.NewStreamTransport(server), block: block}
+	tr := newStripeTransport(base, stripeConfig{})
+	defer tr.Close()
+	defer close(block)
+
+	go func() {
+		for {
+			if _, _, err := frame.ReadFrame(peer); err != nil {
+				return
+			}
+		}
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < primaryDataDepth+8; i++ {
+			tr.enqueuePrimaryData([]frame.Frame{{Type: frame.FrameMeshPacket, Payload: []byte("x")}})
+		}
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("enqueue did not block on a full primary queue with no lanes")
+	case <-time.After(150 * time.Millisecond):
+	}
+	if got := tr.primaryQueueDrops.Load(); got != 0 {
+		t.Fatalf("primaryQueueDrops = %d, want 0 (must apply backpressure, not drop)", got)
+	}
+}
+
 func TestStripeTransportSendBatchPassThrough(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()

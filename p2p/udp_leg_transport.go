@@ -160,6 +160,9 @@ type legRecvResult struct {
 	frameType byte
 	payload   []byte
 	err       error
+	// flow attributes a data frame to its receive-side lane for delivery-time
+	// byte accounting (nil for control frames and errors).
+	flow *laneFlow
 }
 
 // newUDPLegTransport wraps base with a direct UDP leg. The active (dial) side

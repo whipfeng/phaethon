@@ -361,14 +361,16 @@ func (m *MeshManager) selectEgressNodeID(src net.IP, targetIP net.IP, entries []
 }
 
 // pickWeightedOwner picks an owner by weighted rendezvous hashing: each
-// candidate gets score u^(1/w) with w = capacity/pathCost, i.e. the max of
-// (pathCost·bestCapacity/capacity)·ln(u), where u is a deterministic hash of
-// (key, owner). Lower path cost wins more often (P ∝ 1/cost); higher measured
-// path capacity wins proportionally more (P ∝ capacity/cost). Owners whose
-// measured capacity is below half of the best candidate are excluded outright,
-// because proportional weighting still sends a third of flows to an owner that
-// delivers ~6x less throughput. Owners with unknown capacity stay eligible
-// (exploration); once measured they enter the same tiering.
+// candidate gets score (pathCost·bestCapacity/capacity)·ln(u), where u is a
+// deterministic hash of (key, owner). Lower path cost wins more often
+// (P ∝ 1/cost); higher measured path capacity wins proportionally more
+// (P ∝ capacity/cost).
+//
+// Capacity only rescales the weight. It never excludes a candidate: a passive
+// delivered-rate sample is a floor observed under whatever offer the traffic
+// produced, not a verdict on the link, so a hard tier turns measurement noise
+// into a sustained misroute. Owners with unknown capacity keep the plain
+// 1/cost weight (exploration).
 //
 // Capacity is deliberately selection-only: SPF cost remains latency/loss, so
 // measuring throughput can never feed load back into route computation.
@@ -399,19 +401,6 @@ func (m *MeshManager) pickWeightedOwner(key selectionKey, available []RouteEntry
 			bestCap = c.capBps
 		}
 		cands = append(cands, c)
-	}
-
-	// Capacity tiering: drop owners measured at less than half the best.
-	if bestCap > 0 {
-		tiered := make([]candidate, 0, len(cands))
-		for _, c := range cands {
-			if c.capBps == 0 || c.capBps*2 >= bestCap {
-				tiered = append(tiered, c)
-			}
-		}
-		if len(tiered) > 0 {
-			cands = tiered
-		}
 	}
 
 	bestScore := math.Inf(-1)
@@ -4601,9 +4590,11 @@ func (m *MeshManager) buildTopologyGraph(allPeers []*PeerInfo, lsas []*NodeLSA) 
 	// Collapse the two directional declarations of every node pair into one
 	// symmetric leg budget before routing reads the graph.
 	graph.normaliseUndirectedLegMTU()
-	// Capacity is also a physical property of the wire pair. The download
-	// direction is the reverse of the SPF path, and a node only measures its
-	// own outgoing direction, so a pair is bounded by the slower direction.
+	// A capacity sample is only credible when its direction carried data-plane
+	// bulk; p2p gates ACK-only directions to 0 (unknown). Merging the two
+	// declarations therefore takes the slowest *credible* direction: when one
+	// side only acknowledges, the data-carrying side wins instead of being
+	// averaged down by an echo.
 	graph.normaliseUndirectedCapacity()
 
 	// Diagnostic: log final graph state
@@ -4670,11 +4661,12 @@ func (g *TopologyGraph) normaliseUndirectedLegMTU() {
 // capacity measurements into one symmetric value, mirroring
 // normaliseUndirectedLegMTU.
 //
-// Router-to-router traffic is usually a download in one direction and an ACK
-// stream in the other, but a pair's wire is shared. Each node only measures
-// its own outgoing direction, so the conservative and direction-independent
-// estimate for "how fast can this pair move bytes" is the slower measured
-// direction. 0 = unknown and never narrows a pair.
+// The merge is the right place to combine directions because a target can be
+// either downloaded from or uploaded to, and SPF walks only one of them. It is
+// only safe because p2p reports an ACK-only direction as unmeasured: 0 never
+// narrows a pair, so the data-carrying direction supplies the value. When both
+// directions carried bulk, the slower one is the conservative estimate.
+// 0 = unknown and never narrows a pair.
 func (g *TopologyGraph) normaliseUndirectedCapacity() {
 	seen := make(map[[2]string]bool)
 	for from, neighbors := range g.Edges {

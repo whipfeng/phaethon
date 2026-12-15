@@ -281,9 +281,13 @@ AP 侧统计、以及旁路与代理的 A/B 中位数；只有空口指标与吞
 - 实现：`capacityState.observe` 增加 `busy` 输入，按 50 ms tick 统计区间内
   空闲比例；空闲 tick 超过 10% 的桶不写入容量窗口（10% 容差覆盖突发边界）。
 - `busy` 由 `stripeTransport.linkBacklogged` 给出：primary/lane 出队列非空，
-  或 peer credit 门关闭（`writeCreditFor <= 0`）。两者皆否 = 发送端受限。
+  peer credit 门关闭（`writeCreditFor <= 0`），或 `tx > acked`（在途未确认
+  字节）。只看本地队列会把内核发送缓冲吸收掉的 bulk 全部误判成应用受限。
+  现场实测（2026-12-15，同节点对、同一下载方向）：发送端为旧版无门控时采样
+  1.7 MB/s，升级到带门控的版本后恒为 0；慢 Wi-Fi 上 10 MB 传输 5.5 s 完成，
+  队列早已排空而在途仍有约一个 BDP，整段被丢弃。
 - 前向丢包 slot 不设此门槛：丢包是路径属性，不因发送端暂时空闲而消失。
-- 单测：`TestCapacitySkipsAppLimitedInterval`、`TestCapacityAppLimitedBurstTolerance`；
-  既有 ACK-only 门槛测试保持通过。
+- 单测：`TestCapacitySkipsAppLimitedInterval`、`TestCapacityAppLimitedBurstTolerance`、
+  `TestLinkBacklog`；既有 ACK-only 门槛测试保持通过。
 - 语义边界：持续低速率但始终有积压的链路仍会被记为该速率（它是当前路径
   真实可交付能力），符合“不猜、不持久化”的既定口径。

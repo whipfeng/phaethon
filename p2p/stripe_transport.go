@@ -332,23 +332,35 @@ func (t *stripeTransport) ReadQueueDrops() uint64 { return t.readQueueDrops.Load
 func (t *stripeTransport) observeLink(now time.Time) {
 	lanes := t.snapshotLanes()
 	tx, acked, frames := t.totalLinkCounters(lanes)
-	t.capacity.observe(now, tx, acked, frames, t.linkBacklogged(lanes))
+	t.capacity.observe(now, tx, acked, frames, t.linkBacklogged(lanes, tx, acked))
 }
 
-// linkBacklogged reports whether the direction had more to send than the path
-// accepted at this instant: a non-empty primary/lane queue, or a closed peer
-// credit gate. This is the busy signal for app-limited sampling — when it is
-// false the sender, not the path, is the limit.
-func (t *stripeTransport) linkBacklogged(lanes []*stripeLane) bool {
-	if len(t.primaryDataQ) > 0 {
-		return true
-	}
+// linkBacklogged reports whether the direction had data waiting on the path at
+// this instant: locally queued on the primary/lane carrier, blocked by the
+// peer's credit gate, or written but not yet reported delivered (in flight).
+//
+// In-flight matters because a bulk sender outrunning a slow carrier does not
+// keep our queues non-empty: the kernel send buffer absorbs the writes, the
+// writer returns, and the local queues drain while the pipe stays full for a
+// full bandwidth-delay product. Without it, every interval of a genuine bulk
+// transfer looks application-limited and no capacity sample is ever taken
+// (BBR is_app_limited is about an empty pipe, not empty local queues).
+func (t *stripeTransport) linkBacklogged(lanes []*stripeLane, tx, acked uint64) bool {
+	return linkBacklog(len(t.primaryDataQ), laneQueueLen(lanes), t.writeCreditFor(lanes), tx, acked)
+}
+
+// linkBacklog is linkBacklogged's pure decision, kept separate so the busy
+// rule can be tested without a live carrier.
+func linkBacklog(primaryQ, laneQ int, credit int64, tx, acked uint64) bool {
+	return primaryQ > 0 || laneQ > 0 || credit <= 0 || tx > acked
+}
+
+func laneQueueLen(lanes []*stripeLane) int {
+	n := 0
 	for _, l := range lanes {
-		if len(l.queue) > 0 {
-			return true
-		}
+		n += len(l.queue)
 	}
-	return t.writeCreditFor(lanes) <= 0
+	return n
 }
 
 // totalLinkCounters sums payload bytes, peer-confirmed delivered bytes and

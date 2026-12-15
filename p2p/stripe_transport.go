@@ -330,20 +330,22 @@ func (t *stripeTransport) ReadQueueDrops() uint64 { return t.readQueueDrops.Load
 // observeLink folds the aggregate flow counters into the capacity/forward-loss
 // windows. Called on the lane tick (50ms) while the session is alive.
 func (t *stripeTransport) observeLink(now time.Time) {
-	tx, acked := t.totalLinkBytes()
-	t.capacity.observe(now, tx, acked)
+	tx, acked, frames := t.totalLinkCounters()
+	t.capacity.observe(now, tx, acked, frames)
 }
 
-// totalLinkBytes sums payload written and peer-confirmed delivered bytes over
-// the primary carrier, every stripe lane, and the UDP leg.
-func (t *stripeTransport) totalLinkBytes() (tx, acked uint64) {
+// totalLinkCounters sums payload bytes, peer-confirmed delivered bytes and
+// frames written over the primary carrier, every stripe lane, and the UDP leg.
+func (t *stripeTransport) totalLinkCounters() (tx, acked, frames uint64) {
 	tx = t.primaryFlow.tx.Load() + t.legFlow.tx.Load()
 	acked = t.primaryFlow.ackedCount() + t.legFlow.ackedCount()
+	frames = t.primaryFlow.txFrames.Load() + t.legFlow.txFrames.Load()
 	for _, l := range t.snapshotLanes() {
 		tx += l.flow.tx.Load()
 		acked += l.flow.ackedCount()
+		frames += l.flow.txFrames.Load()
 	}
-	return tx, acked
+	return tx, acked, frames
 }
 
 // CapacityBps is the directional delivered-rate estimate (0 = not measured).
@@ -827,7 +829,7 @@ func (t *stripeTransport) writePrimary(w primaryWrite) {
 			n += len(f.Payload)
 		}
 		err = t.base.SendBatch(w.frames)
-		t.primaryFlow.onSent(n, w.enqueuedAt)
+		t.primaryFlow.onSent(n, len(w.frames), w.enqueuedAt)
 		t.sampleSojourn(w.enqueuedAt)
 	}
 	if err != nil {
@@ -1093,7 +1095,7 @@ func (t *stripeTransport) laneWriter(l *stripeLane) {
 			}
 			l.framesSent.Add(uint64(len(batch)))
 			l.bytesSent.Add(uint64(totalBytes))
-			l.flow.onSent(totalBytes, time.Now())
+			l.flow.onSent(totalBytes, len(batch), time.Now())
 		}
 	}
 }

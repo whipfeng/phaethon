@@ -16,7 +16,9 @@ import (
 //	capacityBps — delivered bytes/s, windowed max over 10 minutes (BBR btlBw
 //	              style). A max filter is the queue-free estimate: our own
 //	              pacing and cross traffic can only make a sample lower, never
-//	              higher, so the estimate does not ratchet itself down.
+//	              higher, so the estimate does not ratchet itself down. Only a
+//	              direction that actually sent data-sized frames is sampled;
+//	              an ACK-only direction is unknown, not slow.
 //	forwardLoss — (sent − delivered)/sent over the last 60s. This is the
 //	              forward direction's own loss, unlike ping loss, which
 //	              measures the reverse direction's ability to return a pong.
@@ -30,9 +32,16 @@ const (
 	capacityWindowBuckets = 120 // 10 minutes
 	// capacityMinBps floors a bucket: an idle link or an ack-report gap is not
 	// a sample of the bottleneck.
-	capacityMinBps     = 8 << 10 // 8 KB/s
-	forwardLossSlotDur = 5 * time.Second
-	forwardLossSlots   = 12 // 60 seconds
+	capacityMinBps = 8 << 10 // 8 KB/s
+	// capacityMinMeanFrameBytes is the offer gate. Delivered bytes/s only says
+	// something about the link when the direction actually carried data-plane
+	// bulk: a direction that sent ACK-sized frames carried the reverse flow's
+	// acknowledgements, so its rate is an echo, not a bandwidth sample. 512 B
+	// sits between an inner TCP ACK with headers (~60 B) and a full-MSS data
+	// frame (>1 KB).
+	capacityMinMeanFrameBytes = 512
+	forwardLossSlotDur        = 5 * time.Second
+	forwardLossSlots          = 12 // 60 seconds
 	// forwardLossMinSent is the traffic needed in the window before the
 	// forward-loss ratio is trusted; below it the caller falls back to ping
 	// loss (a near-idle link cannot measure delivery loss).
@@ -63,23 +72,24 @@ type capacityState struct {
 	slotHead int
 	slotN    int
 
-	lastAt    time.Time
-	lastTx    uint64
-	lastAcked uint64
-	primed    bool
+	lastAt     time.Time
+	lastTx     uint64
+	lastAcked  uint64
+	lastFrames uint64
+	primed     bool
 }
 
 // observe folds the current cumulative counters into the windows. It is called
 // on the 50ms lane tick; new buckets are emitted once per bucket interval.
-func (c *capacityState) observe(now time.Time, tx, acked uint64) {
+func (c *capacityState) observe(now time.Time, tx, acked, frames uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if !c.primed || acked < c.lastAcked || tx < c.lastTx {
+	if !c.primed || acked < c.lastAcked || tx < c.lastTx || frames < c.lastFrames {
 		// First sample, counter regression (lane removed / a new generation),
 		// or a detached flow: restart from the new baseline without emitting a
 		// bogus negative delta.
-		c.lastAt, c.lastTx, c.lastAcked = now, tx, acked
+		c.lastAt, c.lastTx, c.lastAcked, c.lastFrames = now, tx, acked, frames
 		c.primed = true
 		return
 	}
@@ -90,9 +100,15 @@ func (c *capacityState) observe(now time.Time, tx, acked uint64) {
 
 	sent := tx - c.lastTx
 	delivered := acked - c.lastAcked
-	c.lastAt, c.lastTx, c.lastAcked = now, tx, acked
+	sentFrames := frames - c.lastFrames
+	c.lastAt, c.lastTx, c.lastAcked, c.lastFrames = now, tx, acked, frames
 
-	if delivered > 0 {
+	// Offer gate: only a direction that sent data-sized frames sampled the
+	// link. An ACK-only direction stays unmeasured (0) instead of being
+	// recorded as "slow", which is what let the undirected pair merge turn the
+	// reverse flow's ACK rate into the link's capacity.
+	hasOffer := sentFrames > 0 && sent/sentFrames >= capacityMinMeanFrameBytes
+	if delivered > 0 && hasOffer {
 		if bps := uint64(float64(delivered) / dt.Seconds()); bps >= capacityMinBps {
 			c.buckets[c.head] = capacityBucket{at: now, bps: bps}
 			c.head = (c.head + 1) % capacityWindowBuckets

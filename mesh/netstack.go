@@ -152,6 +152,25 @@ type Netstack struct {
 }
 
 // NewNetstack creates a new Netstack instance.
+// innerRTOBackoffCapDefault bounds the inner TCP's RTO backoff below the 10s
+// write/idle timeout used by the target front end (OpenResty send_timeout 10).
+// One lost segment must not grow into a 10-30s retransmission interval: the
+// forwarder would stop reading the target for that long and the response gets
+// reset. PHAETHON_INNER_MAX_RTO_MS overrides the cap; "0" disables it.
+const innerRTOBackoffCapDefault = 2 * time.Second
+
+func innerRTOBackoffCap() time.Duration {
+	v := os.Getenv("PHAETHON_INNER_MAX_RTO_MS")
+	if v == "" {
+		return innerRTOBackoffCapDefault
+	}
+	ms, err := strconv.Atoi(v)
+	if err != nil || ms <= 0 {
+		return 0
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
 func NewNetstack() *Netstack {
 	n := &Netstack{
 		htunnelEndpoints: make(map[string]*HTunnelEndpoint),
@@ -902,21 +921,23 @@ func (n *Netstack) initStack() error {
 		}
 	}
 
-	// Optional inner-TCP RTO backoff cap (fork patch). When a mesh carrier is a
-	// UDP leg or a lossy/HOL-blocked TCP leg, a lost inner segment is recovered
-	// only by the inner RTO. RFC 6298 doubles it on every timeout (up to 2^6..2^7
-	// x RTO), turning one loss into a 10-30s stall even after the carrier has
-	// recovered. The cap bounds the retransmission interval without changing
-	// the connection give-up ceiling (`TCPMaxRTOOption` semantics). Inert unless
-	// the env is set.
-	if v := os.Getenv("PHAETHON_INNER_MAX_RTO_MS"); v != "" {
-		if ms, err := strconv.Atoi(v); err == nil && ms > 0 {
-			opt := tcpip.TCPRTOBackoffCapOption(time.Duration(ms) * time.Millisecond)
-			if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
-				util.LogModuleWarn("netstack", "[NETSTACK] inner TCP RTO backoff cap=%dms rejected: %v", ms, err)
-			} else {
-				util.LogModuleInfo("netstack", "[NETSTACK] inner TCP RTO backoff cap=%dms", ms)
-			}
+	// Inner-TCP RTO backoff cap (fork patch). When a mesh carrier is a UDP leg
+	// or a lossy/HOL-blocked TCP leg, a lost inner segment is recovered only by
+	// the inner RTO. RFC 6298 doubles it on every timeout (up to 2^6..2^7 x
+	// RTO), turning one loss into a 10-30s stall even after the carrier has
+	// recovered. That is fatal against an upstream write timeout of 10s (the
+	// target front end is OpenResty with `send_timeout 10`): the forwarder stops
+	// reading the target for the whole backoff and the response is reset.
+	// Default cap is 2s (below that timeout); PHAETHON_INNER_MAX_RTO_MS
+	// overrides it and "0" disables the cap. The cap bounds the retransmission
+	// interval without changing the connection give-up ceiling
+	// (`TCPMaxRTOOption` semantics).
+	if cap := innerRTOBackoffCap(); cap > 0 {
+		opt := tcpip.TCPRTOBackoffCapOption(cap)
+		if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+			util.LogModuleWarn("netstack", "[NETSTACK] inner TCP RTO backoff cap=%v rejected: %v", cap, err)
+		} else {
+			util.LogModuleInfo("netstack", "[NETSTACK] inner TCP RTO backoff cap=%v", cap)
 		}
 	}
 

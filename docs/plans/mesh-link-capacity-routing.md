@@ -50,6 +50,7 @@ primary carrier、全部 stripe lane、UDP leg 的计数器求和后交给
 | 容量窗口 | 120 buckets（10 min） | 取窗口内最大值 |
 | 容量下限 | 8 KB/s | 低于它不算一次"瓶颈采样" |
 | 供给侧门槛 | 平均帧长 ≥ 512 B | 只发 ACK 量级帧的方向记为未测量 |
+| 应用受限门槛 | 空闲 tick > 10% | 发送端无积压（队列空且 credit 开）的区间不采样 |
 | 前向丢包窗口 | 12 slots（60 s） | (sent−delivered)/sent |
 | 前向丢包最小流量 | 32 KB | 不足则回退 ping 丢包 |
 
@@ -58,6 +59,10 @@ primary carrier、全部 stripe lane、UDP leg 的计数器求和后交给
 - **供给侧门槛**：投递速率只有在发送方向真的承载了数据面大帧时才有意义。
   下载时回程方向只承载内层 TCP ACK（约 60 B/帧），它的"速率"是反向流的回声，
   不是带宽采样；此类方向记 0（未测量），而不是记一个低值。
+- **应用受限门槛**（BBR `is_app_limited` 的对应物）：一个 5 s 区间里若超过
+  10% 的 50 ms tick 看到"无积压"（primary/lane 队列为空且 peer credit 门开着），
+  说明限制来自发送端而不是路径，该区间的投递速率会低估链路，不写入容量窗口。
+  前向丢包 slot 不受此门槛影响（丢包是路径属性，与发送端是否有更多数据无关）。
 - **前向丢包 = 最近 60 s 的 `(sent − delivered)/sent`**。稳定在途积压会在
   分子分母同时抵消；积压增长会让比值偏高，即偏向"这条链路更贵"，方向安全。
 - 计数器回退（lane 重建 / 新 generation / flow detach）时只重置基线，不产生
@@ -145,7 +150,7 @@ primary carrier、全部 stripe lane、UDP leg 的计数器求和后交给
 ## 7. 验证
 
 - 单测：`p2p/capacity_test.go`（init/窗口最大/计数器回退/前向丢包钳制/
-  ACK 方向不产生容量采样）、
+  ACK 方向不产生容量采样/应用受限区间不采样/10% 空闲 tick 容差）、
   `mesh/capacity_routing_test.go`（v3 投影与 v4 覆盖、v4 篡改/剥离拒绝、
   无向合并只取可信测量、Dijkstra 瓶颈、owner 比例权重/探索/不硬淘汰）、
   `p2p/link_quality_test.go`（seed 样本数）。

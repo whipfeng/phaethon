@@ -882,8 +882,16 @@ func (n *Netstack) initStack() error {
 	// fork changes. Must run before the forwarder is registered (:1817) so
 	// accepted endpoints inherit these. Reference: Tailscale #21651 measured
 	// netstack Reno 22Mbps vs CUBIC 68Mbps at ~60ms RTT.
+	//
+	// Send default 4MiB: a forwarding owner writes the target's response into
+	// this buffer before the inner TCP drains it to the client. At a congested
+	// ~250KB/s per flow a 1MiB buffer absorbs only ~4s, so the relay stops
+	// reading the target during any longer inner stall and the target's front
+	// end (OpenResty `send_timeout 10`) resets the response. 4MiB gives ~16s of
+	// headroom, enough to ride out a transient stall without the upstream write
+	// going 10s without progress.
 	s.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPSendBufferSizeRangeOption{
-		Min: 4096, Default: 1 << 20, Max: 16 << 20})
+		Min: 4096, Default: 4 << 20, Max: 16 << 20})
 	s.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPReceiveBufferSizeRangeOption{
 		Min: 4096, Default: 1 << 20, Max: 16 << 20})
 	cc := tcpip.CongestionControlOption("cubic")

@@ -105,7 +105,12 @@ func (s *HTunnelServer) serveP2PMeshWebSocket(ws *websocket.Conn, raw net.Conn, 
 			peerFingerprint, _ = identity.PeerFingerprintFromConn(tlsConn)
 		}
 		// WS base: data stays on WS, so this link never advertises a MESH leg.
-		s.serveP2PTransport(frame.NewStreamTransport(secured), "mesh-ws:"+remoteAddr, false, peerCN, peerFingerprint)
+		// The TLS handshake runs in-band over wsServerConn, so raw is the only
+		// handle on the TCP socket; attach it so the server side gets the same
+		// adaptive NOTSENT_LOWAT bound as the direct WS carrier.
+		var tr frame.FrameTransport = frame.NewStreamTransport(secured)
+		tr = frame.NewBacklogTunedTransport(tr, raw)
+		s.serveP2PTransport(tr, "mesh-ws:"+remoteAddr, false, peerCN, peerFingerprint)
 		return
 	}
 

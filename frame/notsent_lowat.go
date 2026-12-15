@@ -104,3 +104,47 @@ type KernelBacklogLimited interface {
 type KernelBacklogTuner interface {
 	SetKernelBacklogLimit(n int) bool
 }
+
+// BacklogTunedTransport decorates an already-built FrameTransport with the
+// adaptive TCP_NOTSENT_LOWAT controls of the raw carrier socket underneath a
+// layered conn. NewWSTransport covers the direct WS path; this covers carriers
+// where the transport runs over a decrypted stream inside the WebSocket (TLS
+// handshake in-band), so the raw TCP socket would otherwise stay untuned and
+// the server side would keep an unbounded kernel send queue.
+type BacklogTunedTransport struct {
+	FrameTransport
+	raw     net.Conn
+	limited bool
+}
+
+func NewBacklogTunedTransport(tr FrameTransport, raw net.Conn) *BacklogTunedTransport {
+	t := &BacklogTunedTransport{FrameTransport: tr, raw: raw}
+	if raw != nil {
+		t.limited = limitKernelBacklog(raw)
+	}
+	return t
+}
+
+func (t *BacklogTunedTransport) KernelBacklogLimited() bool { return t.limited }
+
+func (t *BacklogTunedTransport) SetKernelBacklogLimit(n int) bool {
+	if n <= 0 || t.raw == nil {
+		return false
+	}
+	c := t.raw
+	for i := 0; i < 8; i++ {
+		if tc, ok := c.(*net.TCPConn); ok {
+			if err := setNotSentLowat(tc, n); err != nil {
+				return false
+			}
+			t.limited = true
+			return true
+		}
+		u, ok := c.(interface{ NetConn() net.Conn })
+		if !ok {
+			break
+		}
+		c = u.NetConn()
+	}
+	return false
+}

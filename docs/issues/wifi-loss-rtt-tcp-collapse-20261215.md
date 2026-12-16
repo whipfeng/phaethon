@@ -555,8 +555,10 @@ TUN 入口是 L3 转发，内层 TCP 端到端跨整条 mesh。客户端接收�
 - 原因：fork 沿用了草案“每 RTT 只反应一次 DSACK”的门（`SND.UNA <
   RACK.rtt_seq` 时把 `dsack` 清掉），一个 DSACK 突发只增长一次窗口，其余
   全被压掉；同时恢复期在 `Reord=false` 时把窗口清零。
-- 修复（gvisor-fork `812bc8b`）：每个 DSACK 都增长 `ReoWndIncr`（上限 32，
-  即 8×minRTT，对齐 Linux `reo_wnd_steps`）；DSACK 已增长过窗口后，恢复期
-  不再把它清零。真实丢包不会产生 DSACK，因而不会放大窗口。
-- 验证方式：v132 灰度 qg/jf/deskw/deskll 后跑多轮 6 并发，对比完成率、
+- 修复（gvisor-fork `812bc8b` + `e9ea8ce`）：每个 DSACK 都增长
+  `ReoWndIncr`（对齐 Linux `reo_wnd_steps`），窗口最终由 SRTT 钳制；DSACK
+  增长过窗口后恢复期不再清零。v132 灰度发现草案的 `ReoWndPersist` 会在
+  频繁的 recovery 进出中几秒内耗尽并把 incr 打回 1，因此 `e9ea8ce` 去掉了
+  该衰减，只让 DSACK 证据增长窗口。真实丢包不产生 DSACK，不会放大窗口。
+- 验证方式：v133 灰度 qg/jf/deskw/deskll 后跑多轮 6 并发，对比完成率、
   `reoWnd/incr` 与 DSACK 计数。

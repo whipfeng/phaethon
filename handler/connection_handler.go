@@ -617,7 +617,21 @@ func proxyDesc(p *config.Proxy) string {
 // upstream with a 10 s no-progress timeout (send_timeout) then closes the
 // connection. A 4 KiB step keeps the next target read within ~1-3 s even in
 // that state, at a negligible syscall cost at normal throughput.
-const relayCopyBufSize = 4 * 1024
+const (
+	relayCopyBufSize = 4 * 1024
+
+	// relayReadAheadChunk is the unit the download reader pulls from the
+	// target into the per-flow queue. The writer below still emits it in
+	// relayCopyBufSize steps, so a collapsed inner cwnd cannot block one call
+	// for longer than the 4 KiB bound allows.
+	relayReadAheadChunk = 32 * 1024
+
+	// relayReadAheadBytes bounds the queued target data per download flow. On
+	// a poor wireless client (~70 KB/s) it absorbs ~30 s without reading the
+	// target, past an upstream 10 s no-progress timeout; a healthy link never
+	// fills it.
+	relayReadAheadBytes = 2 * 1024 * 1024
+)
 
 // relay copies data bidirectionally between conn and target.
 // No idle timeout: a middlebox must not cap connection lifetime — idle
@@ -667,34 +681,89 @@ func relay(conn, target net.Conn) {
 
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, relayCopyBufSize)
+		relayReadAhead(conn, target, pair)
+	}()
+
+	wg.Wait()
+}
+
+// relayReadAhead copies target->conn through a bounded per-flow queue. The
+// reader keeps pulling the target while the writer waits for inner-TCP window
+// space, so a transient client stall does not stop the target socket for the
+// whole stall. The queue is bounded: once relayReadAheadBytes are buffered the
+// reader blocks, which restores normal backpressure.
+func relayReadAhead(dst, src net.Conn, pair string) {
+	slots := relayReadAheadBytes / relayReadAheadChunk
+	if slots < 2 {
+		slots = 2
+	}
+	free := make(chan []byte, slots)
+	full := make(chan []byte, slots)
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	stop := func() { stopOnce.Do(func() { close(done) }) }
+	for i := 0; i < slots; i++ {
+		free <- make([]byte, relayReadAheadChunk)
+	}
+
+	go func() {
+		defer close(full)
 		var total int64
 		for {
-			n, err := target.Read(buf)
+			var buf []byte
+			select {
+			case buf = <-free:
+			case <-done:
+				return
+			}
+			n, err := src.Read(buf)
 			if n > 0 {
-				if _, werr := conn.Write(buf[:n]); werr != nil {
-					util.LogModuleInfo("relay", "[%s] right->left write fail bytes=%d err=%v, closing both", pair, total, werr)
-					conn.Close()
-					target.Close()
+				total += int64(n)
+				select {
+				case full <- buf[:n]:
+				case <-done:
 					return
 				}
-				total += int64(n)
+			} else {
+				free <- buf[:cap(buf)]
 			}
 			if err != nil {
 				if err == io.EOF {
 					util.LogModuleDebug("relay", "[%s] right->left io.Copy done bytes=%d (EOF), half-closing dst", pair, total)
-					util.CloseWriteOrClose(conn)
 				} else {
 					util.LogModuleInfo("relay", "[%s] right->left read fail bytes=%d err=%v, closing both", pair, total, err)
-					conn.Close()
-					target.Close()
+					stop()
+					dst.Close()
+					src.Close()
 				}
 				return
 			}
 		}
 	}()
 
-	wg.Wait()
+	var total int64
+	for buf := range full {
+		var werr error
+		for off := 0; off < len(buf); off += relayCopyBufSize {
+			end := off + relayCopyBufSize
+			if end > len(buf) {
+				end = len(buf)
+			}
+			if _, werr = dst.Write(buf[off:end]); werr != nil {
+				break
+			}
+		}
+		free <- buf[:cap(buf)]
+		if werr != nil {
+			util.LogModuleInfo("relay", "[%s] right->left write fail bytes=%d err=%v, closing both", pair, total, werr)
+			stop()
+			dst.Close()
+			src.Close()
+			return
+		}
+		total += int64(len(buf))
+	}
+	util.CloseWriteOrClose(dst)
 }
 
 // relayPairSummary renders "local|remote<->local|remote" for relay diagnostics,

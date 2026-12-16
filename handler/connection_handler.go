@@ -619,79 +619,6 @@ func proxyDesc(p *config.Proxy) string {
 // that state, at a negligible syscall cost at normal throughput.
 const relayCopyBufSize = 4 * 1024
 
-const (
-	relayPaceFloorBps = 32 * 1024
-	relayPaceCeilBps  = 8 * 1024 * 1024
-)
-
-// relayWritePacer smooths target->client writes to the inner drain rate.
-// TCP already limits the wire rate, but without pacing the relay hands the
-// endpoint a whole send buffer as fast as it accepts, then blocks once it is
-// full and stops reading the target for the whole drain. Writing at roughly
-// the measured drain rate keeps a small backlog and a steady target-read
-// cadence; when writes stop blocking the rate probes upward again.
-type relayWritePacer struct {
-	rate    float64 // bytes/s, 0 until a write blocks
-	tokens  float64
-	last    time.Time
-	probeAt time.Time
-}
-
-func (p *relayWritePacer) observe(d time.Duration, n int) {
-	now := time.Now()
-	if p.last.IsZero() {
-		p.last = now
-	}
-	if d >= time.Millisecond {
-		inst := float64(n) / d.Seconds()
-		if p.rate == 0 {
-			p.rate = inst
-		} else {
-			p.rate = 0.75*p.rate + 0.25*inst
-		}
-		p.probeAt = now.Add(time.Second)
-	} else if p.rate > 0 && now.After(p.probeAt) {
-		p.rate *= 1.25
-		p.probeAt = now.Add(time.Second)
-	}
-	if p.rate > relayPaceCeilBps {
-		p.rate = relayPaceCeilBps
-	}
-	if p.rate > 0 && p.rate < relayPaceFloorBps {
-		p.rate = relayPaceFloorBps
-	}
-}
-
-func (p *relayWritePacer) wait(n int) {
-	if p.rate <= 0 {
-		return
-	}
-	now := time.Now()
-	if p.last.IsZero() {
-		p.last = now
-		return
-	}
-	dt := now.Sub(p.last).Seconds()
-	p.last = now
-	p.tokens += dt * p.rate * 1.1
-	burst := p.rate * 0.05
-	if burst < float64(n) {
-		burst = float64(n)
-	}
-	if p.tokens > burst {
-		p.tokens = burst
-	}
-	if p.tokens < float64(n) {
-		d := time.Duration((float64(n) - p.tokens) / (p.rate * 1.1) * float64(time.Second))
-		if d > 0 {
-			time.Sleep(d)
-		}
-		p.tokens = 0
-		return
-	}
-	p.tokens -= float64(n)
-}
-
 // relay copies data bidirectionally between conn and target.
 // No idle timeout: a middlebox must not cap connection lifetime — idle
 // connections are cleaned up by TCP keepalive (gVisor/OS) when the peer
@@ -742,19 +669,15 @@ func relay(conn, target net.Conn) {
 		defer wg.Done()
 		buf := make([]byte, relayCopyBufSize)
 		var total int64
-		pacer := &relayWritePacer{}
 		for {
 			n, err := target.Read(buf)
 			if n > 0 {
-				t0 := time.Now()
 				if _, werr := conn.Write(buf[:n]); werr != nil {
 					util.LogModuleInfo("relay", "[%s] right->left write fail bytes=%d err=%v, closing both", pair, total, werr)
 					conn.Close()
 					target.Close()
 					return
 				}
-				pacer.observe(time.Since(t0), n)
-				pacer.wait(n)
 				total += int64(n)
 			}
 			if err != nil {

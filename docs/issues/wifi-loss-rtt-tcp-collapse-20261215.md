@@ -543,3 +543,20 @@ TUN 入口是 L3 转发，内层 TCP 端到端跨整条 mesh。客户端接收�
   （6 流合计最多可排约 6 MiB），但不是好/坏态切换的开关；主因是 deskw
   链路的容量与排队。缩短缓冲可改善卡顿，但不会提高物理容量，也不会改变
   目标 10 s 判据。
+
+### 13.13 根因修复：DSACK 驱动的 RACK 重排窗口（2026-12-16）
+
+- 数据到达 qg tun0 的顺序是好的（30 s 内每流 7–9 MB，`ooo=0`），但 qg 侧
+  收到 17–58 个重复段/30 s → 重复来自 owner 的伪重传，不是 mesh 乱序。
+- owner 逐秒采样（6 并发，v131）：`srtt` 600–830 ms、`minRTT` 52–86 ms，
+  但 `reoWnd` 始终是 103–150 ms（2×minRTT 的地板），`reoWndIncr` 始终为 1；
+  同期 `dsackCount` 从 28–80 涨到 54–111。即：RACK 用远小于实际排队延迟
+  的窗口判定丢包，持续伪重传，发送端长期处于恢复态。
+- 原因：fork 沿用了草案“每 RTT 只反应一次 DSACK”的门（`SND.UNA <
+  RACK.rtt_seq` 时把 `dsack` 清掉），一个 DSACK 突发只增长一次窗口，其余
+  全被压掉；同时恢复期在 `Reord=false` 时把窗口清零。
+- 修复（gvisor-fork `812bc8b`）：每个 DSACK 都增长 `ReoWndIncr`（上限 32，
+  即 8×minRTT，对齐 Linux `reo_wnd_steps`）；DSACK 已增长过窗口后，恢复期
+  不再把它清零。真实丢包不会产生 DSACK，因而不会放大窗口。
+- 验证方式：v132 灰度 qg/jf/deskw/deskll 后跑多轮 6 并发，对比完成率、
+  `reoWnd/incr` 与 DSACK 计数。

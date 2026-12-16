@@ -144,3 +144,26 @@ func TestRelayCopiesInBoundedChunks(t *testing.T) {
 		t.Fatalf("target read %d times, want >=3 for a 10000-byte payload at %d-byte steps", len(sizes), relayCopyBufSize)
 	}
 }
+
+// TestRelayWritePacerTracksDrainRate pins the adaptive pacing: a blocking
+// write sets the pace near its measured rate, wait() actually delays, and a
+// non-blocking write probes the rate upward.
+func TestRelayWritePacerTracksDrainRate(t *testing.T) {
+	p := &relayWritePacer{}
+	p.observe(5*time.Millisecond, relayCopyBufSize)
+	if p.rate < 500*1024 || p.rate > 1200*1024 {
+		t.Fatalf("rate=%0.f B/s, want about 819 KB/s from a 5ms/4KB write", p.rate)
+	}
+	start := time.Now()
+	p.wait(relayCopyBufSize)
+	if d := time.Since(start); d < 500*time.Microsecond {
+		t.Fatalf("wait returned after %v, want a paced delay", d)
+	}
+
+	p.probeAt = time.Now().Add(-time.Second)
+	before := p.rate
+	p.observe(0, relayCopyBufSize)
+	if p.rate <= before {
+		t.Fatalf("rate did not probe upward: %0.f -> %0.f", before, p.rate)
+	}
+}

@@ -609,6 +609,16 @@ func proxyDesc(p *config.Proxy) string {
 	return p.Name
 }
 
+// relayCopyBufSize bounds one target.Read/conn.Write step. gVisor's TCP Write
+// returns only after the whole chunk has been accepted into the send buffer,
+// and the buffer frees at cwnd*MSS/RTT. At a collapsed cwnd (single digits)
+// and a ~2 s RTT that is only a few KB/s, so a 32 KiB chunk can take >10 s.
+// The relay cannot read the target while that write is blocked, and an
+// upstream with a 10 s no-progress timeout (send_timeout) then closes the
+// connection. A 4 KiB step keeps the next target read within ~1-3 s even in
+// that state, at a negligible syscall cost at normal throughput.
+const relayCopyBufSize = 4 * 1024
+
 // relay copies data bidirectionally between conn and target.
 // No idle timeout: a middlebox must not cap connection lifetime — idle
 // connections are cleaned up by TCP keepalive (gVisor/OS) when the peer
@@ -628,7 +638,7 @@ func relay(conn, target net.Conn) {
 
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 32*1024)
+		buf := make([]byte, relayCopyBufSize)
 		var total int64
 		for {
 			n, err := conn.Read(buf)
@@ -657,7 +667,7 @@ func relay(conn, target net.Conn) {
 
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 32*1024)
+		buf := make([]byte, relayCopyBufSize)
 		var total int64
 		for {
 			n, err := target.Read(buf)

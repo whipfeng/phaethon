@@ -163,3 +163,12 @@ primary carrier、全部 stripe lane、UDP leg 的计数器求和后交给
 - 现场：`GET /api/mesh` 的 `bandwidthBps` 随流量出现；卡顿 URL 的
   `chunk-vendors.js` 耗时应从 47 s 级降到与 qg 同量级。
 - 发布按既有门控：灰度 → 自查 → 可控节点 → 复查 → 剩余节点。
+
+## 附录：2026-12-17 容量进 Dijkstra 的试验（已回退）
+
+曾按“带宽感知选路”把容量写进 Dijkstra 松弛（v151），实测：
+- ylaig 的公网 EIP 出向仅约 1Mbps，qgw/vm/qg 经任意下一跳到 ylaig 均 ~100–118KB/s，带宽加权无效；
+- `Cost` 语义被改成带宽加权值，破坏 `/api/mesh` 接口语义；
+- 与本文 §6“不把容量写进 link cost”的否决理由一致（load→cost 反馈风险）。
+
+已于 `44acbce` 精确回退，维持 §6 结论：容量只用于 owner 选择。

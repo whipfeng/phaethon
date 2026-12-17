@@ -215,3 +215,15 @@ A/B：临时关闭 qgw `POST /api/p2p/pacing {"enabled":false}` 后同命令立�
 **影响**：仅 `p2p/lane_flow.go` 的 legFlow 速率/pace 目标计算与单测；不改报文格式、路由、E2E、TUN 转发。
 
 **验证**：单测覆盖「空闲小样本不污染」「跨空闲不计样本」「真实降速 2s 内收敛」「低值锁定可被 probe 解锁」；现网 qg↔qgw A/B 与 github 下载复测。
+
+## v6（已回退，2026-12-17 晚）：Dijkstra 带宽加权
+
+**提案**：Dijkstra 松弛时按带宽加权（effCost = rawCost × maxCap / hopCap），让高带宽路径优先。
+
+**实验与结论（v151 全网灰度后撤回）**：
+1. 容量是**端到端投递速率**（per-peer session）。同一目标的多条路径最后一跳经常落在同一出口：实测 ylaig 的公网 EIP 出向仅约 1Mbps，qgw/vm/qg 到 ylaig 经不同下一跳都只有 ~100–118KB/s；带宽加权无法改善。
+2. `dijkstraResult.Cost` 被改成带宽加权值（例如 ylaig 路径显示 1229，而原始延迟 cost 仅几十），破坏 `/api/mesh` 的 cost 语义，影响控制台与既有消费者。
+3. 与 `docs/plans/mesh-link-capacity-routing.md` §6 的明确否决冲突（容量进 link cost 会重建 load→cost 反馈，历史事故 `8d8c6644`）。
+4. 未知容量（0）按“无约束”处理，会让从未跑过 bulk 的慢链路被当成好链路。
+
+**处置**：精确 revert 提交 `38d1553`（新提交 `44acbce`，代码与 `545de66` 字节一致）；容量测量能力保留，只用于 owner 选择（设计原状）。ylaig 慢的根因是 EIP 出向带宽，见 issue 文档。

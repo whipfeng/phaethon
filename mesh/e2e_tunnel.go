@@ -94,7 +94,7 @@ func (n *Netstack) EnableE2E(seal stack.E2ESealFunc, open stack.E2EOpenFunc) {
 }
 
 // WriteE2EOuter writes already-sealed E2E parts as outer IPv4 packets to
-// egressEIP. It is used by the first-packet queue and the keepalive path, which
+// egressEIP. It is used by the recovery replay and the keepalive path, which
 // cannot go through the original packet's endpoint once the handshake
 // completes.
 func (n *Netstack) WriteE2EOuter(egressEIP tcpip.Address, parts []stack.E2ESealed) error {

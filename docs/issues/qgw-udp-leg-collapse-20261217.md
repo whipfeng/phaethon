@@ -88,7 +88,26 @@ HTTP/2 下仍有少量小响应体停顿（如 `queryUserMenus`、`getToken` 的
 - 结论：v146 的“UDP 腿快速黑洞恢复 + lane rate 跨停摆保持”只缩短了黑洞后的卡死时间，**未解决 UDP 腿吞吐被压到 ~100KB/s 的问题**（疑似 leg pacer 速率被低值锁死，或 qgw 侧瓶颈）。
 - 待验证（需授权）：临时关闭 QG 的 leg pacing 开关，或把 `WIN7_VPN` 改回 TCP 承载，观察 QG→qgw 吞吐是否恢复 MB/s 级。
 
+### C. QG 为何绕路 qgw + UDP 腿为何只有 ~100KB/s（2026-12-17 晚，已定位）
+
+**1) QG → ylaig 走 qgw 的原因（选路 + 拓扑）**
+
+- github 等域名的静态 domain route owner 是 ylaig（`/api/mesh` 的 `domainRoutes`：github.com / githubusercontent.com / google.com / openai.com 等 owners 均为 `['ylaig']`），所以 QG 必须把该域名连接交给 ylaig 出口。
+- QG 的直连 peer 只有 ylaio / jf / mb / qgw；`YLAIG_TJ` 在 QG 上 `p2p=false`，没有直连 ylaig 的 P2P 链路。
+- Dijkstra 比较：经 qgw 成本 57（qg→qgw ≈7 + qgw→ylaig 51）；经 ylaio 成本 ≈113（qg→ylaio 35 + ylaio→ylaig 78）。故选中 `nextHop=qgw`。qgw 与 QG 在同一 LAN（一跳），问题不在“绕路”，而在 qgw 这一跳的承载。
+
+**2) UDP 腿慢根因：leg pacer 速率被低速样本污染并自锁**
+
+- A/B（`POST /api/p2p/pacing {"enabled":false}` 临时关闭后恢复）：
+  - 开启（原状）：办公终端经 mesh ssh 取 qgw 1MB ≈ **78~114KB/s**；
+  - 关闭：同命令立即 **1.1~1.9MB/s**（约 15 倍）；重新开启后短时间内仍 ~1MB/s，静默几十秒后又跌回 ~80KB/s。
+- 机制：UDP 腿空闲时仍有约 7 个小包/s 流量（实测 30s 内 `legIn +210 / legOut +152`）。`laneFlow.onAck` 只要 `rx > rateAcked` 就把 `(rx 增量)/dt` 记为一个 delivery-rate 样本（跨空闲期的 `dt` 还会被拉大），但 `paceRing` 只保留最近 10 个样本且不按时间过期，`paceRateLocked = max(ring)` 很快被这些小流量样本淹没 → 跌到 pacer 下限 64KB/s；pacer 以该速率发送又使交付率≈paceRate，形成自锁。
+- v146 的 “lane rate across stalls” 修复只跳过了 `rx==rateAcked` 的零交付区间，没有排除 app-limited（小流量）样本，也没让 paceRing 样本随时间过期。
+- 待修方向（需方案评审）：paceRing 按时间窗老化；只在发送端饱和（tx 速率接近 paceRate）时采样；增加向上探测/解锁机制。
+- 另：pacer 恢复后从 QG 下载 GitHub 仍只有 ~87KB/s，此时瓶颈在下一段 **qgw→ylaig 的 TCP P2P 链路**（容量评估 ~130KB/s，链路 loss ~1%），与本次 UDP 腿问题分开处理。
+
 ## 更新日志
 
 - 2026-12-17：定位 qgw UDP 腿并发停摆；切换为 TCP 承载并完成 A/B 验证；记录残留 h2 小响应停顿。
 - 2026-12-17（下午）：全网拉平 v146 后复测。报表站慢定位为办公出口上行 ~1.4MB/s（不经 qgw，非 UDP 腿）；重开 qgw UDP 后复现 UDP 腿吞吐仅 ~90–150KB/s（GitHub 下载 70–110KB/s，ylaig 本机 17MB/s）。
+- 2026-12-17（晚）：定位 QG→ylaig 走 qgw 的选路原因（domain route owner=ylaig；qgw 路径成本 57 < 经 ylaio 113）；定位 UDP 腿慢根因为 leg pacer 被空闲小流量样本污染自锁（关闭 pacing 1MB 传输 78KB/s → 1.1~1.9MB/s）；记录待修的 paceRing/采样缺陷与 qgw→ylaig 链路瓶颈。

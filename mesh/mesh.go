@@ -4751,6 +4751,14 @@ type dijkstraResult struct {
 
 // dijkstra computes shortest paths from source to all other nodes.
 // Returns a map: nodeID -> dijkstraResult.
+//
+// Path selection considers both latency cost and bandwidth capacity:
+//   - Each hop's effective cost = raw cost × (maxCapacity / hopCapacity).
+//     A hop with higher bandwidth gets a lower effective cost, so Dijkstra
+//     prefers paths with higher bandwidth even when raw latency is higher.
+//   - Unknown capacity (0) is treated as maxCapacity (no penalty), so new
+//     links are not discriminated against until they have measurements.
+//   - When capacities are similar, latency dominates as before.
 func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 	type nodeInfo struct {
 		cost    float64
@@ -4759,6 +4767,18 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 		pathMTU uint16   // min declared leg MTU along path (0 = unconstrained)
 		pathCap uint64   // min measured edge capacity along path (0 = unknown)
 		visited bool
+	}
+
+	// Find the maximum capacity across all edges for normalization.
+	var maxCap uint64
+	for _, neighbors := range graph.Edges {
+		for _, links := range neighbors {
+			for _, link := range links {
+				if link.CapacityBps > maxCap {
+					maxCap = link.CapacityBps
+				}
+			}
+		}
 	}
 
 	nodes := make(map[string]*nodeInfo)
@@ -4801,7 +4821,6 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 						bestLink = link
 					}
 				}
-				newCost := nodes[minNode].cost + bestCost + hopPenaltyMs
 
 				// Determine next hop and LinkNIC
 				var nextHop string
@@ -4819,6 +4838,19 @@ func dijkstra(graph *TopologyGraph, source string) map[string]dijkstraResult {
 					pathMTU = minPathMTU(nodes[minNode].pathMTU, bestLink.LegMTU)
 					pathCap = minCapacity(nodes[minNode].pathCap, bestLink.CapacityBps)
 				}
+
+				// Effective cost for this hop: raw cost weighted by inverse bandwidth.
+				// Use the hop's own capacity, not the path's minimum capacity.
+				// Unknown capacity (0) uses maxCap so new links aren't penalized.
+				hopCap := bestLink.CapacityBps
+				if hopCap == 0 {
+					hopCap = maxCap
+				}
+				hopEffCost := bestCost
+				if hopCap > 0 && maxCap > 0 {
+					hopEffCost = bestCost * float64(maxCap) / float64(hopCap)
+				}
+				newCost := nodes[minNode].cost + hopEffCost + hopPenaltyMs
 
 				// Update if better cost, or same cost with lexicographically smaller nextHop (deterministic tie-breaking)
 				if newCost < nodes[toNode].cost || (newCost == nodes[toNode].cost && nextHop < nodes[toNode].nextHop) {

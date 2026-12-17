@@ -215,13 +215,3 @@ A/B：临时关闭 qgw `POST /api/p2p/pacing {"enabled":false}` 后同命令立�
 **影响**：仅 `p2p/lane_flow.go` 的 legFlow 速率/pace 目标计算与单测；不改报文格式、路由、E2E、TUN 转发。
 
 **验证**：单测覆盖「空闲小样本不污染」「跨空闲不计样本」「真实降速 2s 内收敛」「低值锁定可被 probe 解锁」；现网 qg↔qgw A/B 与 github 下载复测。
-
-## v6（2026-12-17 晚）：Dijkstra 带宽感知选路
-
-**背景**：现网 qg→ylaig 的 Dijkstra 选路只看延迟 cost（qgw 42 < ylaio 97），不看带宽（qgw 56KB/s vs ylaio 1417KB/s），导致低带宽的 trojan 直连被选中，高带宽的 P2P 中继被绕过。
-
-**决策**：在 Dijkstra 的代价计算中引入带宽权重。路径的有效代价 = 延迟代价 × (最高带宽 / 当前路径带宽)。带宽未知（0）的路径按最高带宽处理（不惩罚），避免新链路被歧视。
-
-**影响**：只改 `mesh/mesh.go` 的 `dijkstra` 函数；不改报文格式、路由表结构、E2E、TUN 转发。
-
-**验证**：单测覆盖「高带宽路径优先」「未知带宽不惩罚」「延迟主导（带宽相近时）」；现网 qg→ylaig 选路应从 qgw 切换到 ylaio。

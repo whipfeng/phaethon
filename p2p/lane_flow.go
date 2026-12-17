@@ -25,19 +25,38 @@ const (
 	laneRTTSampleGap = 10 * time.Millisecond
 	laneRTTRingCap   = 256
 	laneRateWindow   = 200 * time.Millisecond
-	// lanePaceRateSamples sizes the windowed max the leg pacer consumes:
-	// 10 × 200ms ≈ 2s. A max filter keeps a pacer from ratcheting itself down
-	// (its own output would otherwise become the next "measurement") while
-	// still draining after a real capacity drop.
+	// lanePaceRateSamples sizes the delivery-rate sample ring the leg pacer
+	// consumes. Samples carry timestamps and expire after lanePaceSampleTTL so
+	// idle periods (which produce no samples) cannot keep stale peaks alive and
+	// a handful of tiny samples cannot replace the window's max.
 	lanePaceRateSamples = 10
-	laneMinRTTBucket    = time.Minute
-	laneMinRTTBuckets   = 10
-	laneDiagInterval    = 5 * time.Second
-	laneDiagInflight    = 64 << 10
-	laneDiagRTT         = 500 * time.Millisecond
-	laneAckEntrySize    = 12
-	laneAckMaxEntries   = 64
-	laneIDPrimary       = uint32(0)
+	lanePaceSampleTTL   = 2 * time.Second
+	// laneRateMaxGap: an ack interval longer than this spans an idle/ACK gap;
+	// the baseline is restarted instead of dividing a small rx delta by a dt
+	// that includes the idle time.
+	laneRateMaxGap = 500 * time.Millisecond
+	// laneRateSatRatio / laneRateMinOffer gate capacity samples on sender
+	// saturation (BBR's !app_limited): saturated sending pushes ≈ the pace
+	// rate, while tiny keepalive/API traffic must not enter the rate window.
+	laneRateSatRatio = 0.5
+	laneRateMinOffer = 64 << 10
+	// Upward probe (simplified BBR probe_bw): when delivery keeps up with the
+	// paced rate, run a short +25% probe so a rate dragged low by a transient
+	// dip can recover instead of pacing itself into a permanent plateau. The
+	// probe period backs off when a probe reveals no extra capacity.
+	lanePaceProbeInterval    = 500 * time.Millisecond
+	lanePaceProbeMaxInterval = 4 * time.Second
+	lanePaceProbeDur         = laneRateWindow
+	lanePaceProbeGain        = 1.25
+	lanePaceMatchRatio       = 0.85
+	laneMinRTTBucket         = time.Minute
+	laneMinRTTBuckets        = 10
+	laneDiagInterval         = 5 * time.Second
+	laneDiagInflight         = 64 << 10
+	laneDiagRTT              = 500 * time.Millisecond
+	laneAckEntrySize         = 12
+	laneAckMaxEntries        = 64
+	laneIDPrimary            = uint32(0)
 	// laneIDUDPLeg reserves one ack entry for the UDP leg itself. The leg
 	// bypasses stripe lane splitting (data writes go straight to writeLeg), so
 	// its delivery rate needs its own accounting. Peers that do not know the ID
@@ -64,6 +83,14 @@ type laneTxSample struct {
 	tx uint64
 }
 
+// paceSample is one delivered-rate measurement with the wall time it was taken
+// at, so the windowed max can expire stale peaks by time instead of by
+// "10 more samples" (an idle link emits none).
+type paceSample struct {
+	at   time.Time
+	rate float64
+}
+
 type laneFlow struct {
 	tx       atomic.Uint64 // payload bytes written on this lane
 	txFrames atomic.Uint64 // frames written on this lane (capacity offer gate)
@@ -81,10 +108,16 @@ type laneFlow struct {
 	minBucketAt time.Time
 	rate        float64 // bytes/s delivered (max-biased EMA)
 	rateAcked   uint64
+	rateTx      uint64 // tx counter at the start of the current rate window
 	rateAt      time.Time
-	paceRing    [lanePaceRateSamples]float64
+	paceRing    [lanePaceRateSamples]paceSample
 	paceHead    int
 	paceN       int
+	paceTarget  float64 // last windowed-max pacing rate (without probe gain)
+	probeAt     time.Time
+	probeUntil  time.Time
+	probeMax    float64       // windowed max observed when the last probe started
+	probeEvery  time.Duration // current probe period (backs off on dry probes)
 	lastAckAt   time.Time
 	rxReported  uint64 // receiver side: last rx sent in an ack
 
@@ -137,8 +170,9 @@ func (f *laneFlow) ackedCount() uint64 {
 func (f *laneFlow) onAck(rx uint64, now time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if tx := f.tx.Load(); rx > tx {
-		rx = tx
+	txNow := f.tx.Load()
+	if rx > txNow {
+		rx = txNow
 	}
 	if rx < f.acked {
 		return
@@ -165,43 +199,114 @@ func (f *laneFlow) onAck(rx uint64, now time.Time) {
 		f.foldMinRTTLocked(rtt, now)
 	}
 	if f.rateAt.IsZero() {
-		f.rateAt, f.rateAcked = now, rx
+		f.rateAt, f.rateAcked, f.rateTx = now, rx, txNow
 	} else if dt := now.Sub(f.rateAt); dt >= laneRateWindow {
-		// Only intervals that actually delivered bytes are capacity samples.
-		// rx == rateAcked means the lane was app-limited (no data in flight) or
-		// ACK-stalled (data in flight but the peer's delivery did not advance).
-		// Folding that zero into the EMA/pace ring lets a stall walk the leg
-		// pacer down to a few KB/s and keeps it there long after delivery
-		// resumes; keep the last real delivery rate instead.
-		if rx > f.rateAcked {
-			s := float64(rx-f.rateAcked) / dt.Seconds()
-			if s >= f.rate {
-				f.rate = s
-			} else {
-				f.rate += 0.25 * (s - f.rate)
-			}
-			f.paceRing[f.paceHead] = s
-			f.paceHead = (f.paceHead + 1) % lanePaceRateSamples
-			if f.paceN < lanePaceRateSamples {
-				f.paceN++
+		// A capacity sample must come from a window where the sender was
+		// actually offering data at a meaningful rate (BBR's !app_limited).
+		// Small keepalive/API exchanges produce non-zero but tiny delivery
+		// rates; folding those into the pace window walks the leg pacer down to
+		// its floor and locks it there. An ack interval longer than
+		// laneRateMaxGap spans idle time, and a counter regression means the
+		// flow was rebuilt — both only restart the baseline.
+		sample := false
+		if now.Sub(f.rateAt) <= laneRateMaxGap && txNow >= f.rateTx && rx >= f.rateAcked {
+			txDelta := txNow - f.rateTx
+			rxDelta := rx - f.rateAcked
+			sample = rxDelta > 0 && f.saturatedLocked(txDelta, dt, now)
+			if sample {
+				s := float64(rxDelta) / dt.Seconds()
+				if s >= f.rate {
+					f.rate = s
+				} else {
+					f.rate += 0.25 * (s - f.rate)
+				}
+				f.paceRing[f.paceHead] = paceSample{at: now, rate: s}
+				f.paceHead = (f.paceHead + 1) % lanePaceRateSamples
+				if f.paceN < lanePaceRateSamples {
+					f.paceN++
+				}
+				f.updatePaceTargetLocked(s, now)
 			}
 		}
-		f.rateAt, f.rateAcked = now, rx
+		f.rateAt, f.rateAcked, f.rateTx = now, rx, txNow
 	}
 }
 
-// paceRateLocked is the windowed max of delivery-rate samples. It is the rate
-// fed to the async leg pacer: pacing at a max filter is stable (delivering at
-// the estimate reproduces the estimate) where pacing at a decaying EMA would
-// walk itself down.
-func (f *laneFlow) paceRateLocked() float64 {
+// saturatedLocked reports whether the sender offered enough data during the
+// rate window for rxDelta/dt to be a capacity sample rather than an
+// application-limited trickle. With no estimate yet, an absolute per-window
+// offer floor is used so the pacer stays parked until real bulk traffic shows.
+func (f *laneFlow) saturatedLocked(txDelta uint64, dt time.Duration, now time.Time) bool {
+	cur := f.paceRateLocked(now)
+	if cur <= 0 {
+		return txDelta >= laneRateMinOffer
+	}
+	return float64(txDelta) >= cur*laneRateSatRatio*dt.Seconds()
+}
+
+// updatePaceTargetLocked folds one valid saturated sample into the pacing
+// target. The target follows the windowed max of recent samples (stale peaks
+// expire through the sample TTL). When delivery keeps up with the paced rate
+// the pacer itself may be the limiter, so a short +25% probe is scheduled to
+// look for more capacity; a dry probe backs the probe period off while a
+// successful probe keeps probing at the base interval.
+func (f *laneFlow) updatePaceTargetLocked(s float64, now time.Time) {
+	m := f.windowedMaxLocked(now)
+	if m <= 0 {
+		return
+	}
+	f.paceTarget = m
+	if s < m*lanePaceMatchRatio {
+		return // delivery below the paced estimate: path-limited, don't probe
+	}
+	if f.probeEvery <= 0 {
+		f.probeEvery = lanePaceProbeInterval
+	}
+	if !f.probeAt.IsZero() && now.Sub(f.probeAt) < f.probeEvery {
+		return
+	}
+	if !f.probeAt.IsZero() {
+		if m > f.probeMax {
+			f.probeEvery = lanePaceProbeInterval
+		} else if f.probeEvery < lanePaceProbeMaxInterval {
+			f.probeEvery *= 2
+			if f.probeEvery > lanePaceProbeMaxInterval {
+				f.probeEvery = lanePaceProbeMaxInterval
+			}
+		}
+	}
+	f.probeAt = now
+	f.probeUntil = now.Add(lanePaceProbeDur)
+	f.probeMax = m
+}
+
+// windowedMaxLocked is the max delivery-rate sample within the sample TTL.
+func (f *laneFlow) windowedMaxLocked(now time.Time) float64 {
+	cutoff := now.Add(-lanePaceSampleTTL)
 	m := 0.0
 	for i := 0; i < f.paceN; i++ {
-		if v := f.paceRing[i]; v > m {
-			m = v
+		p := f.paceRing[i]
+		if p.at.Before(cutoff) {
+			continue
+		}
+		if p.rate > m {
+			m = p.rate
 		}
 	}
 	return m
+}
+
+// paceRateLocked returns the rate fed to the async leg pacer: the windowed-max
+// delivery estimate, with a short +25% probe gain while a probe is active.
+// It is 0 while no valid sample has been seen (pacer parked).
+func (f *laneFlow) paceRateLocked(now time.Time) float64 {
+	if f.paceTarget <= 0 {
+		return 0
+	}
+	if now.Before(f.probeUntil) {
+		return f.paceTarget * lanePaceProbeGain
+	}
+	return f.paceTarget
 }
 
 // foldMinRTTLocked keeps per-minute RTT minima over the last 10 minutes
@@ -393,7 +498,7 @@ func (f *laneFlow) snapshot() laneFlowSnapshot {
 	defer f.mu.Unlock()
 	s := laneFlowSnapshot{
 		tx: int64(tx), gated: f.gated, srtt: f.srtt, lastRTT: f.lastRTT,
-		minRTT: f.minRTTLocked(), rate: f.rate, paceRate: f.paceRateLocked(),
+		minRTT: f.minRTTLocked(), rate: f.rate, paceRate: f.paceRateLocked(time.Now()),
 	}
 	if f.gated {
 		s.inflight = int64(tx - f.acked)

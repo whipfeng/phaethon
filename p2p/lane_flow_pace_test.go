@@ -11,35 +11,37 @@ func TestLaneFlowPaceRateWindowedMax(t *testing.T) {
 	f := &laneFlow{}
 	base := time.Unix(1700000000, 0)
 	at := base
-	tx := uint64(0)
+	tx, rx := uint64(0), uint64(0)
 
-	f.onAck(tx, at) // seeds the rate window
-	sample := func(bytes uint64) {
+	f.onAck(rx, at) // seeds the rate window
+	sample := func(sent, delivered uint64) {
 		at = at.Add(laneRateWindow)
-		tx += bytes
+		tx += sent
+		rx += delivered
 		f.tx.Store(tx)
-		f.onAck(tx, at)
+		f.onAck(rx, at)
 	}
 
 	const fast, slow = uint64(800 << 10), uint64(200 << 10) // 4MB/s, 1MB/s
 	for i := 0; i < 3; i++ {
-		sample(fast)
+		sample(fast, fast)
 	}
 	if got := f.snapshot().paceRate; got != float64(fast)*5 {
 		t.Fatalf("paceRate after fast samples = %v, want %v", got, float64(fast)*5)
 	}
 
 	// A few slow samples stay masked by the fast ones still in the window.
+	// Sending stays saturated (offered fast), only delivery dropped.
 	for i := 0; i < 5; i++ {
-		sample(slow)
+		sample(fast, slow)
 	}
 	if got := f.snapshot().paceRate; got != float64(fast)*5 {
 		t.Fatalf("paceRate dropped before the window aged out: %v", got)
 	}
 
-	// After a full window of slow samples only the slow rate remains.
+	// After the fast samples expire (TTL), only the slow rate remains.
 	for i := 0; i < lanePaceRateSamples; i++ {
-		sample(slow)
+		sample(fast, slow)
 	}
 	if got := f.snapshot().paceRate; got != float64(slow)*5 {
 		t.Fatalf("paceRate = %v after window drained, want %v", got, float64(slow)*5)
@@ -135,6 +137,7 @@ func TestLaneFlowRateIgnoresZeroDeliveryIntervals(t *testing.T) {
 	f.tx.Store(4 << 20)
 	f.onAck(0, at) // seed
 	at = at.Add(laneRateWindow)
+	f.tx.Add(1 << 20)
 	f.onAck(1<<20, at) // 1MiB / 200ms = 4MiB/s
 	want := float64(1<<20) * 5
 	if got := f.snapshot().paceRate; got != want {
@@ -153,9 +156,9 @@ func TestLaneFlowRateIgnoresZeroDeliveryIntervals(t *testing.T) {
 		t.Fatalf("rate collapsed on zero-delivery intervals: %v, want ~%v", got, want)
 	}
 
-	// Delivery resumes at 1MiB/s: a positive sample is folded again.
+	// Delivery resumes: a saturated positive sample is folded again.
 	at = at.Add(laneRateWindow)
-	f.tx.Store(2 << 20)
+	f.tx.Add(1 << 20)
 	f.onAck(1<<20+(200<<10), at)
 	if got := f.snapshot().rate; got <= 0 || got > want {
 		t.Fatalf("rate after resume = %v, want a positive value <= %v", got, want)

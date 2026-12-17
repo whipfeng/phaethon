@@ -33,70 +33,38 @@ func (p *ipipTunnelProtocol) Number() tcpip.TransportProtocolNumber {
 	return IPIPProtocolNumber
 }
 
-// ShouldDecapsulate checks if this IPIP packet should be decapsulated.
-// Returns true if the outer destination matches our local EIP.
-func (p *ipipTunnelProtocol) ShouldDecapsulate(pkt *stack.PacketBuffer) bool {
-	util.LogModuleInfo("ipip", "[IPIP-TUNNEL] ShouldDecapsulate called: localEIP=%s (len=%d)", p.localEIP, p.localEIP.Len())
-	
-	if p.localEIP.Len() == 0 {
-		util.LogModuleWarn("ipip", "[IPIP-TUNNEL] ShouldDecapsulate: localEIP is empty")
-		return false
-	}
-
-	// Get the outer IP header
-	if pkt.NetworkProtocolNumber != header.IPv4ProtocolNumber {
-		util.LogModuleWarn("ipip", "[IPIP-TUNNEL] ShouldDecapsulate: not IPv4 (proto=%d)", pkt.NetworkProtocolNumber)
-		return false
+// Decapsulate owns IPIP packets whose outer destination is the local EIP.
+// Once claimed, an empty/malformed inner packet or a policy drop is consumed
+// (silent drop): falling through would treat protocol 4 as an unknown L4
+// protocol and emit ICMP protocol-unreachable for every dropped packet.
+func (p *ipipTunnelProtocol) Decapsulate(pkt *stack.PacketBuffer) (*stack.PacketBuffer, stack.TunnelResult) {
+	if p == nil || p.localEIP.Len() == 0 || pkt.NetworkProtocolNumber != header.IPv4ProtocolNumber {
+		return nil, stack.TunnelResultUnhandled
 	}
 
 	outerIP := header.IPv4(pkt.NetworkHeader().Slice())
-	end := len(outerIP)
-	if end > 20 {
-		end = 20
+	if len(outerIP) < header.IPv4MinimumSize {
+		return nil, stack.TunnelResultUnhandled
 	}
-	util.LogModuleDebug("ipip", "[IPIP-TUNNEL] ShouldDecapsulate: outerIP len=%d data=%x", len(outerIP), outerIP[:end])
-	
-	// Skip IsValid() check - gVisor already validated the packet
-	// We just need to check the destination address
-	if len(outerIP) < 20 {
-		util.LogModuleWarn("ipip", "[IPIP-TUNNEL] ShouldDecapsulate: outer IP header too short (len=%d)", len(outerIP))
-		return false
-	}
-
-	// Check if outer destination matches our local EIP
 	dstAddr := outerIP.DestinationAddress()
-	shouldDecap := p.localEIP == dstAddr
-
-	util.LogModuleDebug("ipip", "[IPIP-TUNNEL] ShouldDecapsulate: outer dst=%s local EIP=%s match=%v", dstAddr, p.localEIP, shouldDecap)
-
-	return shouldDecap
-}
-
-// Decapsulate decapsulates the IPIP packet and returns the inner packet.
-func (p *ipipTunnelProtocol) Decapsulate(pkt *stack.PacketBuffer) *stack.PacketBuffer {
-	outerIP := header.IPv4(pkt.NetworkHeader().Slice())
-	
-	// Skip IsValid() check - gVisor already validated the packet
-	if len(outerIP) < 20 {
-		util.LogModuleWarn("ipip", "[IPIP-TUNNEL] Decapsulate: outer IP header too short (len=%d)", len(outerIP))
-		return nil
+	if p.localEIP != dstAddr {
+		return nil, stack.TunnelResultUnhandled
 	}
 
-	// Get inner packet from Data (everything after outer IP header)
+	// Claimed from here on: any failure below drops the packet without an
+	// ICMP error.
 	innerBuffer := pkt.Data().ToBuffer()
 	defer innerBuffer.Release()
-	
 	innerData := innerBuffer.Flatten()
 	if len(innerData) == 0 {
-		util.LogModuleWarn("ipip", "[IPIP-TUNNEL] Decapsulate: empty inner packet")
-		return nil
+		util.LogModuleDebug("ipip", "[IPIP-TUNNEL] Decapsulate: empty inner packet")
+		return nil, stack.TunnelResultConsumed
 	}
 
-	// Parse inner IP header to validate
 	innerIP := header.IPv4(innerData)
-	if len(innerIP) < 20 {
-		util.LogModuleWarn("ipip", "[IPIP-TUNNEL] Decapsulate: inner IP header too short (len=%d)", len(innerIP))
-		return nil
+	if len(innerIP) < header.IPv4MinimumSize {
+		util.LogModuleDebug("ipip", "[IPIP-TUNNEL] Decapsulate: inner IP header too short (len=%d)", len(innerIP))
+		return nil, stack.TunnelResultConsumed
 	}
 
 	util.LogModuleDebug("ipip", "[IPIP-TUNNEL] Decapsulating: outer=%s->%s inner=%s->%s proto=%d len=%d",
@@ -104,21 +72,19 @@ func (p *ipipTunnelProtocol) Decapsulate(pkt *stack.PacketBuffer) *stack.PacketB
 		innerIP.SourceAddress(), innerIP.DestinationAddress(),
 		innerIP.TransportProtocol(), len(innerData))
 
-	if !p.policy.Allow(innerData) {
+	if p.policy != nil && !p.policy.Allow(innerData) {
 		util.LogModuleInfo("ipip", "[IPIP-TUNNEL] legacy plaintext dropped (E2E required) from %s", outerIP.SourceAddress())
-		return nil
+		return nil, stack.TunnelResultConsumed
 	}
 
-	// Create a new packet buffer for the inner packet
-	// The inner packet is a complete IP packet (IP header + transport header + data)
-	// It should go through the full HandlePacket flow, just like a normal packet
+	// The inner packet is a complete IP packet (IP header + transport header +
+	// data); it goes through the full HandlePacket flow like a normal packet.
 	innerPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload:           buffer.MakeWithData(innerData),
 		IsForwardedPacket: false,
 	})
 	innerPkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
-
+	innerPkt.NICID = pkt.NICID
 	util.LogModuleDebug("ipip", "[IPIP-TUNNEL] Decapsulate: innerData len=%d (complete IP packet, no link header)", len(innerData))
-
-	return innerPkt
+	return innerPkt, stack.TunnelResultDelivered
 }

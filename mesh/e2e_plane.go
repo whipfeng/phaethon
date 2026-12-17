@@ -490,7 +490,9 @@ func (m *MeshManager) keepalivePeers() {
 		if sess == nil {
 			continue
 		}
-		sealed, err := sess.Seal(0, []byte{0})
+		// Empty plaintext: a keepalive is not a data packet. The receiver
+		// consumes it in the tunnel disposition path (no inner IP, no ICMP).
+		sealed, err := sess.Seal(0, nil)
 		if err != nil {
 			continue
 		}

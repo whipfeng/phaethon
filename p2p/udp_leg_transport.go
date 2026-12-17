@@ -760,10 +760,17 @@ func (t *udpLegTransport) SetStateNotify(fn func()) {
 	t.stateNotify = fn
 }
 
+// legSilenceTimeout is how long an actively-sending UDP leg may go without any
+// inbound datagram before it is treated as a one-way black hole. One second is
+// still far above a healthy LAN RTT and short enough that inner TCP does not
+// burn a full RTO backoff cycle on a dead leg.
+const legSilenceTimeout = 1 * time.Second
+
 // checkLegSilence warns when the leg is actively sending but has received no
-// datagram for 5s. That is a one-way black hole (NAT/port change or broken
-// return path), not congestion; log it once per episode and re-arm when
-// inbound resumes.
+// datagram for legSilenceTimeout. That is a one-way black hole (NAT/port change
+// or broken return path), not congestion; log it once per episode and re-arm
+// when inbound resumes. Data falls back to TCP immediately and the leg is
+// re-dialed on a short backoff (udpLegFSM.ForceFallback).
 func (t *udpLegTransport) checkLegSilence(now time.Time) {
 	lastOut := atomic.LoadInt64(&t.lastOutNano)
 	if lastOut == 0 || now.Sub(time.Unix(0, lastOut)) > 3*time.Second {
@@ -780,12 +787,10 @@ func (t *udpLegTransport) checkLegSilence(now time.Time) {
 		return
 	}
 	inAge := now.Sub(time.Unix(0, ref))
-	if inAge > 5*time.Second {
+	if inAge > legSilenceTimeout {
 		if atomic.CompareAndSwapInt32(&t.silentWarned, 0, 1) {
 			util.LogModuleError("p2p", "[UDP-LEG] outbound active but no inbound for %v (out=%d in=%d drops=%d) - one-way leg black hole?",
 				inAge.Round(time.Millisecond), atomic.LoadUint64(&t.legOut), atomic.LoadUint64(&t.legIn), atomic.LoadUint64(&t.legDrops))
-			// Act earlier than the 10s K reflux timeout: inner TCP RTO
-			// backoff can already reset connections after ~10s of ACK loss.
 			t.fsmMu.Lock()
 			acts := t.fsm.ForceFallback(now)
 			t.fsmMu.Unlock()
@@ -793,7 +798,7 @@ func (t *udpLegTransport) checkLegSilence(now time.Time) {
 		}
 		return
 	}
-	if inAge < 2*time.Second {
+	if inAge < legSilenceTimeout/2 {
 		atomic.StoreInt32(&t.silentWarned, 0)
 	}
 }

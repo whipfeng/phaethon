@@ -71,13 +71,15 @@ const (
 )
 
 type udpLegTimings struct {
-	refluxTimeout time.Duration // K：激活/待激活态无 UDP 入流判死（单向不通/中途静默死亡）
-	backoff       time.Duration // R：撤回后的重试间隔
+	refluxTimeout    time.Duration // K：激活/待激活态无 UDP 入流判死（单向不通/中途静默死亡）
+	backoff          time.Duration // R：撤回后的重试间隔
+	blackHoleBackoff time.Duration // 数据面黑洞的首次快速重试间隔（指数递增，上限 backoff）
 }
 
 var defaultUDPLegTimings = udpLegTimings{
-	refluxTimeout: 10 * time.Second,
-	backoff:       60 * time.Second,
+	refluxTimeout:    10 * time.Second,
+	backoff:          60 * time.Second,
+	blackHoleBackoff: 2 * time.Second,
 }
 
 type udpLegFSM struct {
@@ -97,6 +99,7 @@ type udpLegFSM struct {
 	peerAddr       net.Addr // 被动端记住的对端返回地址（双重条件之②）
 	refluxDeadline time.Time
 	backoffUntil   time.Time
+	bhRetries      int // consecutive data-path black-hole fallbacks (fast backoff)
 }
 
 func newUDPLegFSM(active bool, enabled bool, timings udpLegTimings) *udpLegFSM {
@@ -105,6 +108,9 @@ func newUDPLegFSM(active bool, enabled bool, timings udpLegTimings) *udpLegFSM {
 	}
 	if timings.backoff <= 0 {
 		timings.backoff = defaultUDPLegTimings.backoff
+	}
+	if timings.blackHoleBackoff <= 0 {
+		timings.blackHoleBackoff = defaultUDPLegTimings.blackHoleBackoff
 	}
 	return &udpLegFSM{active: active, enabled: enabled, timings: timings, phase: udpLegNone}
 }
@@ -280,6 +286,7 @@ func (f *udpLegFSM) OnUDPInbound(now time.Time, addr net.Addr) []udpLegAction {
 	f.peerAddr = addr
 	f.phase = udpLegActive
 	f.refluxDeadline = now.Add(f.timings.refluxTimeout)
+	f.bhRetries = 0
 	return nil
 }
 
@@ -339,14 +346,29 @@ func (f *udpLegFSM) withdraw() []udpLegAction {
 
 // fallback: 单向不通/中途静默死亡 → 撤回 + 退避 R 秒。
 func (f *udpLegFSM) fallback(now time.Time) []udpLegAction {
+	return f.fallbackWith(now, f.timings.backoff)
+}
+
+func (f *udpLegFSM) fallbackWith(now time.Time, d time.Duration) []udpLegAction {
 	acts := f.withdraw()
 	f.phase = udpLegBackoff
-	f.backoffUntil = now.Add(f.timings.backoff)
+	f.backoffUntil = now.Add(d)
 	return acts
 }
 
 // ForceFallback lets the transport react to a detected data-path black hole
-// (outbound active, inbound silent) before the regular K reflux timeout.
+// (outbound active, inbound silent). Data is withdrawn to TCP immediately and
+// the UDP leg is re-dialed after a short, exponentially growing backoff instead
+// of the full 60s negotiation backoff: a transient one-way stall should not
+// cost a minute of UDP capacity.
 func (f *udpLegFSM) ForceFallback(now time.Time) []udpLegAction {
-	return f.fallback(now)
+	f.bhRetries++
+	d := f.timings.blackHoleBackoff
+	for i := 1; i < f.bhRetries && d < f.timings.backoff; i++ {
+		d *= 2
+	}
+	if d > f.timings.backoff {
+		d = f.timings.backoff
+	}
+	return f.fallbackWith(now, d)
 }

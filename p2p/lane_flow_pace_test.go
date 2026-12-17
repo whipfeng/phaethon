@@ -122,3 +122,42 @@ func TestUDPLegMeterHooks(t *testing.T) {
 	empty.SetLegMeter(nil, nil)
 	empty.meterTx(1) // must not panic
 }
+
+// Zero-delivery intervals (app-limited or ACK-stalled) must not enter the
+// delivery-rate window: doing so walks the leg pacer down to a few KB/s and it
+// stays there after delivery resumes. Only intervals with rx advancement are
+// capacity samples.
+func TestLaneFlowRateIgnoresZeroDeliveryIntervals(t *testing.T) {
+	f := &laneFlow{}
+	base := time.Unix(1700003000, 0)
+	at := base
+
+	f.tx.Store(4 << 20)
+	f.onAck(0, at) // seed
+	at = at.Add(laneRateWindow)
+	f.onAck(1<<20, at) // 1MiB / 200ms = 4MiB/s
+	want := float64(1<<20) * 5
+	if got := f.snapshot().paceRate; got != want {
+		t.Fatalf("paceRate = %v, want %v", got, want)
+	}
+
+	// ACKs keep arriving but the peer's delivery does not advance for 3s.
+	for i := 0; i < 15; i++ {
+		at = at.Add(laneRateWindow)
+		f.onAck(1<<20, at)
+	}
+	if got := f.snapshot().paceRate; got != want {
+		t.Fatalf("paceRate collapsed on zero-delivery intervals: %v -> %v", want, got)
+	}
+	if got := f.snapshot().rate; got < want/2 {
+		t.Fatalf("rate collapsed on zero-delivery intervals: %v, want ~%v", got, want)
+	}
+
+	// Delivery resumes at 1MiB/s: a positive sample is folded again.
+	at = at.Add(laneRateWindow)
+	f.tx.Store(2 << 20)
+	f.onAck(1<<20+(200<<10), at)
+	if got := f.snapshot().rate; got <= 0 || got > want {
+		t.Fatalf("rate after resume = %v, want a positive value <= %v", got, want)
+	}
+}

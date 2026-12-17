@@ -327,3 +327,46 @@ func TestUDPLegActionSequence(t *testing.T) {
 		t.Fatalf("actions = %v, want %v", acts, want)
 	}
 }
+
+// A data-path black hole withdraws to TCP and re-dials after a short backoff
+// (2s, then 4s) instead of the 60s negotiation backoff.
+func TestUDPLegForceFallbackFastBackoff(t *testing.T) {
+	f := newUDPLegFSM(true, true, udpLegTimings{})
+	t0 := udpLegTestBase
+
+	f.Tick(t0)
+	f.OnChannelResult(t0, true)
+	f.OnGossip(t0, true, 40005)
+	f.OnDataSent(t0)
+	f.OnUDPInbound(t0, udpLegAddr())
+	if f.Phase() != udpLegActive {
+		t.Fatalf("setup: phase = %v, want active", f.Phase())
+	}
+
+	acts := f.ForceFallback(t0.Add(time.Second))
+	if !hasAction(acts, legActStopAdvertise) || !hasAction(acts, legActCloseChannel) {
+		t.Fatalf("force fallback actions = %v, want stop-advertise + close-channel", acts)
+	}
+	if f.Phase() != udpLegBackoff || f.RouteDataViaUDP() {
+		t.Fatalf("after force fallback: phase=%v routeUDP=%v, want backoff/false", f.Phase(), f.RouteDataViaUDP())
+	}
+	// First backoff is 2s.
+	if acts := f.Tick(t0.Add(2 * time.Second)); acts != nil || f.Phase() != udpLegBackoff {
+		t.Fatalf("1s after fallback: acts=%v phase=%v, want still backoff", acts, f.Phase())
+	}
+	if acts := f.Tick(t0.Add(3 * time.Second)); !hasAction(acts, legActStartAdvertise) {
+		t.Fatalf("2s after fallback: acts=%v, want re-advertise", acts)
+	}
+
+	// A second black hole before any inbound uses 4s.
+	f.OnChannelResult(t0.Add(3*time.Second), true)
+	f.OnGossip(t0.Add(3*time.Second), true, 40005)
+	f.OnDataSent(t0.Add(3 * time.Second))
+	f.ForceFallback(t0.Add(4 * time.Second))
+	if acts := f.Tick(t0.Add(7 * time.Second)); acts != nil {
+		t.Fatalf("3s after second fallback: acts=%v, want still backoff", acts)
+	}
+	if acts := f.Tick(t0.Add(8 * time.Second)); !hasAction(acts, legActStartAdvertise) {
+		t.Fatalf("4s after second fallback: acts=%v, want re-advertise", acts)
+	}
+}

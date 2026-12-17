@@ -167,16 +167,24 @@ func (f *laneFlow) onAck(rx uint64, now time.Time) {
 	if f.rateAt.IsZero() {
 		f.rateAt, f.rateAcked = now, rx
 	} else if dt := now.Sub(f.rateAt); dt >= laneRateWindow {
-		s := float64(rx-f.rateAcked) / dt.Seconds()
-		if s >= f.rate {
-			f.rate = s
-		} else {
-			f.rate += 0.25 * (s - f.rate)
-		}
-		f.paceRing[f.paceHead] = s
-		f.paceHead = (f.paceHead + 1) % lanePaceRateSamples
-		if f.paceN < lanePaceRateSamples {
-			f.paceN++
+		// Only intervals that actually delivered bytes are capacity samples.
+		// rx == rateAcked means the lane was app-limited (no data in flight) or
+		// ACK-stalled (data in flight but the peer's delivery did not advance).
+		// Folding that zero into the EMA/pace ring lets a stall walk the leg
+		// pacer down to a few KB/s and keeps it there long after delivery
+		// resumes; keep the last real delivery rate instead.
+		if rx > f.rateAcked {
+			s := float64(rx-f.rateAcked) / dt.Seconds()
+			if s >= f.rate {
+				f.rate = s
+			} else {
+				f.rate += 0.25 * (s - f.rate)
+			}
+			f.paceRing[f.paceHead] = s
+			f.paceHead = (f.paceHead + 1) % lanePaceRateSamples
+			if f.paceN < lanePaceRateSamples {
+				f.paceN++
+			}
 		}
 		f.rateAt, f.rateAcked = now, rx
 	}

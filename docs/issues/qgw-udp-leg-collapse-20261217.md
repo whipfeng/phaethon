@@ -115,5 +115,36 @@ HTTP/2 下仍有少量小响应体停顿（如 `queryUserMenus`、`getToken` 的
 
 - 2026-12-17：定位 qgw UDP 腿并发停摆；切换为 TCP 承载并完成 A/B 验证；记录残留 h2 小响应停顿。
 - 2026-12-17（下午）：全网拉平 v146 后复测。报表站慢定位为办公出口上行 ~1.4MB/s（不经 qgw，非 UDP 腿）；重开 qgw UDP 后复现 UDP 腿吞吐仅 ~90–150KB/s（GitHub 下载 70–110KB/s，ylaig 本机 17MB/s）。
+- 2026-12-17（深夜）：实测 ylaig 公网 EIP 出向≈1Mbps（入向 5MB/s），确认 GitHub 慢为出口带宽问题；v151 带宽加权 Dijkstra 实测无效且破坏 cost 语义，已精确回退（44acbce）。
 - 2026-12-17（晚）：实现并部署 UDP leg pacer 自锁修复（v0.8.7-149-g0468aa8，qg/qgw）：实测吞吐稳定在 ~0.9–1.5MB/s，静默/小流量后不再回落；qgw→ylaig 链路另案。
 - 2026-12-17（晚）：定位 QG→ylaig 走 qgw 的选路原因（domain route owner=ylaig；qgw 路径成本 57 < 经 ylaio 113）；定位 UDP 腿慢根因为 leg pacer 被空闲小流量样本污染自锁（关闭 pacing 1MB 传输 78KB/s → 1.1~1.9MB/s）；记录待修的 paceRing/采样缺陷与 qgw→ylaig 链路瓶颈。
+
+### D. ylaig 出向带宽实锤（2026-12-17 晚）
+
+GitHub 下载 ~100KB/s 的下一段瓶颈已定位到 ylaig 的公网出口：
+
+**多源到 ylaig / ylaio 的实测带宽（经各自节点的 mesh 路径，单位 KB/s，各 2 次）**
+
+| 源 | → ylaio | → ylaig |
+|---|---|---|
+| qgw | 1328 / 1221 | 114 / 106 |
+| vm | 1110 / 444 | 97 / 102 |
+| qg | 1170 / 1241 | 118 / 116 |
+| mb（本地） | 1372 | 109 |
+
+所有源到 ylaio 0.8~1.3MB/s，到 ylaig 一律 ~100~118KB/s，与下一跳选择无关。
+
+**绕过 mesh 直连 ylaig 公网 EIP（mTLS admin，同端口）**
+
+| 方向 | 测试 | 实测 |
+|---|---|---|
+| 入向 | 上传 10.3MB 包 | **5.0 MB/s** |
+| 入向 | ylaig 本机拉 GitHub | 1~17 MB/s |
+| 出向 | EIP 直接下载 10.3MB 包 | **128 KB/s（81s）** |
+| 出向 | 经 mesh 下载同一包 | **109 KB/s（94.6s）** |
+
+结论：**ylaig 公网 EIP 是非对称限速，出向约 1Mbps**。此前“60 秒下完 62MB”是 ylaig 从 GitHub 的**入向**；从 ylaig **取包**（出向）实测只有 ~128KB/s。这解释了 GitHub 下载慢，与 mesh 选路、UDP pacer 均无关。
+
+另：容量测量能力已验证可用（持续 20MB 传输后 ylaio 侧测到 ~2.48MB/s，约 30s 内经 gossip v4 合并到 qg 侧 ~2.5MB/s）；但容量进 Dijkstra 的试验（v151）实测对 ylaig 无效且破坏 `cost` 语义，已精确回退（`44acbce`），容量维持仅用于 owner 选择。
+
+**后续可选项（待定）**：升级 ylaig EIP 出向带宽；或把 github 等域名出口迁到出向更好的节点（ylaio 拉 GitHub 实测 1.1MB/s）。

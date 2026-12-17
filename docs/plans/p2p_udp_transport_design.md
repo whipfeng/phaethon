@@ -176,3 +176,22 @@ fallback 规则：
 3. 应用发大包且分片成功、业务正常 → 与 mesh 无关，不主动排查、不追查应用。
 
 `legOversize` 仅作诊断计数器（真出故障时判断是否为分片放大丢包），不监控、不告警。
+
+## v4（2026-12-17）：UDP 主力数据腿的稳定性修复（ADR）
+
+**背景**：UDP 腿是主力数据通道。现网复现（qg↔qgw 直连 UDP）：
+- 浏览器冷加载 DOMContentLoaded 18.5s / LCP 22.8s / load 104.8s；
+- qgw 侧 `[LANE-INFLIGHT] inflight=2KB cap=64KB rtt=666ms srtt=648ms minRTT=39ms rate=5.2KB/s`；
+- QG 侧历史上多次 `[UDP-LEG] outbound active but no inbound for ~5.9s`；
+- qgw 运行版本落后（v0.8.7-133），缺少最近的 lane/RACK/容量修复。
+
+**决策**：
+
+1. **lane 速率采样只接受"实际交付"区间**：`rx == rateAcked` 的区间视为 app-limited（无在途数据）或 ACK-stall（有在途但对端交付未前进），不再把 0 写入 `rate` EMA 与 `paceRate` 窗口；保留最近一次有效交付率。真实降速仍以正样本进入，并在 2s 窗口内收敛。这样一次停顿不会把整流器永久压到几 KB/s。
+2. **UDP 腿黑洞检测 5s → 1s**：仅当本端在 3s 内持续出流、且 1s 内没有任何 UDP 入流时触发；立即撤回到 TCP，同时 `ForceFallback` 以 2s/4s/8s…（上限 60s）快速重建；收到 UDP 入流后计数复位，恢复后自动切回 UDP。
+3. **保留 TCP 兜底与 gossip 协商**；不改变 UDP 报文语义与端口注册机制。
+4. lane ACK 继续走 base 控制通道（可靠且优先），不占用 UDP 数据腿。
+
+**影响**：只影响 p2p lane 速率估计与 UDP 腿 FSM 的回退节奏；路由、E2E、TUN 转发不变。
+
+**验证**：单测覆盖"零交付区间不塌缩/恢复"与"ForceFallback 2s→4s 快速重建"；现网 qg↔qgw UDP A/B（单流 1MB、6×7MB、浏览器冷加载 LCP/DCL）。

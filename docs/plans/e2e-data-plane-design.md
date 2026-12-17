@@ -178,6 +178,7 @@ E2E 模式是 `MeshConfig` 的正式配置项（内嵌 DB，`GET/PUT /api/config
 - 分支 2 在 E2E 开启时也置 `NeedIPIP=true, EgressEIP=owner EIP`，与分支 3 统一。
 - 首包处理（2026-12-17 修订，取代 2026-12-09 的 16 包/2s 排队）：稳态由三处保证会话常驻——required 模式启动时 `prewarmE2E`、路由表更新后 10s 节流预热、`e2eMaintenance` 每分钟对 route-table peer 做 `Ensure` + 密封空帧保活；Manager 空闲 10 分钟才淘汰。无会话属于异常路径：`sealE2E` 只触发异步 `Ensure(peer)`，required 模式立即丢包（`sealDrop` 计数），optional 模式回落 IPIP；**不在包路径缓存或等待握手**。首包恢复交给传输层（TCP 初始 RTO、QUIC PTO）与下一条的 recovery replay。旧队列已删除：固定 2s TTL 与 30s 握手超时不自洽，实测多为“延迟 2s 再丢”，反而吞掉 TCP 首次重传（QG 计数 `queued=14/flushed=1/dropped=13`）；`/api/mesh` 的 `queued/queueFlushed/queueDropped` 字段一并移除，仅保留 `keepalive` 与 `sealDrop` 观测。
 - 陈旧会话首包补齐（2026-12-10）：`recoverUnknownSession` 在发起恢复握手时置 `Recover` 请求；发送侧在 `ServeE2EConn` 接受握手后，把该 peer 最近 2s 内 ≤512B 的小包（DNS 查询/TCP SYN）按新会话重放一次（`e2e.replayed`），消除“对端重启后第一包必丢”。正常 rekey 不带 `Recover`，不会重放。
+- 隧道解封语义（2026-12-17）：`stack.TunnelProtocol.Decapsulate` 返回显式 `TunnelResult`（`Unhandled`/`Consumed`/`Delivered`）。凡被隧道认领的包（保活、E2E 分片等待重组、认证失败、IPIP 空/坏内层、策略丢弃）一律返回 `Consumed`，由 IPv4 层静默丢弃，**禁止落穿到未知传输协议处理**——落穿会对每个保活帧和非末片回 ICMP protocol-unreachable。`Delivered` 的内层 `PacketBuffer` 必须继承外层 `NICID`。回归测试见 `gvisor-fork/pkg/tcpip/network/ipv4/tunnel_disposition_test.go` 与 `mesh/tunnel_disposition_test.go`。
 
 灰度步骤（已完成，留作回滚参考）：
 

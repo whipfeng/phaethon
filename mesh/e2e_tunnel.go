@@ -30,45 +30,44 @@ func (p *e2eTunnelProtocol) Number() tcpip.TransportProtocolNumber {
 	return E2EProtocolNumber
 }
 
-func (p *e2eTunnelProtocol) ShouldDecapsulate(pkt *stack.PacketBuffer) bool {
-	if p.localEIP.Len() == 0 || pkt.NetworkProtocolNumber != header.IPv4ProtocolNumber {
-		return false
+// Decapsulate owns proto-253 packets addressed to the local EIP. Every claimed
+// packet is either delivered as a complete inner IPv4 packet or consumed:
+// partial E2E fragments, keepalives and authentication failures are dropped
+// silently instead of falling through to unknown-protocol handling (which would
+// emit an ICMP protocol-unreachable for every such frame).
+func (p *e2eTunnelProtocol) Decapsulate(pkt *stack.PacketBuffer) (*stack.PacketBuffer, stack.TunnelResult) {
+	if p == nil || p.open == nil || p.localEIP.Len() == 0 || pkt.NetworkProtocolNumber != header.IPv4ProtocolNumber {
+		return nil, stack.TunnelResultUnhandled
 	}
 	outer := header.IPv4(pkt.NetworkHeader().Slice())
 	if len(outer) < header.IPv4MinimumSize {
-		return false
+		return nil, stack.TunnelResultUnhandled
 	}
-	return outer.DestinationAddress() == p.localEIP
-}
-
-func (p *e2eTunnelProtocol) Decapsulate(pkt *stack.PacketBuffer) *stack.PacketBuffer {
-	if p.open == nil {
-		return nil
-	}
-	outer := header.IPv4(pkt.NetworkHeader().Slice())
-	if len(outer) < header.IPv4MinimumSize {
-		return nil
+	if outer.DestinationAddress() != p.localEIP {
+		return nil, stack.TunnelResultUnhandled
 	}
 	buf := pkt.Data().ToBuffer()
 	defer buf.Release()
 	sealed := buf.Flatten()
 	if len(sealed) == 0 {
-		return nil
+		return nil, stack.TunnelResultConsumed
 	}
 	inner, ok := p.open(outer.SourceAddress(), sealed)
 	if !ok {
 		util.LogModuleWarn("e2e", "[E2E-TUNNEL] open failed from %s len=%d", outer.SourceAddress(), len(sealed))
-		return nil
+		return nil, stack.TunnelResultConsumed
 	}
 	if len(inner) < header.IPv4MinimumSize {
-		return nil // partial E2E fragment: wait for reassembly
+		// Partial E2E fragment waiting for reassembly, or a keepalive probe.
+		return nil, stack.TunnelResultConsumed
 	}
 	innerPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload:           buffer.MakeWithData(inner),
 		IsForwardedPacket: false,
 	})
 	innerPkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
-	return innerPkt
+	innerPkt.NICID = pkt.NICID
+	return innerPkt, stack.TunnelResultDelivered
 }
 
 // SetIPIPLegacyPolicy controls whether legacy plaintext IPIP payloads are

@@ -25,7 +25,13 @@ VERSION="$(git describe --tags --match 'v*' --always --dirty 2>/dev/null || echo
 echo "=== phaethon build-all ==="
 echo "version: $VERSION"
 
-: "${GO_LEGACY_WIN7:=/c/go-legacy-win7/bin/go.exe}"
+if [ -z "${GO_LEGACY_WIN7:-}" ]; then
+    if [ -x "$HOME/go-legacy-win7/bin/go" ]; then
+        GO_LEGACY_WIN7="$HOME/go-legacy-win7/bin/go"
+    else
+        GO_LEGACY_WIN7=/c/go-legacy-win7/bin/go.exe
+    fi
+fi
 export GO_LEGACY_WIN7
 if ! command -v "$GO_LEGACY_WIN7" >/dev/null 2>&1 && [ ! -f "$GO_LEGACY_WIN7" ]; then
     echo "error: GO_LEGACY_WIN7 not found: $GO_LEGACY_WIN7" >&2

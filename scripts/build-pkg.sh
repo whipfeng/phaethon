@@ -52,7 +52,7 @@ if [ "$PLATFORM" = "windows7" ]; then
         echo "Error: GO_LEGACY_WIN7 not set for windows7 build"
         exit 1
     fi
-    $GO_LEGACY_WIN7 build -ldflags "-s -w -X main.Version=$VERSION -X main.Platform=$PLATFORM -X main.Arch=$ARCH" \
+    GOOS=$BUILD_OS GOARCH=$BUILD_ARCH "$GO_LEGACY_WIN7" build -ldflags "-s -w -X main.Version=$VERSION -X main.Platform=$PLATFORM -X main.Arch=$ARCH" \
         -o "dist/$DIST_DIR/$OUTPUT_NAME" .
 else
     GOOS=$BUILD_OS GOARCH=$BUILD_ARCH go build \
@@ -63,7 +63,11 @@ fi
 # Create meta.json
 BUILD_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 GIT_COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
-GO_VERSION=$(go version | awk '{print $3}')
+if [ "$PLATFORM" = "windows7" ]; then
+    GO_VERSION=$("$GO_LEGACY_WIN7" version | awk '{print $3}')
+else
+    GO_VERSION=$(go version | awk '{print $3}')
+fi
 
 META_FILE="dist/$DIST_DIR/meta.json"
 cat > "$META_FILE" << EOF

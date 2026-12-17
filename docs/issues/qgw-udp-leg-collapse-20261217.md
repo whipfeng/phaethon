@@ -106,8 +106,14 @@ HTTP/2 下仍有少量小响应体停顿（如 `queryUserMenus`、`getToken` 的
 - 待修方向（需方案评审）：paceRing 按时间窗老化；只在发送端饱和（tx 速率接近 paceRate）时采样；增加向上探测/解锁机制。
 - 另：pacer 恢复后从 QG 下载 GitHub 仍只有 ~87KB/s，此时瓶颈在下一段 **qgw→ylaig 的 TCP P2P 链路**（容量评估 ~130KB/s，链路 loss ~1%），与本次 UDP 腿问题分开处理。
 
+**修复与验证（v0.8.7-149-g0468aa8，部署 qg/qgw）**：
+- 设计见 `docs/plans/p2p_udp_transport_design.md` v5 ADR；代码改 `p2p/lane_flow.go`（饱和采样门控 + 样本 TTL + 慢启动探测/退避），新增 `p2p/lane_flow_pacer_test.go` 单测（空闲小样本不污染、跨空闲不计样本、真实降速 2s 收敛、低值锁定可解锁）。
+- 实测：部署后经 mesh ssh 取 qgw 1MB 连续 5 次 340→650→1271→1546→1103 KB/s；静默 45s 后 1404/928/1226 KB/s；20 次小 API 请求后再测 565 KB/s（后续 2MB×3 稳定 892–959 KB/s），不再跌回 ~80KB/s；QG/qgw 互相的路径容量评估由 130KB/s 升到 ~2.8MB/s。
+- 复测 GitHub 下载仍 ~109KB/s：此时瓶颈在下一段 qgw→ylaig 链路（该 peer srtt 175ms、loss 8.7%，bestPath 容量 0），与 UDP pacer 问题无关，另案跟进。
+
 ## 更新日志
 
 - 2026-12-17：定位 qgw UDP 腿并发停摆；切换为 TCP 承载并完成 A/B 验证；记录残留 h2 小响应停顿。
 - 2026-12-17（下午）：全网拉平 v146 后复测。报表站慢定位为办公出口上行 ~1.4MB/s（不经 qgw，非 UDP 腿）；重开 qgw UDP 后复现 UDP 腿吞吐仅 ~90–150KB/s（GitHub 下载 70–110KB/s，ylaig 本机 17MB/s）。
+- 2026-12-17（晚）：实现并部署 UDP leg pacer 自锁修复（v0.8.7-149-g0468aa8，qg/qgw）：实测吞吐稳定在 ~0.9–1.5MB/s，静默/小流量后不再回落；qgw→ylaig 链路另案。
 - 2026-12-17（晚）：定位 QG→ylaig 走 qgw 的选路原因（domain route owner=ylaig；qgw 路径成本 57 < 经 ylaio 113）；定位 UDP 腿慢根因为 leg pacer 被空闲小流量样本污染自锁（关闭 pacing 1MB 传输 78KB/s → 1.1~1.9MB/s）；记录待修的 paceRing/采样缺陷与 qgw→ylaig 链路瓶颈。

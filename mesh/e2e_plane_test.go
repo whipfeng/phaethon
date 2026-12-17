@@ -162,18 +162,27 @@ func TestSetE2ERequiredHotSwap(t *testing.T) {
 	}
 }
 
-// Required mode queues the first packets per peer while the handshake runs
-// instead of dropping them. The flush goroutine re-sends them once the session
-// is ready; a failed handshake drops the queue and is counted separately.
-func TestSealE2EQueuesWithoutSession(t *testing.T) {
-	block := make(chan struct{})
+// Required mode fails closed when no session exists: the packet is dropped
+// immediately and a background handshake is kicked off. Recovery is left to the
+// transport (TCP RTO / QUIC PTO); the packet path must not hold a fixed-TTL
+// queue.
+func TestSealE2ENoSessionDropsAndEnsures(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
 	m := &MeshManager{}
 	m.e2eEnabled.Store(true)
 	m.e2eRequired.Store(true)
 	m.e2eMgr = e2e.NewManager(e2e.ManagerConfig{
 		Dial: func(context.Context, string) (net.Conn, error) {
-			<-block
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
 			return nil, errors.New("test dial")
+		},
+		ConfigForPeer: func(string) (e2e.HandshakeConfig, error) {
+			return e2e.HandshakeConfig{}, nil
 		},
 	})
 	peerSubnet := &net.IPNet{IP: net.IPv4(100, 79, 0, 0).To4(), Mask: net.CIDRMask(16, 32)}
@@ -182,29 +191,20 @@ func TestSealE2EQueuesWithoutSession(t *testing.T) {
 
 	parts, sealed, drop := m.sealE2E(eip, tcpPacket(443, 6), 0)
 	if !drop || sealed || parts != nil {
-		t.Fatalf("no-session required: parts=%v sealed=%v drop=%v, want queued/drop", parts, sealed, drop)
+		t.Fatalf("no-session required: parts=%v sealed=%v drop=%v, want drop", parts, sealed, drop)
 	}
-	if got := m.e2eQueued.Load(); got != 1 {
-		t.Fatalf("queued counter=%d want 1", got)
+	if got := m.e2eSealDrop.Load(); got != 1 {
+		t.Fatalf("sealDrop=%d want 1", got)
 	}
-	if got := m.e2eSealDrop.Load(); got != 0 {
-		t.Fatalf("queued packet counted as drop: %d", got)
+	if got := m.e2eSealFallback.Load(); got != 0 {
+		t.Fatalf("fallback=%d want 0", got)
 	}
-	m.e2eQueueMu.Lock()
-	queued := len(m.e2eQueue["peerX"])
-	m.e2eQueueMu.Unlock()
-	if queued != 1 {
-		t.Fatalf("queue len=%d want 1", queued)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background handshake was not started")
 	}
-
-	close(block)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && m.e2eQueueDropped.Load() == 0 {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := m.e2eQueueDropped.Load(); got != 1 {
-		t.Fatalf("queue dropped counter=%d want 1", got)
-	}
+	close(release)
 }
 
 func TestRecoverFlagOneShot(t *testing.T) {

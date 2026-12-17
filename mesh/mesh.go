@@ -576,14 +576,8 @@ type MeshManager struct {
 	e2ePlaintextSession uint32
 	e2ePlaintextPN      atomic.Uint64
 
-	// First-packet queue: required mode holds the first packets per peer while
-	// the handshake completes instead of dropping them (WireGuard-style).
-	e2eQueueMu       sync.Mutex
-	e2eQueue         map[string][]queuedE2EPacket
-	e2eFlushing      map[string]bool
-	e2eQueued        atomic.Uint64
-	e2eQueueFlushed  atomic.Uint64
-	e2eQueueDropped  atomic.Uint64
+	// Session warm-up: keepalive frames refresh both sides' lastUsed and expose
+	// peer restarts; throttled sweeps run after route-table updates.
 	e2eKeepalives    atomic.Uint64
 	e2eKeepaliveMu   sync.Mutex
 	e2eKeepaliveLast time.Time
@@ -1761,9 +1755,6 @@ func (m *MeshManager) GetStatus() map[string]interface{} {
 			"sealDrop":          m.e2eSealDrop.Load(),
 			"openFail":          m.e2eOpenFail.Load(),
 			"rehandshake":       m.e2eRehandshake.Load(),
-			"queued":            m.e2eQueued.Load(),
-			"queueFlushed":      m.e2eQueueFlushed.Load(),
-			"queueDropped":      m.e2eQueueDropped.Load(),
 			"keepalive":         m.e2eKeepalives.Load(),
 			"replayed":          m.e2eReplayed.Load(),
 			"plaintextSent":     m.e2ePlaintextSent.Load(),

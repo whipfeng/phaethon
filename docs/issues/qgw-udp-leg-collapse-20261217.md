@@ -1,7 +1,7 @@
 # qgw 中转 UDP 腿并发下停摆导致内网报表站冷加载 70 秒+
 
 **创建时间**: 2026-12-17
-**状态**: 已定位并修复（残留 HTTP/2 小响应停顿待跟进）
+**状态**: 跟踪中（v146 拉平后复测见文末「补充复测」：报表站慢=办公出口上行瓶颈；qgw UDP 腿复现仍低速）
 **优先级**: 高
 
 ## 问题描述
@@ -63,6 +63,32 @@ dst=<目标内网地址> branch=ipip target=deskll nextHop=qgw linkNIC=11 pathMT
 
 HTTP/2 下仍有少量小响应体停顿（如 `queryUserMenus`、`getToken` 的响应头已到、响应体延迟 ~20s；HTTP/1.1 同接口 <1.5s），但不再阻塞主内容 LCP。该现象与目标侧 OpenResty 的 h2 实现/`send_timeout` 及路径交互有关，后续可在目标侧调整或继续单独定位。
 
+## 补充复测（2026-12-17 下午，全网拉平 v146 后）
+
+### A. 内网报表站冷加载：根因是办公出口上行 ~1.4MB/s，不是 qgw UDP 腿
+
+- 全网拉平 v146 后，QG 到目标前缀的选路变为 `nextHop=jf`（不再经过 qgw；此时 `WIN7_VPN` 的 `p2p-udp` 已重新打开、UDP 腿 active，但 qgw 方案成本 61 > 直走 jf 54）。
+- 隔离无头浏览器（独立 profile）清缓存冷加载报表页：load 24.6 / 35.5 / 55.1 / 57.2s；普通缓存刷新 ~5s；禁用 HTTP/2 冷加载 89s（h2 反而更快）。页面 gzip 后总资源 ~41MB（最大单文件 gzip 9.77MB / 原始 64.5MB）。
+- 绕过 phaethon 的裸 TCP 对照（直连 jf 节点）：
+  - deskll / deskw / deskzq → jf 上传 20MB：1.26 / 1.40 / 1.45 MB/s（三个 desk 节点共用办公出口）
+  - jf → deskll 下载 20MB：3.9MB/s（反向上传不受限）
+  - deskll 本机直连目标站 19.4MB：0.32s（~60MB/s）
+  - 端到端单流（办公终端经旁路网关）：~1.1~1.8MB/s，偶发 56.7s（342KB/s）
+- 数据方向 `目标站 → deskll → 办公出口上行 → jf → qg → 终端`，41MB ÷ 1.4MB/s ≈ 29s，与实测吻合。三个 desk 节点换 owner 也无效（同出口）。
+- 说明：MTU 根治时对办公线路代理声明的 `path-mtu=1280` 仍生效（E2E 开销后内层预算 1153、TCP MSS 1113），符合设计；与本次慢无关。
+
+### B. qgw UDP 腿复现：v146 后吞吐仍只有 ~90–150KB/s
+
+- 打开 `WIN7_VPN` 的 `p2p-udp` 后，QG 到 ylaig 的选路为 `nextHop=qgw`（`bandwidthBps=150000`）。
+- 现象：从办公终端/QG 下载 GitHub release（go-legacy-win7 darwin 包；域名经 fake-IP 走 ylaig 出口）仅 70–110KB/s；而 ylaig 节点本机直连 GitHub 17MB/s、下载后再同步回本地很快。
+- 分段实测：
+  - 办公终端经 mesh ssh 到 qgw 取 2MB（仅跨 QG↔qgw UDP 腿）：22.2s ≈ 0.09MB/s；
+  - QG↔qgw UDP 腿采样：`legPhase=active`，20s 内 legIn +1711 / legOut +1140（未黑洞断流，单纯低速）；
+  - peer 质量：qg↔qgw `srtt 4.6~26.7ms、jitter 8~39ms、loss 0.8~1.5%`（同 LAN 应亚毫秒）；qgw→ylaig 链路 loss 5.4%、路径容量 150KB/s；qgw 对其余 peer 的路径容量也都在 150~266KB/s。
+- 结论：v146 的“UDP 腿快速黑洞恢复 + lane rate 跨停摆保持”只缩短了黑洞后的卡死时间，**未解决 UDP 腿吞吐被压到 ~100KB/s 的问题**（疑似 leg pacer 速率被低值锁死，或 qgw 侧瓶颈）。
+- 待验证（需授权）：临时关闭 QG 的 leg pacing 开关，或把 `WIN7_VPN` 改回 TCP 承载，观察 QG→qgw 吞吐是否恢复 MB/s 级。
+
 ## 更新日志
 
 - 2026-12-17：定位 qgw UDP 腿并发停摆；切换为 TCP 承载并完成 A/B 验证；记录残留 h2 小响应停顿。
+- 2026-12-17（下午）：全网拉平 v146 后复测。报表站慢定位为办公出口上行 ~1.4MB/s（不经 qgw，非 UDP 腿）；重开 qgw UDP 后复现 UDP 腿吞吐仅 ~90–150KB/s（GitHub 下载 70–110KB/s，ylaig 本机 17MB/s）。

@@ -25,6 +25,10 @@ func TestManagerCachesAndSingleFlights(t *testing.T) {
 			return nil, err
 		}
 		go func() {
+			// Close the listener only after Accept returns: closing it right
+			// after Dial races with the goroutine and makes Accept fail, which
+			// shows up as a broken-pipe handshake.
+			defer ln.Close()
 			c, err := ln.Accept()
 			if err != nil {
 				return
@@ -32,7 +36,6 @@ func TestManagerCachesAndSingleFlights(t *testing.T) {
 			_, _ = Accept(c, serverCfg)
 		}()
 		c, err := net.Dial("tcp", ln.Addr().String())
-		_ = ln.Close()
 		return c, err
 	}
 
@@ -144,6 +147,10 @@ func TestManagerRekeyAndRetired(t *testing.T) {
 			return nil, err
 		}
 		go func() {
+			// Close the listener only after Accept returns: closing it right
+			// after Dial races with the goroutine and makes Accept fail, which
+			// shows up as a broken-pipe handshake.
+			defer ln.Close()
 			c, err := ln.Accept()
 			if err != nil {
 				return
@@ -151,7 +158,6 @@ func TestManagerRekeyAndRetired(t *testing.T) {
 			_, _ = Accept(c, serverCfg)
 		}()
 		c, err := net.Dial("tcp", ln.Addr().String())
-		_ = ln.Close()
 		return c, err
 	}
 
@@ -212,6 +218,7 @@ func TestManagerIdleSweep(t *testing.T) {
 		dials.Add(1)
 		ln, _ := net.Listen("tcp", "127.0.0.1:0")
 		go func() {
+			defer ln.Close()
 			c, err := ln.Accept()
 			if err != nil {
 				return
@@ -219,7 +226,6 @@ func TestManagerIdleSweep(t *testing.T) {
 			_, _ = Accept(c, serverCfg)
 		}()
 		c, err := net.Dial("tcp", ln.Addr().String())
-		_ = ln.Close()
 		return c, err
 	}
 

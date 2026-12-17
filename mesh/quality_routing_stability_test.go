@@ -63,6 +63,10 @@ func TestRoutingCostIgnoresEgressSojourn(t *testing.T) {
 	m := g1Manager(t)
 	sender := &linkTestSender{nodeID: "peer", proxy: "leg", localSeq: 1, remoteQ: 2}
 	q := m.qualityTracker.Get("peer", 1)
+	// Freeze the clock: confidence decays with wall time, so without it the
+	// two cost reads differ by a few ppb and the assertion below flakes.
+	now := time.Now()
+	q.clock = func() time.Time { return now }
 	q.UpdateACKStats(40*time.Millisecond, 0, 0, 20)
 
 	without, _ := linkCostForPeer(m, sender)

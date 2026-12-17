@@ -29,10 +29,10 @@ windows:
 windows7:
 	@echo "=== Building Windows 7 amd64 ($(GIT_TAG)), legacy compiler ==="
 	@if [ -z "$(GO_LEGACY_WIN7)" ]; then \
-		echo "Error: GO_LEGACY_WIN7 is not set; point it to the go-legacy-win7 compiler, e.g. C:\\\\go-legacy-win7\\\\bin\\\\go.exe"; \
+		echo "Error: GO_LEGACY_WIN7 is not set; point it to the go-legacy-win7 compiler, e.g. $$HOME/go-legacy-win7/bin/go (macOS) or C:\\\\go-legacy-win7\\\\bin\\\\go.exe (Windows)"; \
 		exit 1; \
 	fi
-	$(GO_LEGACY_WIN7) build -ldflags "-s -w -X main.Version=$(GIT_TAG) -X main.Platform=windows7 -X main.Arch=amd64" -o $(DIST_DIR)/windows7-amd64/$(BINARY).exe $(SRC)
+	GOOS=windows GOARCH=amd64 $(GO_LEGACY_WIN7) build -ldflags "-s -w -X main.Version=$(GIT_TAG) -X main.Platform=windows7 -X main.Arch=amd64" -o $(DIST_DIR)/windows7-amd64/$(BINARY).exe $(SRC)
 
 windows-arm64:
 	@echo "=== Building Windows arm64 ($(GIT_TAG)) ==="

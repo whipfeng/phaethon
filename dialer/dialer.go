@@ -11,6 +11,8 @@ import (
 	"phaethon/util"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -397,6 +399,41 @@ type meshAwareDialer struct {
 	underlying Dialer
 }
 
+// v2 fallback observability. The mesh side can be unavailable for normal
+// reasons (peer restart, carrier redial, session just ended, startup order).
+// Falling back to the same proxy's v1 protocol path is safe and keeps the
+// egress node unchanged; see docs/plans/htunnel-p2p-control-data-planes.md §4.1.
+var (
+	v2FallbackCount    atomic.Uint64
+	v2FallbackLogMu    sync.Mutex
+	v2FallbackLogAt    = make(map[string]time.Time)
+	v2FallbackLogEvery = 30 * time.Second
+)
+
+// V2FallbackCount reports how many dials used the v1 path because the v2 mesh
+// side was not ready. Intended for diagnostics and future observability wiring.
+func V2FallbackCount() uint64 { return v2FallbackCount.Load() }
+
+func (d *meshAwareDialer) fallbackV1(dstAddr string, dstPort int, reason string) (net.Conn, error) {
+	v2FallbackCount.Add(1)
+	name := ""
+	if d.proxy != nil {
+		name = d.proxy.Name
+	}
+	now := time.Now()
+	v2FallbackLogMu.Lock()
+	if now.Sub(v2FallbackLogAt[name]) >= v2FallbackLogEvery {
+		v2FallbackLogAt[name] = now
+		util.LogModuleWarn("dialer", "[V2-DIAL-FALLBACK] proxy=%s dst=%s:%d reason=%s; using v1 path", name, dstAddr, dstPort, reason)
+	}
+	v2FallbackLogMu.Unlock()
+	conn, err := d.underlying.Dial(dstAddr, dstPort)
+	if err != nil {
+		return nil, fmt.Errorf("v1 fallback after v2 %s: %w", reason, err)
+	}
+	return conn, nil
+}
+
 func (d *meshAwareDialer) Dial(dstAddr string, dstPort int) (net.Conn, error) {
 	// v2 data path: domain vs IP handling differs
 	// - Domain: resolve locally, then dial via peer's network (no IPIP)
@@ -404,17 +441,17 @@ func (d *meshAwareDialer) Dial(dstAddr string, dstPort int) (net.Conn, error) {
 	util.LogModuleDebug("dialer", "[V2-DISPATCH] meshAwareDialer.Dial dst=%s:%d proxy=%s", dstAddr, dstPort, d.proxy.Name)
 
 	if GlobalNetstackDialV2Func == nil {
-		return nil, fmt.Errorf("v2 dial: netstack v2 dial not initialized")
+		return d.fallbackV1(dstAddr, dstPort, "netstack-v2-not-initialized")
 	}
 
 	// Check if peer's LinkNIC is ready before attempting v2 path
 	if mesh.V2RouteLookup == nil {
-		return nil, fmt.Errorf("v2 dial: V2RouteLookup not initialized for proxy=%s", d.proxy.Name)
+		return d.fallbackV1(dstAddr, dstPort, "route-lookup-not-initialized")
 	}
 
-	_, peerSubnet, _, ok := mesh.V2RouteLookup(d.proxy.Name)
-	if !ok || peerSubnet == nil {
-		return nil, fmt.Errorf("v2 dial: peer LinkNIC not ready for proxy=%s", d.proxy.Name)
+	linkNICID, peerSubnet, _, ok := mesh.V2RouteLookup(d.proxy.Name)
+	if !ok || peerSubnet == nil || linkNICID == 0 {
+		return d.fallbackV1(dstAddr, dstPort, "peer-link-not-ready")
 	}
 
 	if ip := net.ParseIP(dstAddr); ip == nil {
@@ -427,7 +464,7 @@ func (d *meshAwareDialer) Dial(dstAddr string, dstPort int) (net.Conn, error) {
 		util.LogModuleDebug("dialer", "[V2-DISPATCH] resolving %s via peer DNS %s", dstAddr, dnsIP)
 		// 2. Resolve domain via peer's DNS server
 		if GlobalRemoteDNSResolverFunc == nil {
-			return nil, fmt.Errorf("v2 dial: remote DNS resolver not initialized")
+			return d.fallbackV1(dstAddr, dstPort, "remote-dns-not-initialized")
 		}
 		ips, err := GlobalRemoteDNSResolverFunc(dstAddr, dnsIP)
 		if err != nil || len(ips) == 0 {

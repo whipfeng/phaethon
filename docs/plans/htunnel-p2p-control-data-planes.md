@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| 版本 | v2.7 |
-| 状态 | 已评审修订（seq 直接寻址，无通道建立；GET/POST 双通道 + 下行并发自适应；控制模型 §3.9 评估完成），实施中 |
-| 日期 | 2026-12-03 |
+| 版本 | v2.8 |
+| 状态 | 已评审修订（seq 直接寻址，无通道建立；GET/POST 双通道 + 下行并发自适应；控制模型 §3.9 评估完成；v2 就绪失败回退 v1 §4.1），实施中 |
+| 日期 | 2026-12-21 |
 | 关联 | `docs/plans/p2p_udp_transport_design.md`（UDP 腿协商范式）；`docs/plans/htunnel_p2p_direct_mode.md`（MESH 通道起源）；`docs/plans/mesh-multilink-stripe-design.md`（StripeAttach / lanes） |
 
 ## 0. 修订记录
@@ -181,6 +181,31 @@ A(active/dialer)                          B(passive / htunnel server)
 
 结论：**v2 只回答"数据从哪出去"，不回答"P2P 链路长什么样"**。
 
+### 4.1 v2 就绪失败自动回退 v1（2026-12-21，P0）
+
+**问题**：`meshAwareDialer.Dial` 在 `mesh.V2RouteLookup` 失败时直接返回错误。对端 LinkNIC 缺失/已关闭属于**正常重连窗口**（对端重启、carrier 重拨、会话刚结束、启动顺序），此时 v1 h_tunnel 明明可用，却需要人工关闭 v2/p2p 才能恢复。
+
+**语义**：v1/v2 只决定业务数据出网路径；v2 依赖对端 LinkNIC 才成立。LinkNIC 未就绪时，v1（经代理协议到**同一代理服务器**、由其本机 OS 出网）仍是合法路径，目标节点与安全边界不变。
+
+**回退条件（仅“v2 通道未就绪”）**：
+
+| 条件 | reason |
+|---|---|
+| `GlobalNetstackDialV2Func == nil` | `netstack-v2-not-initialized` |
+| `mesh.V2RouteLookup == nil` | `route-lookup-not-initialized` |
+| lookup `ok=false` / `peerSubnet=nil` / `linkNICID==0` | `peer-link-not-ready` |
+| 域名分支 `GlobalRemoteDNSResolverFunc == nil` | `remote-dns-not-initialized` |
+
+**不回退（保持报错）**：
+- 远程 DNS 解析失败 / 空结果——真实解析失败，回退只会重复失败并掩盖错误；
+- v2 netstack 拨号返回错误——端到端连接失败，不属于“通道未就绪”。
+
+**行为**：回退调用 `d.underlying.Dial(dstAddr, dstPort)`，与 v1 完全一致；日志 `[V2-DIAL-FALLBACK] proxy=... dst=... reason=...`，每个代理 30s 最多一条；累计计数供后续观测接入。
+
+**不做**：v2 拨号报错后不自动重试 v1（避免重复建连、掩盖目标错误）；UDP/控制/反向路径不改（本就委托 v1）。
+
+**测试**：lookup 失败 / lookup 为 nil / linkNICID=0 / netstack 未初始化 / 远程 DNS 未初始化 → underlying 被调用；lookup 成功 → v2 被调用且 underlying 不被调用；underlying 失败 → 返回其错误。
+
 ## 五、实施切片
 
 1. **回退 v1.0/v2.0 的接线**：`dialStripeLane` 恒用 `DialP2P()`；删除 `P2PDataLaneDialer` / `htP2PBaseState` 及其测试；`HandleP2PTransport` 不新增 `stripeID=0` 分支。
@@ -210,7 +235,7 @@ A(active/dialer)                          B(passive / htunnel server)
 ## 八、明确不做
 
 - 不改 WS 路径。
-- 不改 v1/v2 的数据出网实现（`meshAwareDialer` 不动）。
+- 不改 v1/v2 的数据出网路径选择（`meshAwareDialer` 仅新增 §4.1 的就绪失败回退，其余不动）。
 - 不新增帧类型 / 不升版本 / 不做逐跳分片重组。
 - 不做 MESH 多腿（单条数据腿）。
 - 不让控制帧、gossip、StripeAttach 走 MESH 腿。

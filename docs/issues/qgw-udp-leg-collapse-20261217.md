@@ -148,3 +148,23 @@ GitHub 下载 ~100KB/s 的下一段瓶颈已定位到 ylaig 的公网出口：
 另：容量测量能力已验证可用（持续 20MB 传输后 ylaio 侧测到 ~2.48MB/s，约 30s 内经 gossip v4 合并到 qg 侧 ~2.5MB/s）；但容量进 Dijkstra 的试验（v151）实测对 ylaig 无效且破坏 `cost` 语义，已精确回退（`44acbce`），容量维持仅用于 owner 选择。
 
 **后续可选项（待定）**：升级 ylaig EIP 出向带宽；或把 github 等域名出口迁到出向更好的节点（ylaio 拉 GitHub 实测 1.1MB/s）。
+
+### E. 对照实验：关闭 QG→jf 的 p2p，强制走 qgw UDP 腿（2026-12-18 下午）
+
+- 方法：Mac（默认网关 = QG 旁路）下载 `https://<TARGET_HOST>/<ENV>/chunk-vendors.js`（19,412,611 B），同一 URL 连续测速。
+- 基线（`nextHop=jf`，pathMTU 1280）：68.2 s（首个冷启动，284 KB/s）、10.53 s（1.84 MB/s）、11.60 s（1.67 MB/s）。
+- 关闭 `MGMS_HT` 的 p2p（`PATCH /api/proxies/MGMS_HT/options {"p2p":false}`），确认 `target=deskll nextHop=qgw cost=62 pathMTU=1500` 后复测：
+  36.49 s（532 KB/s）、9.90 s（1.96 MB/s）、26.08 s（744 KB/s）、17.35 s（1.12 MB/s）、
+  26.96 s（720 KB/s）、8.53 s（2.27 MB/s）、9.11 s（2.13 MB/s）。
+- 结论：v149 pacer 修复后的 qgw UDP 腿不再是 ~100 KB/s 级黑洞；最好 8.5 s / 2.27 MB/s，中位约 17 s，最差 36.5 s，7 次全部 200 且完整 19.4 MB。与 jf 路径热态（10.5~11.6 s）同量级，但波动更大；未复现旧版 70 s+ 的异常慢。
+- 已恢复 `MGMS_HT p2p=true`，QG 路由回到 `nextHop=jf, cost=55, pathMTU=1280`。
+- 备注：单文件、样本有限。容量加权选路已在 v151 判定不合理并回退（44acbce）；`CapacityBps` 仅用于 owner 选择与展示，不参与 Dijkstra，其数值偏低不作为选路问题跟踪。
+
+### F. 12-21 复盘：真实报表页冷加载（owner 已变为 deskw）
+
+- 环境变化：`deskll` 已不在拓扑，`<TARGET_PREFIX>` 的 owner 变为 `deskw`；当前路径 `QG → jf → deskw`，`deskw` 版本 `v0.8.7-146`（落后 7 个提交）。
+- 方法：独立 profile Chrome（登录后）经 QG 旁路，`Network.clearBrowserCache` + `setCacheDisabled(true)`，冷加载 `#/<ENV>/13065/17345/<ENV>/index`。
+- HTTP/2 结果：302 请求 / **41,835,170 B**；FCP 2.50 s、LCP 3.37 s、DOMContentLoaded 2.19 s、load 32.55 s、全部请求完成 20.30 s（≈2.06 MB/s）；41 个请求 wait >5 s（最大 20.6 s）；3 个 502。
+- HTTP/1.1 对照（同 profile 加 `--disable-http2`）：121 请求 / 36,854,373 B；全部完成 32.44 s（≈1.14 MB/s），21 个 wait >5 s，最大 32.5 s。**不比 h2 好**，说明慢不是 h2 独有，而是 41 MB 体积 + 办公出口上行 + 连接内排队。
+- 登录页小样本 h2/h1 交替测试波动很大（3.3–20 s），两组都会在坏窗口变慢，不能归因于单一协议。
+- 结论：冷加载下限 ≈ 41.8 MB ÷ 1.5–2 MB/s ≈ 21–28 s，实测 20–32 s，符合物理上限；未复现旧版 70 s+ 的异常慢。应用侧没有可稳定改进项，剩余杠杆只有目标侧资源瘦身/压缩策略或办公出口带宽（目标侧变更需授权）。

@@ -440,7 +440,7 @@ TUN 入口是 L3 转发，内层 TCP 端到端跨整条 mesh。客户端接收�
 
 - 目标 TLS 端口（`<TLS_PORT>`）的实际服务是 **OpenResty**（安装目录 `<OPENRESTY_DIR>`，
   由 `<SERVICE_USER>` 启动，进程名 openresty），不是 `<NGINX_CONF_DIR>` 里的
-  旧配置；`/<ENV>` 是静态站点。
+  旧配置；目标站点是静态 SPA。
 - `<OPENRESTY_CONF>:36`：
 
   ```

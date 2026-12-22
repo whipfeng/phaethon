@@ -6,7 +6,7 @@ import (
 )
 
 // The routing metric must not price a link by the queue its own traffic
-// builds: an <ENV> flow would otherwise raise the link's cost, SPF would
+// builds: a long-lived bulk flow would otherwise raise the link's cost, SPF would
 // abandon it mid-flow, and the reroute itself becomes the instability.
 
 func TestRoutingCostStableUnderQueueingBurst(t *testing.T) {

@@ -2,10 +2,10 @@
 
 ## 背景
 
-从 mb 浏览器访问 `https://<IP_OTHER_012>/<ENV>/default/#/dashboard` 长期卡顿。
+从 mb 浏览器访问目标业务页面（`https://<TARGET_HOST>/<APP_ROUTE>`）长期卡顿。
 实测（mb 视角）：
 
-| owner | 路径 cost | pathMTU | `js/chunk-vendors.js`（7.34 MB）耗时 | 吞吐 |
+| owner | 路径 cost | pathMTU | 公共依赖 chunk（7.34 MiB）耗时 | 吞吐 |
 |---|---|---|---|---|
 | qg（直连） | — | 1280 | 7.94 s | 925,606 B/s |
 | deskw | 96 | 1280 | 47.43 s | 154,859 B/s |

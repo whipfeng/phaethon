@@ -387,6 +387,8 @@ def main():
     ap.add_argument("--commit", metavar="REV",
                     help="scan files added/modified by REV")
     ap.add_argument("--history", action="store_true")
+    ap.add_argument("--range", metavar="REV_RANGE",
+                    help="scan all commits in a rev-list range in one process, e.g. 'A..B' or 'B --not --remotes'")
     ap.add_argument("--messages", action="store_true")
     ap.add_argument("--stdin-lines", action="store_true",
                     help="scan lines from stdin (e.g. git log --format=%%B for a commit range)")
@@ -434,6 +436,89 @@ def main():
         paths = commit_paths(args.commit)
         scan_paths(paths, findings, "commit")
         scan_added_lines(commit_iter(args.commit, paths), hashes, findings, "commit")
+    elif args.range:
+        revs = subprocess.check_output(
+            ["git", "rev-list"] + args.range.split() + ["--max-count=200"],
+            text=True, errors="replace",
+        ).splitlines()
+        sites = {}  # blob oid -> (rev, path)
+        for rev in revs:
+            raw = subprocess.check_output(
+                ["git", "diff-tree", "--root", "-r", "-z", "--raw", "--no-renames",
+                 "--no-commit-id", "--diff-filter=ACMR", rev],
+                stderr=subprocess.DEVNULL,
+            )
+            got = False
+            items = raw.split(b"\0")
+            i = 0
+            while i + 1 < len(items):
+                meta, rawpath = items[i], items[i + 1]
+                i += 2
+                if not meta.startswith(b":"):
+                    continue
+                fields = meta[1:].split(b" ")
+                if len(fields) < 4:
+                    continue
+                got = True
+                path = rawpath.decode("utf-8", "replace")
+                newsha = fields[3].decode("ascii", "replace")
+                kind = forbidden_path(path)
+                if kind:
+                    findings.append(("commit:" + rev[:12], path, 0, [kind]))
+                if newsha.strip("0"):
+                    sites.setdefault(newsha, (rev, path))
+            if not got:
+                tree = subprocess.check_output(
+                    ["git", "ls-tree", "-r", "-z", rev], stderr=subprocess.DEVNULL)
+                for rec in tree.split(b"\0"):
+                    if not rec:
+                        continue
+                    try:
+                        meta, rawpath = rec.split(b"\t", 1)
+                    except ValueError:
+                        continue
+                    fields = meta.split(b" ")
+                    if len(fields) < 3 or fields[1] != b"blob":
+                        continue
+                    path = rawpath.decode("utf-8", "replace")
+                    kind = forbidden_path(path)
+                    if kind:
+                        findings.append(("commit:" + rev[:12], path, 0, [kind]))
+                    sites.setdefault(fields[2].decode("ascii"), (rev, path))
+        if sites:
+            oidfile = os.path.join(os.environ.get("TEMP", "/tmp"), "sensitive-scan-oids.txt")
+            with open(oidfile, "w", encoding="ascii") as f:
+                f.write("\n".join(sites.keys()) + "\n")
+            proc = subprocess.Popen(
+                ["git", "cat-file", "--batch"],
+                stdin=open(oidfile, "rb"), stdout=subprocess.PIPE,
+            )
+            try:
+                while True:
+                    header = proc.stdout.readline()
+                    if not header:
+                        break
+                    parts = header.strip().split(b" ")
+                    if len(parts) < 3:
+                        continue
+                    oid = parts[0].decode("ascii", "replace")
+                    typ = parts[1]
+                    size = int(parts[2])
+                    data = proc.stdout.read(size)
+                    proc.stdout.read(1)
+                    if typ != b"blob" or size > 4 * 1024 * 1024 or is_binary_data(data):
+                        continue
+                    rev, path = sites.get(oid, ("?", "?"))
+                    for i, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+                        labels = check_line(line, hashes)
+                        if labels:
+                            findings.append(("commit:" + rev[:12], path, i, sorted(set(labels))))
+            finally:
+                proc.wait()
+                try:
+                    os.remove(oidfile)
+                except OSError:
+                    pass
     elif args.history:
         # 历史模式只扫内容：已知的旧泄露对象需要人工清理，不能让它永久卡住 CI。
         scan_added_lines(history_iter(), hashes, findings, "history")

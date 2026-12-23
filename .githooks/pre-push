@@ -9,7 +9,7 @@ url="$2"
 # Build metadata cannot contain dash (to avoid ambiguity with git describe)
 VERSION_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+(\+[a-zA-Z0-9._]+)?$'
 
-zero=$(git hash-object --stdin </dev/null | tr -d '\n')
+zero=0000000000000000000000000000000000000000
 
 root=$(git rev-parse --show-toplevel 2>/dev/null)
 scan="$root/scripts/sensitive-scan.py"
@@ -49,21 +49,10 @@ while read local_ref local_sha remote_ref remote_sha; do
         else
             scan_range="${tip} --not --remotes"
         fi
-        scanned=0
-        for c in $(git rev-list $scan_range 2>/dev/null | head -n 200); do
-            scanned=1
-            if ! run_scan --commit "$c" >/dev/null; then
-                echo "" >&2
-                echo "ERROR: 提交 $c 命中敏感信息红线，拒绝推送。" >&2
-                run_scan --commit "$c" >&2 || true
-                echo "" >&2
-                exit 1
-            fi
-        done
-        if [ "$scanned" -eq 0 ] && ! run_scan --commit "$tip" >/dev/null; then
+        if ! run_scan --range "$scan_range" >/dev/null; then
             echo "" >&2
-            echo "ERROR: 推送 tip $tip 命中敏感信息红线，拒绝推送。" >&2
-            run_scan --commit "$tip" >&2 || true
+            echo "ERROR: 提交范围 $scan_range 命中敏感信息红线，拒绝推送。" >&2
+            run_scan --range "$scan_range" >&2 || true
             echo "" >&2
             exit 1
         fi

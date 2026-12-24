@@ -35,12 +35,16 @@ type ListenerStatus struct {
 }
 
 type ProxyHealth struct {
-	Name      string        `json:"name"`
-	Alive     bool          `json:"alive"`
-	Latency   time.Duration `json:"latencyMs"`
-	LastCheck time.Time     `json:"lastCheck"`
-	FailCount int           `json:"failCount"`
-	LastError string        `json:"lastError,omitempty"`
+	Name          string        `json:"name"`
+	Alive         bool          `json:"alive"`
+	Latency       time.Duration `json:"latencyMs"`
+	SmoothLatency time.Duration `json:"smoothLatencyMs"`
+	Jitter        time.Duration `json:"jitterMs"`
+	SuccessRate   float64       `json:"successRate"`
+	CheckMode     string        `json:"checkMode,omitempty"`
+	LastCheck     time.Time     `json:"lastCheck"`
+	FailCount     int           `json:"failCount"`
+	LastError     string        `json:"lastError,omitempty"`
 }
 
 func NewStatsCollector() *StatsCollector {
@@ -96,12 +100,16 @@ func (s *StatsCollector) IngestGroupHealth(groupName string, snap map[string]con
 			continue
 		}
 		health = append(health, &ProxyHealth{
-			Name:      strings.TrimPrefix(key, "sub:"),
-			Alive:     hi.Alive,
-			Latency:   hi.Latency,
-			LastCheck: hi.LastCheck,
-			FailCount: hi.FailCount,
-			LastError: hi.LastError,
+			Name:          strings.TrimPrefix(key, "sub:"),
+			Alive:         hi.Alive,
+			Latency:       hi.Latency,
+			SmoothLatency: hi.SmoothLatency,
+			Jitter:        hi.Jitter,
+			SuccessRate:   hi.SuccessRate,
+			CheckMode:     hi.CheckMode,
+			LastCheck:     hi.LastCheck,
+			FailCount:     hi.FailCount,
+			LastError:     hi.LastError,
 		})
 	}
 	s.UpdateHealth(groupName, health)

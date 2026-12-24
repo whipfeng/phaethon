@@ -302,15 +302,67 @@ const (
 const (
 	healthFailThreshold    = 3
 	healthSuccessThreshold = 2
+	// EWMA factors: latency is smoothed so one spike cannot reorder a best
+	// group; jitter is the EWMA of |sample - smoothed|; success rate tracks the
+	// rolling check outcome for display and diagnostics.
+	healthLatencyAlpha = 0.3
+	healthJitterAlpha  = 0.2
+	healthSuccessAlpha = 0.2
 )
 
 type healthStatus struct {
-	latency      time.Duration
-	alive        bool
-	failCount    int
-	successCount int
-	lastCheck    time.Time
-	lastError    string
+	latency       time.Duration
+	smoothLatency time.Duration
+	jitter        time.Duration
+	successRate   float64
+	observed      int
+	checkMode     string
+	alive         bool
+	failCount     int
+	successCount  int
+	lastCheck     time.Time
+	lastError     string
+}
+
+func (h *healthStatus) score() time.Duration {
+	if h.smoothLatency > 0 {
+		return h.smoothLatency
+	}
+	return h.latency
+}
+
+// observe updates the rolling quality metrics for one check result.
+func (h *healthStatus) observe(alive bool, latency time.Duration, mode string) {
+	h.lastCheck = time.Now()
+	if mode != "" {
+		h.checkMode = mode
+	}
+	if alive && latency > 0 {
+		if h.smoothLatency <= 0 {
+			h.smoothLatency = latency
+		} else {
+			diff := latency - h.smoothLatency
+			if diff < 0 {
+				diff = -diff
+			}
+			if h.jitter == 0 {
+				h.jitter = diff
+			} else {
+				h.jitter = time.Duration((1-healthJitterAlpha)*float64(h.jitter) + healthJitterAlpha*float64(diff))
+			}
+			h.smoothLatency = time.Duration((1-healthLatencyAlpha)*float64(h.smoothLatency) + healthLatencyAlpha*float64(latency))
+		}
+	}
+	success := 0.0
+	if alive {
+		success = 1
+	}
+	if h.observed == 0 {
+		h.successRate = success
+	} else {
+		h.successRate = h.successRate*(1-healthSuccessAlpha) + success*healthSuccessAlpha
+	}
+	h.observed++
 }
 
 // LinkOverride is a consumer-side override for one subscription node. A nil
@@ -500,6 +552,10 @@ type ProxyGroup struct {
 
 	idx   int64        // for load-balance
 	selMu sync.RWMutex `yaml:"-" json:"-"` // protects on-demand member computation
+	// bestKey remembers the current best-group pick so selection can apply
+	// health-check-tolerance hysteresis instead of flipping on every sample.
+	bestMu  sync.Mutex `yaml:"-" json:"-"`
+	bestKey string     `yaml:"-" json:"-"`
 
 	ResolveProxy        func(name string) *Proxy        `yaml:"-" json:"-"`
 	ResolveGroup        func(name string) *ProxyGroup   `yaml:"-" json:"-"`
@@ -949,11 +1005,15 @@ func (g *ProxyGroup) HealthSnapshot() map[string]HealthInfo {
 	result := make(map[string]HealthInfo, len(bucket))
 	for key, hs := range bucket {
 		result[key] = HealthInfo{
-			Alive:     hs.alive,
-			Latency:   hs.latency,
-			FailCount: hs.failCount,
-			LastCheck: hs.lastCheck,
-			LastError: hs.lastError,
+			Alive:         hs.alive,
+			Latency:       hs.latency,
+			SmoothLatency: hs.smoothLatency,
+			Jitter:        hs.jitter,
+			SuccessRate:   hs.successRate,
+			CheckMode:     hs.checkMode,
+			FailCount:     hs.failCount,
+			LastCheck:     hs.lastCheck,
+			LastError:     hs.lastError,
 		}
 	}
 	return result
@@ -961,11 +1021,45 @@ func (g *ProxyGroup) HealthSnapshot() map[string]HealthInfo {
 
 // HealthInfo is a public snapshot of a proxy's health status.
 type HealthInfo struct {
-	Alive     bool
-	Latency   time.Duration
+	Alive   bool
+	Latency time.Duration // most recent successful sample
+	// SmoothLatency is the EWMA of successful samples and is what best-group
+	// selection uses, so a single spike cannot reorder members.
+	SmoothLatency time.Duration
+	Jitter        time.Duration // EWMA of |latency - previous EWMA|
+	SuccessRate   float64       // EWMA of check success (0..1)
+	// CheckMode is "http" for a deep check through the proxy or "tcp" for a
+	// port-only probe; an empty value means unknown/legacy.
+	CheckMode string
 	FailCount int
 	LastCheck time.Time
 	LastError string
+}
+
+// SummarizeHealth aggregates a group health snapshot for nested-group display:
+// alive means at least one inner member passed its checks, latency is the best
+// smooth latency among alive members, and checked reports whether any inner
+// member has health data at all (so callers can show "unchecked" instead of
+// falsely reporting dead).
+func SummarizeHealth(snap map[string]HealthInfo) (alive bool, latency time.Duration, checked bool) {
+	for _, h := range snap {
+		if h.LastCheck.IsZero() {
+			continue
+		}
+		checked = true
+		if !h.Alive {
+			continue
+		}
+		alive = true
+		l := h.SmoothLatency
+		if l <= 0 {
+			l = h.Latency
+		}
+		if latency == 0 || (l > 0 && l < latency) {
+			latency = l
+		}
+	}
+	return alive, latency, checked
 }
 
 // nextSelectMember returns the active member for a select group. If the
@@ -1024,10 +1118,9 @@ func (g *ProxyGroup) nextRoundRobinAliveMember(members []GroupMember) GroupMembe
 func (g *ProxyGroup) nextByHealthMember(members []GroupMember) GroupMember {
 	globalHealthRegistry.mu.RLock()
 	bucket := globalHealthRegistry.groups[g.Name]
-	defer globalHealthRegistry.mu.RUnlock()
 
 	var best GroupMember
-	var bestLatency time.Duration
+	var bestScore time.Duration
 	allChecked := true
 	for _, m := range members {
 		key := m.HealthKey()
@@ -1036,27 +1129,54 @@ func (g *ProxyGroup) nextByHealthMember(members []GroupMember) GroupMember {
 			if !h.alive {
 				continue
 			}
-			if best.Name == "" || h.latency < bestLatency {
+			score := h.score()
+			if best.Name == "" || score < bestScore {
 				best = m
-				bestLatency = h.latency
+				bestScore = score
 			}
 		} else {
 			// no health data yet for this member
 			allChecked = false
 		}
 	}
-	if best.Name != "" {
-		return best
+	if best.Name == "" {
+		globalHealthRegistry.mu.RUnlock()
+		// fallback: assume unchecked members are healthy and return the first one
+		if !allChecked {
+			for _, m := range members {
+				if _, ok := bucket[m.HealthKey()]; !ok {
+					return m
+				}
+			}
+		}
+		return GroupMember{}
 	}
-	// fallback: if not all members have been checked, assume the unchecked ones are healthy and return the first one
-	if !allChecked {
-		for _, m := range members {
-			if _, ok := bucket[m.HealthKey()]; !ok {
-				return m
+
+	// Hysteresis: keep the current best unless the challenger is better by more
+	// than health-check-tolerance (ms). Without this, a single noisy sample
+	// reorders the group on every check round.
+	tolerance := time.Duration(0)
+	if g.HealthCheckTolerance != nil && *g.HealthCheckTolerance > 0 {
+		tolerance = time.Duration(*g.HealthCheckTolerance) * time.Millisecond
+	}
+	g.bestMu.Lock()
+	defer g.bestMu.Unlock()
+	chosen := best
+	if g.bestKey != "" && g.bestKey != best.HealthKey() {
+		if cur, ok := bucket[g.bestKey]; ok && cur.alive {
+			if bestScore+tolerance >= cur.score() {
+				for _, m := range members {
+					if m.HealthKey() == g.bestKey {
+						chosen = m
+						break
+					}
+				}
 			}
 		}
 	}
-	return GroupMember{}
+	g.bestKey = chosen.HealthKey()
+	globalHealthRegistry.mu.RUnlock()
+	return chosen
 }
 
 // SetHealth records the result of a single health check. It uses consecutive
@@ -1065,6 +1185,12 @@ func (g *ProxyGroup) nextByHealthMember(members []GroupMember) GroupMember {
 // successes. The key must be GroupMember.HealthKey(). It returns true if the
 // member's alive state actually changed.
 func (g *ProxyGroup) SetHealth(key string, checkAlive bool, latency time.Duration, errs ...string) bool {
+	return g.SetHealthObserved(key, checkAlive, latency, "", errs...)
+}
+
+// SetHealthObserved is SetHealth with the check kind ("http" deep check or "tcp"
+// port-only probe) recorded for UI diagnostics.
+func (g *ProxyGroup) SetHealthObserved(key string, checkAlive bool, latency time.Duration, mode string, errs ...string) bool {
 	globalHealthRegistry.mu.Lock()
 	defer globalHealthRegistry.mu.Unlock()
 
@@ -1078,7 +1204,7 @@ func (g *ProxyGroup) SetHealth(key string, checkAlive bool, latency time.Duratio
 	}
 
 	h.latency = latency
-	h.lastCheck = time.Now()
+	h.observe(checkAlive, latency, mode)
 	if checkAlive {
 		h.lastError = ""
 	} else if len(errs) > 0 {
@@ -1108,6 +1234,11 @@ func (g *ProxyGroup) SetHealth(key string, checkAlive bool, latency time.Duratio
 // for explicit manual health tests where the user expects the result to be
 // reflected immediately in dynamic subscription selection.
 func (g *ProxyGroup) SetHealthImmediate(key string, alive bool, latency time.Duration, errs ...string) bool {
+	return g.SetHealthImmediateObserved(key, alive, latency, "", errs...)
+}
+
+// SetHealthImmediateObserved is SetHealthImmediate with the check kind recorded.
+func (g *ProxyGroup) SetHealthImmediateObserved(key string, alive bool, latency time.Duration, mode string, errs ...string) bool {
 	globalHealthRegistry.mu.Lock()
 	defer globalHealthRegistry.mu.Unlock()
 
@@ -1122,7 +1253,7 @@ func (g *ProxyGroup) SetHealthImmediate(key string, alive bool, latency time.Dur
 
 	changed := isNew || h.alive != alive
 	h.latency = latency
-	h.lastCheck = time.Now()
+	h.observe(alive, latency, mode)
 	h.alive = alive
 	if alive {
 		h.lastError = ""
@@ -1150,11 +1281,15 @@ func (g *ProxyGroup) GetHealthInfo(key string) HealthInfo {
 	defer globalHealthRegistry.mu.RUnlock()
 	if hs, ok := globalHealthRegistry.groups[g.Name][key]; ok {
 		return HealthInfo{
-			Alive:     hs.alive,
-			Latency:   hs.latency,
-			FailCount: hs.failCount,
-			LastCheck: hs.lastCheck,
-			LastError: hs.lastError,
+			Alive:         hs.alive,
+			Latency:       hs.latency,
+			SmoothLatency: hs.smoothLatency,
+			Jitter:        hs.jitter,
+			SuccessRate:   hs.successRate,
+			CheckMode:     hs.checkMode,
+			FailCount:     hs.failCount,
+			LastCheck:     hs.lastCheck,
+			LastError:     hs.lastError,
 		}
 	}
 	return HealthInfo{}

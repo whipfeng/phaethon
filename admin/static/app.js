@@ -4272,8 +4272,12 @@ window.NodeViewer = (function() {
         const latencyMs = raw.LatencyMs !== undefined ? raw.LatencyMs : raw.latencyMs;
         const lastCheck = raw.LastCheck || raw.lastCheck;
         const lastError = raw.LastError || raw.lastError || '';
+        const smoothLatencyMs = raw.SmoothLatencyMs !== undefined ? raw.SmoothLatencyMs : raw.smoothLatencyMs;
+        const jitterMs = raw.JitterMs !== undefined ? raw.JitterMs : raw.jitterMs;
+        const successRate = raw.SuccessRate !== undefined ? raw.SuccessRate : raw.successRate;
+        const checkMode = raw.CheckMode || raw.checkMode || '';
         const checked = alive !== undefined && alive !== null;
-        return { alive, latencyMs, lastCheck, lastError, checked };
+        return { alive, latencyMs, lastCheck, lastError, smoothLatencyMs, jitterMs, successRate, checkMode, checked };
     }
 
     function setHealth(name, raw) {
@@ -4325,12 +4329,27 @@ window.NodeViewer = (function() {
 
     function statusHtml(h) {
         if (!h || !h.checked) return '<span class="status-dot status-inactive" title="' + t('nodeViewer.unchecked','unchecked') + '"></span> <span class="text-muted">-</span>';
-        if (h.alive) return '<span class="status-dot status-active" title="alive"></span> <span class="text-small">' + formatLatency(h.latencyMs) + '</span>';
+        if (h.alive) {
+            const chip = h.checkMode === 'tcp'
+                ? ' <span class="type-badge" title="' + t('nodeViewer.portOnly','TCP port check only') + '">tcp</span>'
+                : '';
+            return '<span class="status-dot status-active" title="alive"></span> <span class="text-small">' + formatLatency(h.latencyMs) + '</span>' + chip;
+        }
         const errTitle = h.lastError ? escapeHtml(h.lastError) : 'dead';
         const errText = h.lastError
             ? ' <span class="text-muted text-small node-viewer-err" title="' + errTitle + '">' + escapeHtml(h.lastError) + '</span>'
             : '';
         return '<span class="status-dot status-error" title="' + errTitle + '"></span> <span class="text-muted">' + t('nodeViewer.dead','dead') + '</span>' + errText;
+    }
+
+    function healthTitle(h) {
+        if (!h) return '';
+        const parts = [];
+        if (h.smoothLatencyMs) parts.push('smooth ' + h.smoothLatencyMs + ' ms');
+        if (h.jitterMs) parts.push('jitter ' + h.jitterMs + ' ms');
+        if (typeof h.successRate === 'number' && h.checked) parts.push('success ' + Math.round(h.successRate * 100) + '%');
+        if (h.checkMode) parts.push(h.checkMode);
+        return parts.join(' · ');
     }
 
     function renderTable() {
@@ -4367,7 +4386,7 @@ window.NodeViewer = (function() {
                 { text: node.server || '' },
                 { text: node.port || '-' },
                 { html: statusHtml(h) },
-                { text: formatLatency(h && h.latencyMs) },
+                { html: '<span title="' + escapeHtml(healthTitle(h)) + '">' + formatLatency(h && h.latencyMs) + '</span>' },
                 { html: actionsHtml }
             ];
             cells.forEach(c => {

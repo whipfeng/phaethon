@@ -2766,11 +2766,15 @@ func (s *AdminServer) apiProxyHealthCheck(w http.ResponseWriter, r *http.Request
 		return
 	}
 	jsonResponse(w, map[string]interface{}{
-		"name":      name,
-		"alive":     info.Alive,
-		"latencyMs": info.Latency.Milliseconds(),
-		"lastCheck": info.LastCheck,
-		"lastError": info.LastError,
+		"name":            name,
+		"alive":           info.Alive,
+		"latencyMs":       info.Latency.Milliseconds(),
+		"lastCheck":       info.LastCheck,
+		"lastError":       info.LastError,
+		"smoothLatencyMs": info.SmoothLatency.Milliseconds(),
+		"jitterMs":        info.Jitter.Milliseconds(),
+		"successRate":     info.SuccessRate,
+		"checkMode":       info.CheckMode,
 	})
 }
 
@@ -3903,21 +3907,33 @@ func (s *AdminServer) apiGroupSubscription(w http.ResponseWriter, r *http.Reques
 			var latencyMs int64
 			var lastCheck time.Time
 			var lastError string
+			var smoothMs int64
+			var jitterMs int64
+			var successRate float64
+			var checkMode string
 			if h, ok := healthMap[key]; ok {
 				alive = h.Alive
 				latencyMs = h.Latency.Milliseconds()
 				lastCheck = h.LastCheck
 				lastError = h.LastError
+				smoothMs = h.SmoothLatency.Milliseconds()
+				jitterMs = h.Jitter.Milliseconds()
+				successRate = h.SuccessRate
+				checkMode = h.CheckMode
 			}
 			respNodes = append(respNodes, map[string]interface{}{
-				"name":      name,
-				"type":      n["type"],
-				"server":    n["server"],
-				"port":      n["port"],
-				"alive":     alive,
-				"latencyMs": latencyMs,
-				"lastCheck": lastCheck,
-				"lastError": lastError,
+				"name":            name,
+				"type":            n["type"],
+				"server":          n["server"],
+				"port":            n["port"],
+				"alive":           alive,
+				"latencyMs":       latencyMs,
+				"lastCheck":       lastCheck,
+				"lastError":       lastError,
+				"smoothLatencyMs": smoothMs,
+				"jitterMs":        jitterMs,
+				"successRate":     successRate,
+				"checkMode":       checkMode,
 			})
 		}
 		jsonResponse(w, map[string]interface{}{
@@ -3994,11 +4010,15 @@ func (s *AdminServer) apiGroupHealthCheck(w http.ResponseWriter, r *http.Request
 			return
 		}
 		jsonResponse(w, map[string]interface{}{
-			"name":      nodeName,
-			"alive":     info.Alive,
-			"latencyMs": info.Latency.Milliseconds(),
-			"lastCheck": info.LastCheck,
-			"lastError": info.LastError,
+			"name":            nodeName,
+			"alive":           info.Alive,
+			"latencyMs":       info.Latency.Milliseconds(),
+			"lastCheck":       info.LastCheck,
+			"lastError":       info.LastError,
+			"smoothLatencyMs": info.SmoothLatency.Milliseconds(),
+			"jitterMs":        info.Jitter.Milliseconds(),
+			"successRate":     info.SuccessRate,
+			"checkMode":       info.CheckMode,
 		})
 		return
 	}
@@ -4078,10 +4098,14 @@ func (s *AdminServer) apiGroupTest(w http.ResponseWriter, r *http.Request) {
 	resp := make(map[string]interface{}, len(snap))
 	for key, h := range snap {
 		resp[key] = map[string]interface{}{
-			"alive":     h.Alive,
-			"latencyMs": h.Latency.Milliseconds(),
-			"lastCheck": h.LastCheck,
-			"lastError": h.LastError,
+			"alive":           h.Alive,
+			"latencyMs":       h.Latency.Milliseconds(),
+			"lastCheck":       h.LastCheck,
+			"lastError":       h.LastError,
+			"smoothLatencyMs": h.SmoothLatency.Milliseconds(),
+			"jitterMs":        h.Jitter.Milliseconds(),
+			"successRate":     h.SuccessRate,
+			"checkMode":       h.CheckMode,
 		}
 	}
 	jsonResponse(w, resp)
@@ -4201,26 +4225,38 @@ func buildGroupMemberList(g *config.ProxyGroup) []map[string]interface{} {
 		var latencyMs int64
 		var lastCheck time.Time
 		var lastError string
+		var smoothMs int64
+		var jitterMs int64
+		var successRate float64
+		var checkMode string
 		if h, ok := healthMap[key]; ok {
 			alive = h.Alive
 			latencyMs = h.Latency.Milliseconds()
 			lastCheck = h.LastCheck
 			lastError = h.LastError
+			smoothMs = h.SmoothLatency.Milliseconds()
+			jitterMs = h.Jitter.Milliseconds()
+			successRate = h.SuccessRate
+			checkMode = h.CheckMode
 		} else if !m.FromSubscription {
 			// Manual proxies are considered alive until explicitly tested.
 			alive = true
 		}
 
 		item := map[string]interface{}{
-			"name":      m.Name,
-			"source":    source,
-			"isGroup":   m.IsGroup,
-			"alive":     alive,
-			"latencyMs": latencyMs,
-			"lastCheck": lastCheck,
-			"lastError": lastError,
-			"active":    m == active,
-			"selected":  true,
+			"name":            m.Name,
+			"source":          source,
+			"isGroup":         m.IsGroup,
+			"alive":           alive,
+			"latencyMs":       latencyMs,
+			"lastCheck":       lastCheck,
+			"lastError":       lastError,
+			"smoothLatencyMs": smoothMs,
+			"jitterMs":        jitterMs,
+			"successRate":     successRate,
+			"checkMode":       checkMode,
+			"active":          m == active,
+			"selected":        true,
 		}
 
 		if m.IsGroup {
@@ -4667,16 +4703,20 @@ func (s *AdminServer) apiSubscriptionActions(w http.ResponseWriter, r *http.Requ
 			h := healthByNode[n]
 			ov := sub.Overrides[n]
 			nodes[i] = map[string]interface{}{
-				"name":        n,
-				"type":        p.Type,
-				"server":      p.Server,
-				"port":        p.Port,
-				"alive":       h.Alive,
-				"latencyMs":   h.Latency.Milliseconds(),
-				"lastCheck":   h.LastCheck,
-				"lastError":   h.LastError,
-				"linkOptions": linkOptionsOf(p.WithOverride(ov)),
-				"overrides":   linkOverrideState(ov),
+				"name":            n,
+				"type":            p.Type,
+				"server":          p.Server,
+				"port":            p.Port,
+				"alive":           h.Alive,
+				"latencyMs":       h.Latency.Milliseconds(),
+				"lastCheck":       h.LastCheck,
+				"lastError":       h.LastError,
+				"smoothLatencyMs": h.SmoothLatency.Milliseconds(),
+				"jitterMs":        h.Jitter.Milliseconds(),
+				"successRate":     h.SuccessRate,
+				"checkMode":       h.CheckMode,
+				"linkOptions":     linkOptionsOf(p.WithOverride(ov)),
+				"overrides":       linkOverrideState(ov),
 			}
 		}
 		jsonResponse(w, nodes)
@@ -4702,10 +4742,14 @@ func (s *AdminServer) apiSubscriptionActions(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		jsonResponse(w, map[string]interface{}{
-			"alive":     info.Alive,
-			"latencyMs": info.Latency.Milliseconds(),
-			"lastCheck": info.LastCheck,
-			"lastError": info.LastError,
+			"alive":           info.Alive,
+			"latencyMs":       info.Latency.Milliseconds(),
+			"lastCheck":       info.LastCheck,
+			"lastError":       info.LastError,
+			"smoothLatencyMs": info.SmoothLatency.Milliseconds(),
+			"jitterMs":        info.Jitter.Milliseconds(),
+			"successRate":     info.SuccessRate,
+			"checkMode":       info.CheckMode,
 		})
 
 	default:

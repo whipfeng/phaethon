@@ -368,7 +368,7 @@ body {
 }
 
 /* Fixed layout for the group node table to prevent jitter on status updates */
-.sub-nodes-table { table-layout: fixed; }
+.sub-nodes-table { table-layout: fixed; min-width: 720px; }
 .sub-nodes-table th,
 .sub-nodes-table td {
     overflow: hidden;
@@ -392,6 +392,7 @@ body {
 #sub-nodes-modal .sub-nodes-table thead th:nth-child(5), #sub-nodes-modal .sub-nodes-table tbody td:nth-child(5) { width: 11%; }
 #sub-nodes-modal .sub-nodes-table thead th:nth-child(6), #sub-nodes-modal .sub-nodes-table tbody td:nth-child(6) { width: 9%; }
 #sub-nodes-modal .sub-nodes-table thead th:nth-child(7), #sub-nodes-modal .sub-nodes-table tbody td:nth-child(7) { width: 7%; text-align: center; }
+#sub-nodes-modal .sub-nodes-table { min-width: 640px; }
 #sub-nodes-modal .sub-nodes-table td { font-size: 0.85rem; }
 #sub-nodes-modal .sub-nodes-table td:nth-child(3),
 #sub-nodes-modal .sub-nodes-table td:nth-child(1) { direction: ltr; }
@@ -838,6 +839,15 @@ body {
     margin-bottom: 0;
     width: 100%;
     border-collapse: collapse;
+}
+/* The member table opts into .data-table's responsive card layout on mobile;
+   on desktop keep it inside a horizontal scroller so nine columns never squeeze. */
+.group-detail-panel .detail-table-wrap {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+}
+.group-detail-panel .detail-table {
+    min-width: 760px;
 }
 .group-detail-panel th,
 .group-detail-panel td {
@@ -3070,4 +3080,15 @@ td[data-label="P2P"] .p2p-cfg-line {
 /* Parked (disabled) prefix/domain route rows: config kept, not advertised. */
 .route-row-disabled td {
     opacity: 0.55;
+}
+
+/* Group member table: on phones the generic .data-table card layout takes
+   over, so the desktop min-width must not force page-level horizontal scroll. */
+@media (max-width: 767px) {
+    .group-detail-panel .detail-table {
+        min-width: 0;
+    }
+    .group-detail-panel .detail-table-wrap {
+        overflow-x: visible;
+    }
 }

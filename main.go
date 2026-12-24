@@ -2421,9 +2421,17 @@ func wireAdminCallbacks(resources *activeResources) {
 		if m.IsGroup {
 			innerGroup, err := db.GetProxyGroup(proxyName)
 			if err == nil && innerGroup != nil {
-				selected := innerGroup.NextWithVisited(make(map[string]bool))
-				g.SetHealthImmediate(key, selected != nil, 0)
-				// Save health state
+				alive, latency, checked := config.SummarizeHealth(innerGroup.HealthSnapshot())
+				if !checked {
+					// First test of a nested group: probe its members so the
+					// result reflects inner quality instead of "has a member".
+					checkGroupHealth(innerGroup)
+					alive, latency, checked = config.SummarizeHealth(innerGroup.HealthSnapshot())
+				}
+				if !checked {
+					return config.HealthInfo{}, nil
+				}
+				g.SetHealthImmediateObserved(key, alive, latency, "group")
 				snap := g.HealthSnapshot()
 				db.NotifyGroupHealth(g.Name, snap)
 				_ = db.PutProxyGroup(g)
@@ -2449,14 +2457,16 @@ func wireAdminCallbacks(resources *activeResources) {
 		var alive bool
 		var latency time.Duration
 		var reason string
+		mode := "http"
 		if testURL == "" {
+			mode = "tcp"
 			alive, latency, reason = checkProxyTCPHealth(p)
 		} else {
 			host, port, useHTTP := parseTestURL(testURL)
 			path := getTestPath(testURL)
 			alive, latency, reason = checkProxyHealth(p, host, port, useHTTP, path)
 		}
-		g.SetHealthImmediate(key, alive, latency, reason)
+		g.SetHealthImmediateObserved(key, alive, latency, mode, reason)
 		snap := g.HealthSnapshot()
 		db.NotifyGroupHealth(g.Name, snap)
 		_ = db.PutProxyGroup(g)
@@ -2488,7 +2498,7 @@ func wireAdminCallbacks(resources *activeResources) {
 			util.LogModuleWarn("main", "[HEALTH] list groups for sub %s fail: %v", subName, err)
 		} else {
 			for _, g := range groups {
-				g.SetHealthImmediate(key, alive, latency, reason)
+				g.SetHealthImmediateObserved(key, alive, latency, "http", reason)
 				// Save health state for this group
 				snap := g.HealthSnapshot()
 				db.NotifyGroupHealth(g.Name, snap)
@@ -2501,6 +2511,7 @@ func wireAdminCallbacks(resources *activeResources) {
 			Latency:   latency,
 			LastCheck: time.Now(),
 			LastError: reason,
+			CheckMode: "http",
 		}, nil
 	}
 	adminSrv.CheckProxyHealth = func(proxyName string) (config.HealthInfo, error) {
@@ -2528,6 +2539,7 @@ func wireAdminCallbacks(resources *activeResources) {
 				Latency:   latency,
 				LastCheck: time.Now(),
 				LastError: reason,
+				CheckMode: "http",
 			}, nil
 		}
 
@@ -2538,6 +2550,7 @@ func wireAdminCallbacks(resources *activeResources) {
 			Latency:   latency,
 			LastCheck: time.Now(),
 			LastError: reason,
+			CheckMode: "tcp",
 		}, nil
 	}
 	adminSrv.GetReverseBindings = func() []server.PortBinding {
@@ -3035,14 +3048,16 @@ func checkGroupHealth(g *config.ProxyGroup) {
 			var alive bool
 			var latency time.Duration
 			var reason string
+			mode := "http"
 			if testURL == "" {
 				// TCP-only check: dial through p.Next to reach p's server
+				mode = "tcp"
 				alive, latency, reason = checkProxyTCPHealth(it.p)
 			} else {
 				// Deep check: dial through proxy to test URL
 				alive, latency, reason = checkProxyHealth(it.p, host, port, useHTTP, path)
 			}
-			g.SetHealth(it.key, alive, latency, reason)
+			g.SetHealthObserved(it.key, alive, latency, mode, reason)
 		}(it)
 	}
 	wg.Wait()
@@ -3078,17 +3093,23 @@ func checkGroupTest(g *config.ProxyGroup) {
 		if m.IsGroup {
 			innerGroup, err := db.GetProxyGroup(m.Name)
 			if err != nil || innerGroup == nil {
-				g.SetHealthImmediate(key, false, 0)
+				g.SetHealthImmediateObserved(key, false, 0, "group", "group not found")
 				continue
 			}
-			p = innerGroup.NextWithVisited(make(map[string]bool))
-			if p == nil {
-				g.SetHealthImmediate(key, false, 0)
+			alive, latency, checked := config.SummarizeHealth(innerGroup.HealthSnapshot())
+			if !checked {
+				checkGroupHealth(innerGroup)
+				alive, latency, checked = config.SummarizeHealth(innerGroup.HealthSnapshot())
+			}
+			if !checked {
+				// Nothing measured yet: leave the nested member unchecked instead
+				// of falsely reporting it dead.
 				continue
 			}
-		} else {
-			p = g.ResolveMember(m)
+			g.SetHealthImmediateObserved(key, alive, latency, "group")
+			continue
 		}
+		p = g.ResolveMember(m)
 
 		if p == nil {
 			g.SetHealthImmediate(key, false, 0)
@@ -3122,12 +3143,14 @@ func checkGroupTest(g *config.ProxyGroup) {
 			var alive bool
 			var latency time.Duration
 			var reason string
+			mode := "http"
 			if testURL == "" {
+				mode = "tcp"
 				alive, latency, reason = checkProxyTCPHealth(p)
 			} else {
 				alive, latency, reason = checkProxyHealth(p, host, port, useHTTP, path)
 			}
-			g.SetHealthImmediate(key, alive, latency, reason)
+			g.SetHealthImmediateObserved(key, alive, latency, mode, reason)
 		}(key, p)
 	}
 	wg.Wait()

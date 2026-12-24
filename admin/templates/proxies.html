@@ -1456,7 +1456,8 @@ function createDetailPanel(name) {
             <button class="btn btn-sm btn-outline" onclick="toggleGroupExpand('${escapeHtml(name)}')">✕ Close</button>
         </div>
         <div class="detail-loading" style="color:var(--text-muted);font-size:0.85rem;">Loading...</div>
-        <table class="detail-table" style="display:none;">
+        <div class="detail-table-wrap">
+        <table class="detail-table data-table" style="display:none;">
             <thead>
                 <tr>
                     <th>Active</th>
@@ -1472,6 +1473,7 @@ function createDetailPanel(name) {
             </thead>
             <tbody></tbody>
         </table>
+        </div>
     `;
 
     // Insert after the last card in the row
@@ -1497,13 +1499,16 @@ async function loadGroupMembers(name) {
 
 function formatMemberStatus(m) {
     const checked = m.lastCheck && !String(m.lastCheck).startsWith('0001-01-01');
+    const modeChip = m.checkMode === 'tcp'
+        ? ` <span class="type-badge" title="${typeof i18n !== 'undefined' ? (i18n.t('nodeViewer.portOnly') || 'TCP port check only') : 'TCP port check only'}">tcp</span>`
+        : '';
     if (m.isGroup) {
         return m.alive
             ? { html: '<span class="status-dot status-active"></span> alive' }
             : { html: '<span class="status-dot status-error"></span> dead' };
     }
     if (!checked) return { html: '<span class="status-dot status-inactive"></span> -' };
-    if (m.alive) return { html: '<span class="status-dot status-active"></span> alive' };
+    if (m.alive) return { html: '<span class="status-dot status-active"></span> alive' + modeChip };
     const errTitle = m.lastError ? escapeHtml(m.lastError) : 'dead';
     const errText = m.lastError
         ? ' <span class="text-muted" style="font-size:0.8em;" title="' + errTitle + '">' + escapeHtml(m.lastError) + '</span>'
@@ -1514,6 +1519,17 @@ function formatMemberStatus(m) {
 function formatMemberLatency(ms) {
     if (!ms) return '-';
     return `${ms} ms`;
+}
+
+function memberLatencyTitle(m) {
+    const parts = [];
+    if (m.smoothLatencyMs) parts.push('smooth ' + m.smoothLatencyMs + ' ms');
+    if (m.jitterMs) parts.push('jitter ' + m.jitterMs + ' ms');
+    if (typeof m.successRate === 'number' && m.lastCheck && !String(m.lastCheck).startsWith('0001-01-01')) {
+        parts.push('success ' + Math.round(m.successRate * 100) + '%');
+    }
+    if (m.checkMode) parts.push(m.checkMode);
+    return parts.join(' · ');
 }
 
 function renderGroupMembers(name) {
@@ -1528,6 +1544,7 @@ function renderGroupMembers(name) {
     }
     const g = groups.find(x => x.name === name);
     const isSelect = g && g.type === 'select';
+    const L = (k, f) => (typeof i18n !== 'undefined' && i18n.t(k)) ? i18n.t(k) : f;
     tbody.innerHTML = '';
     const frag = document.createDocumentFragment();
     members.forEach(m => {
@@ -1542,16 +1559,17 @@ function renderGroupMembers(name) {
                 setActiveMember(name, m);
             });
         }
+        const latTitle = memberLatencyTitle(m);
         tr.innerHTML = `
-            <td>${m.active ? '<span class="status-dot status-active" title="active">●</span>' : ''}</td>
-            <td><strong>${escapeHtml(m.name)}</strong></td>
-            <td><span class="type-badge type-${escapeHtml(m.source || 'manual')}">${escapeHtml(m.source || 'manual')}</span></td>
-            <td><code class="type-badge type-${escapeHtml((m.type || '').toLowerCase())}">${escapeHtml(m.type || '-')}</code></td>
-            <td>${escapeHtml(m.server || '')}</td>
-            <td>${m.port || '-'}</td>
-            <td>${status.html}</td>
-            <td>${formatMemberLatency(m.latencyMs)}</td>
-            <td><button type="button" class="btn btn-sm btn-outline" data-member-test="${escapeHtml(m.name)}">${typeof i18n !== 'undefined' ? i18n.t('proxy.btnTest') : 'Test'}</button></td>
+            <td data-label="${escapeHtml(L('proxy.activeMember', 'Active'))}">${m.active ? '<span class="status-dot status-active" title="active">●</span>' : ''}</td>
+            <td data-label="${escapeHtml(L('nodeViewer.name', 'Name'))}"><strong>${escapeHtml(m.name)}</strong></td>
+            <td data-label="${escapeHtml(L('proxy.source', 'Source'))}"><span class="type-badge type-${escapeHtml(m.source || 'manual')}">${escapeHtml(m.source || 'manual')}</span></td>
+            <td data-label="${escapeHtml(L('nodeViewer.type', 'Type'))}"><code class="type-badge type-${escapeHtml((m.type || '').toLowerCase())}">${escapeHtml(m.type || '-')}</code></td>
+            <td data-label="${escapeHtml(L('nodeViewer.server', 'Server'))}">${escapeHtml(m.server || '')}</td>
+            <td data-label="${escapeHtml(L('nodeViewer.port', 'Port'))}">${m.port || '-'}</td>
+            <td data-label="${escapeHtml(L('nodeViewer.status', 'Status'))}">${status.html}</td>
+            <td data-label="${escapeHtml(L('nodeViewer.latency', 'Latency'))}"><span title="${escapeHtml(latTitle)}">${formatMemberLatency(m.latencyMs)}</span></td>
+            <td data-label="${escapeHtml(L('nodeViewer.actions', 'Actions'))}"><button type="button" class="btn btn-sm btn-outline" data-member-test="${escapeHtml(m.name)}">${typeof i18n !== 'undefined' ? i18n.t('proxy.btnTest') : 'Test'}</button></td>
         `;
         const testBtn = tr.querySelector('[data-member-test]');
         if (testBtn) {
@@ -1614,6 +1632,10 @@ async function testGroupMember(groupName, member, btn) {
         const data = await res.json();
         member.alive = !!data.alive;
         member.latencyMs = data.latencyMs !== undefined ? data.latencyMs : member.latencyMs;
+        member.smoothLatencyMs = data.smoothLatencyMs;
+        member.jitterMs = data.jitterMs;
+        member.successRate = data.successRate;
+        member.checkMode = data.checkMode;
         member.lastCheck = data.lastCheck || new Date().toISOString();
         member.lastError = data.lastError || '';
         const label = member.alive

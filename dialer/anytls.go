@@ -1,0 +1,95 @@
+package dialer
+
+import (
+	"context"
+	cryptotls "crypto/tls"
+	"encoding/binary"
+	"fmt"
+	"net"
+	"time"
+
+	"anytls/proxy/padding"
+	"anytls/proxy/session"
+
+	"phaethon/util"
+)
+
+// AnyTLSDialer connects through an AnyTLS server (TLS-based multiplexed proxy).
+// Each Dial opens one outer TLS session with a single stream; session reuse is
+// disabled so a closed stream releases its session immediately.
+type AnyTLSDialer struct {
+	BaseDialer
+}
+
+func (d *AnyTLSDialer) Dial(dstAddr string, dstPort int) (net.Conn, error) {
+	return d.DialContext(context.Background(), dstAddr, dstPort)
+}
+
+func (d *AnyTLSDialer) DialContext(ctx context.Context, dstAddr string, dstPort int) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sni := d.Proxy.Sni
+	if sni == "" {
+		sni = d.Proxy.Servername
+	}
+	if sni == "" {
+		sni = d.Proxy.Server
+	}
+
+	dialOut := func(dctx context.Context) (net.Conn, error) {
+		raw, cleanup, err := dialHandshakeConn(dctx, d.Proxy.Next, d.Proxy.Server, d.Proxy.Port)
+		if err != nil {
+			return nil, fmt.Errorf("anytls: connect to server %s:%d fail: %w", d.Proxy.Server, d.Proxy.Port, err)
+		}
+		defer cleanup()
+		tlsConn := cryptotls.Client(raw, &cryptotls.Config{
+			ServerName:         sni,
+			InsecureSkipVerify: d.Proxy.SkipCertVerify,
+		})
+		if err := tlsConn.HandshakeContext(dctx); err != nil {
+			raw.Close()
+			return nil, fmt.Errorf("anytls: TLS handshake fail: %w", err)
+		}
+		util.SetTCPNoDelay(tlsConn)
+		return tlsConn, nil
+	}
+
+	client := session.NewClient(ctx, dialOut, &padding.DefaultPaddingFactory,
+		30*time.Second, 30*time.Second, 0, true)
+	stream, err := client.CreateStream(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("anytls: create stream fail: %w", err)
+	}
+	if err := writeSocksAddr(stream, dstAddr, dstPort); err != nil {
+		stream.Close()
+		return nil, fmt.Errorf("anytls: write destination fail: %w", err)
+	}
+	util.LogModuleDebug("anytls", "Connecting %s via %s:%d", dstAddr, d.Proxy.Server, d.Proxy.Port)
+	return stream, nil
+}
+
+// writeSocksAddr writes a SOCKS5-style destination address, which is the
+// AnyTLS stream preamble.
+func writeSocksAddr(w net.Conn, host string, port int) error {
+	ip := net.ParseIP(host)
+	buf := make([]byte, 0, 1+1+255+2)
+	if ip4 := ip.To4(); ip4 != nil {
+		buf = append(buf, 0x01)
+		buf = append(buf, ip4...)
+	} else if ip6 := ip.To16(); ip6 != nil {
+		buf = append(buf, 0x04)
+		buf = append(buf, ip6...)
+	} else {
+		if len(host) > 255 {
+			return fmt.Errorf("host too long")
+		}
+		buf = append(buf, 0x03, byte(len(host)))
+		buf = append(buf, host...)
+	}
+	var p [2]byte
+	binary.BigEndian.PutUint16(p[:], uint16(port))
+	buf = append(buf, p[:]...)
+	_, err := w.Write(buf)
+	return err
+}

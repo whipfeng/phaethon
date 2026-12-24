@@ -281,6 +281,8 @@ func parseURI(uri string) (*Proxy, error) {
 		return parseSocks5URI(u, name, host, port)
 	case "vless":
 		return parseVLESSURI(u, name, host, port)
+	case "anytls":
+		return parseAnyTLSURI(u, name, host, port)
 	default:
 		return nil, fmt.Errorf("unsupported scheme: %s", u.Scheme)
 	}
@@ -444,6 +446,26 @@ func parseVLESSURI(u *url.URL, name, host string, port int) (*Proxy, error) {
 	p.Transport = q.Get("type")
 	p.WSPath = q.Get("path")
 	p.WSHost = q.Get("host")
+	return p, nil
+}
+
+// anytls://password@server:port?sni=example.com&insecure=1#name
+func parseAnyTLSURI(u *url.URL, name, host string, port int) (*Proxy, error) {
+	q := u.Query()
+	p := &Proxy{
+		Name:     name,
+		Type:     ProxyANYTLS,
+		Server:   host,
+		Port:     port,
+		Password: u.User.Username(),
+		Sni:      q.Get("sni"),
+	}
+	if p.Sni == "" {
+		p.Sni = q.Get("servername")
+	}
+	if q.Get("insecure") == "1" || q.Get("allowInsecure") == "1" || q.Get("skip-cert-verify") == "true" {
+		p.SkipCertVerify = true
+	}
 	return p, nil
 }
 

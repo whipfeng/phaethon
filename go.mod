@@ -3,6 +3,7 @@ module phaethon
 go 1.25.0
 
 require (
+	anytls v0.0.13
 	github.com/UserExistsError/conpty v0.1.4
 	github.com/apernet/hysteria/core/v2 v2.6.5
 	github.com/charmbracelet/bubbles v1.0.0
@@ -32,6 +33,7 @@ require (
 	github.com/charmbracelet/x/ansi v0.11.6 // indirect
 	github.com/charmbracelet/x/cellbuf v0.0.15 // indirect
 	github.com/charmbracelet/x/term v0.2.2 // indirect
+	github.com/chen3feng/stl4go v0.1.1 // indirect
 	github.com/clipperhouse/displaywidth v0.9.0 // indirect
 	github.com/clipperhouse/stringish v0.1.1 // indirect
 	github.com/clipperhouse/uax29/v2 v2.5.0 // indirect
@@ -52,6 +54,8 @@ require (
 	github.com/quic-go/qpack v0.5.1 // indirect
 	github.com/riobard/go-bloom v0.0.0-20200614022211-cdc8013cb5b3 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
+	github.com/sagernet/sing v0.5.1 // indirect
+	github.com/sirupsen/logrus v1.9.3 // indirect
 	github.com/stretchr/objx v0.5.2 // indirect
 	github.com/stretchr/testify v1.11.1 // indirect
 	github.com/vishvananda/netns v0.0.5 // indirect
@@ -66,3 +70,5 @@ require (
 )
 
 replace gvisor.dev/gvisor => ../gvisor-fork
+
+replace anytls => github.com/anytls/anytls-go v0.0.13

@@ -366,6 +366,8 @@ func NewDialer(proxy *config.Proxy) Dialer {
 		d = &Hysteria2Dialer{BaseDialer: BaseDialer{Proxy: proxy}}
 	case config.ProxyVLESS:
 		d = &VLESSDialer{BaseDialer: BaseDialer{Proxy: proxy}}
+	case config.ProxyANYTLS:
+		d = &AnyTLSDialer{BaseDialer: BaseDialer{Proxy: proxy}}
 	case config.ProxySSH:
 		d = &SSHDialer{BaseDialer: BaseDialer{Proxy: proxy}}
 	case "SS":

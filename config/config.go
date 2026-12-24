@@ -46,6 +46,7 @@ const (
 	ProxyHTTP      = "HTTP"
 	ProxyHTTPS     = "HTTPS"
 	ProxyVLESS     = "VLESS"
+	ProxyANYTLS    = "ANYTLS"
 	ProxySSH       = "SSH"
 )
 

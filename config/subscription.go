@@ -473,12 +473,18 @@ func parseVLESSURI(u *url.URL, name, host string, port int) (*Proxy, error) {
 // anytls://password@server:port?sni=example.com&insecure=1#name
 func parseAnyTLSURI(u *url.URL, name, host string, port int) (*Proxy, error) {
 	q := u.Query()
+	password := ""
+	if u.User != nil {
+		// The AnyTLS password is the whole userinfo (the reference client hashes
+		// User.String()), so a value containing ':' must not be split.
+		password = u.User.String()
+	}
 	p := &Proxy{
 		Name:     name,
 		Type:     ProxyANYTLS,
 		Server:   host,
 		Port:     port,
-		Password: u.User.Username(),
+		Password: password,
 		Sni:      q.Get("sni"),
 	}
 	if p.Sni == "" {

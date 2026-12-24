@@ -18,6 +18,18 @@ func TestParseAnyTLSURI(t *testing.T) {
 	}
 }
 
+func TestParseAnyTLSPasswordUserinfo(t *testing.T) {
+	p, err := parseURI("anytls://user:pa%3Ass@example.com:8443?sni=tls.example.com#node-b")
+	if err != nil {
+		t.Fatalf("parse anytls: %v", err)
+	}
+	// AnyTLS hashes the whole userinfo (reference client uses URL.User.String());
+	// a password containing ':' must not be truncated to the username part.
+	if p.Password != "user:pa%3Ass" {
+		t.Fatalf("password = %q, want %q", p.Password, "user:pa%3Ass")
+	}
+}
+
 func TestParseClashAnyTLS(t *testing.T) {
 	yaml := `
 proxies:

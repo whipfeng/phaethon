@@ -2,6 +2,7 @@ package dialer
 
 import (
 	"context"
+	"crypto/sha256"
 	cryptotls "crypto/tls"
 	"encoding/binary"
 	"fmt"
@@ -92,7 +93,17 @@ func (d *AnyTLSDialer) DialContext(ctx context.Context, dstAddr string, dstPort 
 		return tlsConn, nil
 	}
 
-	client := session.NewClient(ctx, dialOut, &padding.DefaultPaddingFactory,
+	client := session.NewClient(ctx, func(dctx context.Context) (net.Conn, error) {
+		conn, err := dialOut(dctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := writeAnyTLSAuth(conn, d.Proxy.Password); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("anytls: write auth: %w", err)
+		}
+		return conn, nil
+	}, &padding.DefaultPaddingFactory,
 		30*time.Second, 30*time.Second, 0, true)
 	stream, err := client.CreateStream(ctx)
 	if err != nil {
@@ -104,6 +115,27 @@ func (d *AnyTLSDialer) DialContext(ctx context.Context, dstAddr string, dstPort 
 	}
 	util.LogModuleDebug("anytls", "Connecting %s via %s:%d", dstAddr, d.Proxy.Server, d.Proxy.Port)
 	return stream, nil
+}
+
+// writeAnyTLSAuth sends the AnyTLS session preamble expected by the server:
+// SHA256(password) | paddingLen(2) | zero padding. The reference client sends
+// this on every new outer connection before any session frame.
+func writeAnyTLSAuth(w net.Conn, password string) error {
+	sum := sha256.Sum256([]byte(password))
+	paddingLen := 0
+	if f := padding.DefaultPaddingFactory.Load(); f != nil {
+		if sizes := f.GenerateRecordPayloadSizes(0); len(sizes) > 0 {
+			paddingLen = sizes[0]
+		}
+	}
+	buf := make([]byte, 0, len(sum)+2+paddingLen)
+	buf = append(buf, sum[:]...)
+	var p [2]byte
+	binary.BigEndian.PutUint16(p[:], uint16(paddingLen))
+	buf = append(buf, p[:]...)
+	buf = append(buf, make([]byte, paddingLen)...)
+	_, err := w.Write(buf)
+	return err
 }
 
 // writeSocksAddr writes a SOCKS5-style destination address, which is the

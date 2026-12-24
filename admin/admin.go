@@ -2683,6 +2683,7 @@ func (s *AdminServer) apiProxyHealthCheck(w http.ResponseWriter, r *http.Request
 		"alive":     info.Alive,
 		"latencyMs": info.Latency.Milliseconds(),
 		"lastCheck": info.LastCheck,
+		"lastError": info.LastError,
 	})
 }
 
@@ -4586,6 +4587,7 @@ func (s *AdminServer) apiSubscriptionActions(w http.ResponseWriter, r *http.Requ
 				"alive":       h.Alive,
 				"latencyMs":   h.Latency.Milliseconds(),
 				"lastCheck":   h.LastCheck,
+				"lastError":   h.LastError,
 				"linkOptions": linkOptionsOf(p.WithOverride(ov)),
 				"overrides":   linkOverrideState(ov),
 			}
@@ -4616,6 +4618,7 @@ func (s *AdminServer) apiSubscriptionActions(w http.ResponseWriter, r *http.Requ
 			"alive":     info.Alive,
 			"latencyMs": info.Latency.Milliseconds(),
 			"lastCheck": info.LastCheck,
+			"lastError": info.LastError,
 		})
 
 	default:

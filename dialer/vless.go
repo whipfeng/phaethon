@@ -1,6 +1,7 @@
 package dialer
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -17,9 +18,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/google/uuid"
 	utls "github.com/refraction-networking/utls"
@@ -34,9 +38,11 @@ const (
 	vlessFlowXRVUDP   = "xtls-rprx-vision-udp443"
 	vlessCommandTCP   = byte(0x01)
 	vlessCommandUDP   = byte(0x02)
-	vlessAddrTypeIPv4 = byte(0x01)
-	vlessAddrTypeIPv6 = byte(0x04)
-	vlessAddrTypeDomain = byte(0x03)
+	// VLESS address types (xray-core common/protocol): IPv4=1, Domain=2, IPv6=3.
+	// These are NOT the SOCKS5 values (domain=3, IPv6=4).
+	vlessAddrTypeIPv4   = byte(0x01)
+	vlessAddrTypeDomain = byte(0x02)
+	vlessAddrTypeIPv6   = byte(0x03)
 )
 
 // VLESSDialer connects through a VLESS proxy.
@@ -93,16 +99,32 @@ func (d *VLESSDialer) dialWithCommand(ctx context.Context, dstAddr string, dstPo
 		conn.Close()
 		return nil, fmt.Errorf("vless: write request header fail: %w", err)
 	}
-
-	// Read response header.
-	if err := d.readResponseHeader(conn); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("vless: read response header fail: %w", err)
-	}
 	conn.SetDeadline(time.Time{})
 
+	// The response header is read lazily on the first Read. xray servers keep
+	// it buffered until target data flows, and XTLS Vision servers only start
+	// forwarding once the client sends its first payload (usually the inner TLS
+	// ClientHello). Reading it here would deadlock for Vision nodes.
 	util.LogModuleDebug("vless", "Connecting %s:%d via %s:%d", d.Proxy.Name, d.ConnIDStr(), dstAddr, dstPort, d.Proxy.Server, d.Proxy.Port)
-	return conn, nil
+	vc := &vlessConn{Conn: conn}
+	if strings.HasPrefix(d.Proxy.Flow, "xtls-rprx-vision") {
+		uuid, err := parseVlessUUID(d.Proxy.UUID)
+		if err == nil {
+			v := &visionConn{Conn: vc, uuid: uuid}
+			// XTLS splice: when the server switches to direct copy it writes
+			// plaintext to the raw TCP socket, bypassing the outer TLS layer.
+			switch cc := conn.(type) {
+			case *utls.UConn:
+				v.raw = cc.NetConn()
+				v.takeLeft = func() []byte { return takeTLSLeftovers(cc.Conn) }
+			case *cryptotls.Conn:
+				v.raw = cc.NetConn()
+				v.takeLeft = func() []byte { return takeTLSLeftovers(cc) }
+			}
+			return v, nil
+		}
+	}
+	return vc, nil
 }
 
 // dialTransport opens the stream to the VLESS server and applies the
@@ -343,7 +365,7 @@ func (d *VLESSDialer) dialRealityTLS(ctx context.Context, rawConn net.Conn) (net
 		rawConn.Close()
 		return nil, fmt.Errorf("vless: REALITY GCM: %w", err)
 	}
-	aead.Seal(hello.SessionId[:0], hello.Random[20:24], hello.SessionId[:16], hello.Raw)
+	aead.Seal(hello.SessionId[:0], hello.Random[20:], hello.SessionId[:16], hello.Raw)
 	copy(hello.Raw[39:], hello.SessionId)
 
 	rawConn.SetDeadline(time.Now().Add(15 * time.Second))
@@ -469,6 +491,10 @@ func (d *VLESSDialer) writeRequestHeader(w io.Writer, cmd byte, dstAddr string, 
 }
 
 func (d *VLESSDialer) readResponseHeader(r io.Reader) error {
+	return readVlessResponseHeader(r)
+}
+
+func readVlessResponseHeader(r io.Reader) error {
 	resp := make([]byte, 2)
 	if _, err := io.ReadFull(r, resp); err != nil {
 		return err
@@ -485,6 +511,255 @@ func (d *VLESSDialer) readResponseHeader(r io.Reader) error {
 		// We don't need to parse server addons for normal forwarding.
 	}
 	return nil
+}
+
+// vlessConn defers the VLESS response-header read until the first Read so the
+// caller can send its first payload (inner TLS ClientHello) without deadlocking
+// against servers that buffer the header until target data arrives.
+type vlessConn struct {
+	net.Conn
+	once    sync.Once
+	headErr error
+
+	deadlineMu    sync.Mutex
+	readDeadline  time.Time
+	writeDeadline time.Time
+}
+
+func (c *vlessConn) SetDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	c.readDeadline = t
+	c.writeDeadline = t
+	c.deadlineMu.Unlock()
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *vlessConn) SetReadDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	c.readDeadline = t
+	c.deadlineMu.Unlock()
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *vlessConn) SetWriteDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	c.writeDeadline = t
+	c.deadlineMu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *vlessConn) Read(p []byte) (int, error) {
+	c.once.Do(func() {
+		c.deadlineMu.Lock()
+		want := c.readDeadline
+		c.deadlineMu.Unlock()
+		limit := time.Now().Add(15 * time.Second)
+		useTemporary := want.IsZero() || want.After(limit)
+		if useTemporary {
+			c.Conn.SetReadDeadline(limit)
+		}
+		if err := readVlessResponseHeader(c.Conn); err != nil {
+			c.headErr = fmt.Errorf("vless: read response header fail: %w", err)
+		}
+		if useTemporary {
+			c.Conn.SetReadDeadline(want)
+		}
+	})
+	if c.headErr != nil {
+		return 0, c.headErr
+	}
+	return c.Conn.Read(p)
+}
+
+// visionConn strips the XTLS Vision downlink padding. The server wraps every
+// downlink buffer as UUID(16) | cmd | contentLen(2) | paddingLen(2) | padding |
+// content while it is in padding mode. cmd == 0 means another block follows;
+// cmd 1/2 mean the rest of the stream is raw (direct copy).
+type visionConn struct {
+	net.Conn
+	uuid [16]byte
+
+	raw      net.Conn
+	takeLeft func() []byte
+	useRaw   bool
+
+	in          []byte
+	out         []byte
+	initialized bool
+	direct      bool
+	needHeader  bool
+	rcontent    int
+	rpadding    int
+	rawAfter    bool
+	splice      bool
+	pendingErr  error
+}
+
+func (c *visionConn) Write(p []byte) (int, error) {
+	// Splicing is one-directional here: the server may switch its downlink to a
+	// raw write, but we keep our uplink wrapped in the outer TLS because we do
+	// not emit client-side Vision padding to request the same switch.
+	return c.Conn.Write(p)
+}
+
+func (c *visionConn) Read(p []byte) (int, error) {
+	if len(c.out) == 0 && !c.direct {
+		_ = c.decode()
+	}
+	if len(c.out) > 0 {
+		n := copy(p, c.out)
+		c.out = c.out[n:]
+		return n, nil
+	}
+	if c.direct && c.useRaw && c.raw != nil {
+		return c.raw.Read(p)
+	}
+	if c.direct {
+		return c.Conn.Read(p)
+	}
+	if c.pendingErr != nil {
+		return 0, c.pendingErr
+	}
+	return 0, io.EOF
+}
+
+func (c *visionConn) decode() error {
+	for len(c.out) == 0 && !c.direct {
+		if !c.initialized {
+			if len(c.in) < 21 {
+				if err := c.fill(); err != nil {
+					return err
+				}
+				continue
+			}
+			if bytes.Equal(c.in[:16], c.uuid[:]) {
+				c.in = c.in[16:]
+				c.initialized = true
+				c.needHeader = true
+				continue
+			}
+			// Not a Vision block: the peer sent raw bytes.
+			c.direct = true
+			c.out = append(c.out, c.in...)
+			c.in = nil
+			return nil
+		}
+		if c.needHeader {
+			if len(c.in) < 5 {
+				if err := c.fill(); err != nil {
+					return err
+				}
+				continue
+			}
+			cmd := c.in[0]
+			c.rcontent = int(c.in[1])<<8 | int(c.in[2])
+			c.rpadding = int(c.in[3])<<8 | int(c.in[4])
+			c.in = c.in[5:]
+			c.needHeader = false
+			c.rawAfter = cmd != 0
+			c.splice = cmd == 2
+			continue
+		}
+		if c.rcontent > 0 {
+			n := c.rcontent
+			if n > len(c.in) {
+				n = len(c.in)
+			}
+			if n == 0 {
+				if err := c.fill(); err != nil {
+					return err
+				}
+				continue
+			}
+			c.out = append(c.out, c.in[:n]...)
+			c.in = c.in[n:]
+			c.rcontent -= n
+			continue
+		}
+		if c.rpadding > 0 {
+			n := c.rpadding
+			if n > len(c.in) {
+				n = len(c.in)
+			}
+			if n == 0 {
+				if err := c.fill(); err != nil {
+					return err
+				}
+				continue
+			}
+			c.in = c.in[n:]
+			c.rpadding -= n
+			continue
+		}
+		if c.rawAfter {
+			if c.splice && c.raw != nil {
+				// XTLS splice: the server writes the rest of the downlink
+				// directly to the TCP socket. Fold any bytes the TLS layer has
+				// already buffered back into the stream, then read raw.
+				if c.takeLeft != nil {
+					c.in = append(c.in, c.takeLeft()...)
+				}
+				c.useRaw = true
+			}
+			c.direct = true
+			c.out = append(c.out, c.in...)
+			c.in = nil
+			return nil
+		}
+		c.needHeader = true
+	}
+	return nil
+}
+
+func (c *visionConn) fill() error {
+	tmp := make([]byte, 32*1024)
+	n, err := c.Conn.Read(tmp)
+	if n > 0 {
+		c.in = append(c.in, tmp[:n]...)
+		if err != nil {
+			c.pendingErr = err
+		}
+		return nil
+	}
+	if err != nil {
+		c.pendingErr = err
+		return err
+	}
+	return nil
+}
+
+// takeTLSLeftovers extracts bytes the TLS layer has already read from the
+// socket but not delivered, so XTLS splice can continue on the raw connection
+// without dropping them. crypto/tls and uTLS keep decrypted leftovers in
+// "input" and raw leftovers in "rawInput"; xray-core uses the same reflection.
+func takeTLSLeftovers(v any) (out []byte) {
+	if v == nil {
+		return nil
+	}
+	defer func() {
+		if recover() != nil {
+			out = nil
+		}
+	}()
+	t := reflect.TypeOf(v).Elem()
+	base := uintptr(unsafe.Pointer(reflect.ValueOf(v).Pointer()))
+	if f, ok := t.FieldByName("input"); ok {
+		r := (*bytes.Reader)(unsafe.Pointer(base + f.Offset))
+		if r != nil && r.Len() > 0 {
+			b := make([]byte, r.Len())
+			if _, err := r.Read(b); err == nil {
+				out = append(out, b...)
+			}
+		}
+	}
+	if f, ok := t.FieldByName("rawInput"); ok {
+		b := (*bytes.Buffer)(unsafe.Pointer(base + f.Offset))
+		if b != nil && b.Len() > 0 {
+			out = append(out, b.Bytes()...)
+			b.Reset()
+		}
+	}
+	return out
 }
 
 // vlessPacketConn adapts a destination-specific VLESS UDP net.Conn to net.PacketConn.

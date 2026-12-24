@@ -2406,15 +2406,19 @@ func wireAdminCallbacks(resources *activeResources) {
 			return config.HealthInfo{}, fmt.Errorf("group not found: %s", groupName)
 		}
 		m := config.GroupMember{Name: proxyName, FromSubscription: true}
-		for _, mn := range g.ManualProxies {
-			if mn == proxyName {
-				m.FromSubscription = false
-				break
-			}
+		// A subscription node can also appear in ManualProxies (the group's
+		// selection list), so membership must be decided by whether the name
+		// actually resolves as a manual proxy/group, not by list presence.
+		if g.ResolveProxy != nil && g.ResolveProxy(proxyName) != nil {
+			m.FromSubscription = false
+		} else if g.ResolveGroup != nil && g.ResolveGroup(proxyName) != nil {
+			m.FromSubscription = false
+			m.IsGroup = true
 		}
 		key := m.HealthKey()
-		if !m.FromSubscription {
-			if innerGroup, err := db.GetProxyGroup(proxyName); err == nil && innerGroup != nil {
+		if m.IsGroup {
+			innerGroup, err := db.GetProxyGroup(proxyName)
+			if err == nil && innerGroup != nil {
 				selected := innerGroup.NextWithVisited(make(map[string]bool))
 				g.SetHealthImmediate(key, selected != nil, 0)
 				// Save health state
@@ -2424,7 +2428,7 @@ func wireAdminCallbacks(resources *activeResources) {
 				return g.GetHealthInfo(key), nil
 			}
 		}
-		p := g.Resolve(proxyName)
+		p := g.ResolveMember(m)
 		if p == nil {
 			g.SetHealthImmediate(key, false, 0)
 			snap := g.HealthSnapshot()

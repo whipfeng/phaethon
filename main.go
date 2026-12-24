@@ -3209,10 +3209,11 @@ func checkProxyHealth(p *config.Proxy, host string, port int, useHTTP bool, path
 	alive := true
 	reason := ""
 
-	// If HTTP URL, verify with a simple HEAD request.
+	// If HTTP URL, verify with a small GET (url-test style; some endpoints reject
+	// HEAD). Any 2xx/3xx counts as reachable, matching Clash/Mihomo.
 	if useHTTP {
 		conn.SetDeadline(time.Now().Add(5 * time.Second))
-		_, _ = fmt.Fprintf(conn, "HEAD %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, host)
+		_, _ = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: phaethon-health\r\nConnection: close\r\n\r\n", path, host)
 
 		buf := make([]byte, 512)
 		n, err := conn.Read(buf)
@@ -3223,12 +3224,9 @@ func checkProxyHealth(p *config.Proxy, host string, port int, useHTTP bool, path
 			} else {
 				reason = "short response"
 			}
-		} else {
-			// Check status code starts with 2 or 3.
-			if buf[9] != '2' && buf[9] != '3' {
-				alive = false
-				reason = fmt.Sprintf("HTTP status %q", string(buf[9]))
-			}
+		} else if code := parseHTTPStatusCode(buf[:n]); code < 200 || code >= 400 {
+			alive = false
+			reason = fmt.Sprintf("HTTP status %d", code)
 		}
 	}
 
@@ -3237,6 +3235,23 @@ func checkProxyHealth(p *config.Proxy, host string, port int, useHTTP bool, path
 		return true, latency, ""
 	}
 	return false, latency, reason
+}
+
+// parseHTTPStatusCode extracts the numeric status from an HTTP/1.x status line.
+func parseHTTPStatusCode(b []byte) int {
+	line := string(b)
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = line[:idx]
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return 0
+	}
+	code, err := strconv.Atoi(fields[1])
+	if err != nil || code < 100 || code > 599 {
+		return 0
+	}
+	return code
 }
 
 func parseTestURL(url string) (host string, port int, useHTTP bool) {

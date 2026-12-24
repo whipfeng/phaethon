@@ -268,6 +268,7 @@
                     <div class="segmented-control" id="g-type-seg">
                         <button type="button" class="mode-btn" data-type="select" onclick="setGroupType('select')">select</button>
                         <button type="button" class="mode-btn" data-type="best" onclick="setGroupType('best')">best</button>
+                        <button type="button" class="mode-btn" data-type="fallback" onclick="setGroupType('fallback')">fallback</button>
                         <button type="button" class="mode-btn" data-type="load-balance" onclick="setGroupType('load-balance')">load-balance</button>
                     </div>
                     <small id="g-type-help" class="form-help" style="display:block;margin-top:0.35rem;color:var(--text-secondary);"></small>
@@ -954,6 +955,7 @@ function updateGroupTypeHelp() {
     const helps = {
         'select': 'Use the active member if set; otherwise the first available member. Subscription nodes are tried before manual members.',
         'best': 'Returns the alive member with the lowest latency across subscription and manual members.',
+        'fallback': 'Priority failover: returns the first healthy member in list order and skips failed ones.',
         'load-balance': 'Round-robins across alive subscription and manual members.'
     };
     if (typeof i18n !== 'undefined') {
@@ -1680,8 +1682,8 @@ function setGroupSub(name) {
 function needsHealthCheck() {
     const type = document.getElementById('g-type').value;
     if (!type) return true;
-    // best / load-balance rely on latency / alive data.
-    return type === 'best' || type === 'load-balance';
+    // best / fallback / load-balance rely on latency / alive data.
+    return type === 'best' || type === 'fallback' || type === 'load-balance';
 }
 
 function updateGroupModeUI() {

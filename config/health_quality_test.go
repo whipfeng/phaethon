@@ -77,3 +77,45 @@ func TestSummarizeHealth(t *testing.T) {
 		t.Fatalf("all inner members dead: alive=%v checked=%v", alive, checked)
 	}
 }
+
+func TestFallbackPriorityFailover(t *testing.T) {
+	a := &Proxy{Name: "primary", Type: ProxySOCKS5, Server: "127.0.0.1", Port: 1}
+	b := &Proxy{Name: "backup", Type: ProxySOCKS5, Server: "127.0.0.1", Port: 2}
+	g := &ProxyGroup{
+		Name:          "g-fallback",
+		Type:          GroupFallback,
+		ManualProxies: []string{"primary", "backup"},
+		ResolveProxy: func(name string) *Proxy {
+			switch name {
+			case "primary":
+				return a
+			case "backup":
+				return b
+			}
+			return nil
+		},
+	}
+	if err := g.Init(); err != nil {
+		t.Fatal(err)
+	}
+	// Cold start: no health data, primary wins.
+	if p := g.Next(); p == nil || p.Name != "primary" {
+		t.Fatalf("cold start expected primary, got %v", p)
+	}
+	// One failed probe demotes primary immediately (standard fallback).
+	g.SetHealthObserved("primary", false, 0, "http", "probe failed")
+	if p := g.Next(); p == nil || p.Name != "backup" {
+		t.Fatalf("expected backup after primary failure, got %v", p)
+	}
+	// One success restores primary (priority order).
+	g.SetHealthObserved("primary", true, 80*time.Millisecond, "http")
+	if p := g.Next(); p == nil || p.Name != "primary" {
+		t.Fatalf("expected primary restored, got %v", p)
+	}
+	// All dead yields zero member so the caller can fall through.
+	g.SetHealthObserved("primary", false, 0, "http", "probe failed")
+	g.SetHealthObserved("backup", false, 0, "http", "probe failed")
+	if p := g.Next(); p != nil {
+		t.Fatalf("all dead should yield nil, got %v", p)
+	}
+}

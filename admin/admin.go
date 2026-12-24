@@ -4331,9 +4331,9 @@ func (s *AdminServer) apiGroups(w http.ResponseWriter, r *http.Request) {
 			httpError(w, "name and type required", http.StatusBadRequest)
 			return
 		}
-		validTypes := map[string]bool{"select": true, "load-balance": true, "best": true}
+		validTypes := map[string]bool{"select": true, "load-balance": true, "best": true, "fallback": true}
 		if !validTypes[g.Type] {
-			httpError(w, "type must be select/load-balance/best", http.StatusBadRequest)
+			httpError(w, "type must be select/load-balance/best/fallback", http.StatusBadRequest)
 			return
 		}
 		if len(g.Proxies) == 0 && g.Subscription == "" {

@@ -294,14 +294,20 @@ const (
 	GroupSelect      = "select"
 	GroupLoadBalance = "load-balance"
 	GroupBest        = "best"
+	// GroupFallback picks the first healthy member in list order (priority
+	// failover), matching Clash/Mihomo "fallback" semantics. Unlike best it does
+	// not compare latency; unlike select it reacts to health.
+	GroupFallback = "fallback"
 )
 
 // Health-check sampling thresholds.
-// A proxy is marked dead only after consecutive failures,
-// and marked alive only after consecutive successes.
+// Standard url-test/fallback semantics: one failed probe marks the member
+// unhealthy and one success restores it. Flapping is handled by the EWMA
+// latency (best groups) and health-check-tolerance, not by long retry streaks
+// that delay failover for minutes.
 const (
-	healthFailThreshold    = 3
-	healthSuccessThreshold = 2
+	healthFailThreshold    = 1
+	healthSuccessThreshold = 1
 	// EWMA factors: latency is smoothed so one spike cannot reorder a best
 	// group; jitter is the EWMA of |sample - smoothed|; success rate tracks the
 	// rolling check outcome for display and diagnostics.
@@ -572,7 +578,7 @@ func (g *ProxyGroup) IsEnabled() bool {
 
 func (g *ProxyGroup) Init() error {
 	switch g.Type {
-	case GroupSelect, GroupLoadBalance, GroupBest:
+	case GroupSelect, GroupLoadBalance, GroupBest, GroupFallback:
 		// ok
 	default:
 		return fmt.Errorf("unsupported group type: %s", g.Type)
@@ -921,6 +927,8 @@ func (g *ProxyGroup) pickMember(list []GroupMember) GroupMember {
 		return g.nextRoundRobinAliveMember(list)
 	case GroupBest:
 		return g.nextByHealthMember(list)
+	case GroupFallback:
+		return g.nextFallbackMember(list)
 	default:
 		return list[0]
 	}
@@ -1177,6 +1185,26 @@ func (g *ProxyGroup) nextByHealthMember(members []GroupMember) GroupMember {
 	g.bestKey = chosen.HealthKey()
 	globalHealthRegistry.mu.RUnlock()
 	return chosen
+}
+
+// nextFallbackMember implements Clash/Mihomo fallback semantics: the first
+// member in priority order whose last probe succeeded. Members without health
+// data yet are treated as available (cold start and disabled checks keep the
+// primary usable); only an explicit failed probe in this process demotes it.
+// All members unhealthy yields a zero member so the caller can fall through to
+// the next rule.
+func (g *ProxyGroup) nextFallbackMember(members []GroupMember) GroupMember {
+	globalHealthRegistry.mu.RLock()
+	bucket := globalHealthRegistry.groups[g.Name]
+	defer globalHealthRegistry.mu.RUnlock()
+
+	for _, m := range members {
+		h, ok := bucket[m.HealthKey()]
+		if !ok || h.alive {
+			return m
+		}
+	}
+	return GroupMember{}
 }
 
 // SetHealth records the result of a single health check. It uses consecutive

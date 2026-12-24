@@ -144,6 +144,12 @@ document.addEventListener('DOMContentLoaded', () => {
     document.body.addEventListener('htmx:afterSettle', function(event) {
         // Re-apply i18n for any htmx swap (full page content and table partials).
         if (typeof i18n !== 'undefined' && i18n.applyTranslations) i18n.applyTranslations();
+        // Server-rendered proxy rows carry a placeholder P2P cell; repaint the
+        // runtime cell widget after the partial swap.
+        if (event.detail.target && event.detail.target.closest && event.detail.target.closest('#proxy-table')) {
+            if (typeof window.refreshAllP2PCells === 'function') window.refreshAllP2PCells();
+            if (typeof window.refreshP2PPopover === 'function') window.refreshP2PPopover();
+        }
         if (event.detail.target.id !== 'main-content') return;
 
         // Clean up timers from previous page
@@ -790,7 +796,10 @@ function registerDefaultVersionHandlers() {
         if (document.querySelector('#proxy-table')) scheduleTopicFetch('proxies');
     }, 'proxy-groups');
     onBusinessVersion('subscription-nodes', () => {
-        if (document.querySelector('#proxy-table')) scheduleTopicFetch('proxies');
+        if (document.querySelector('#proxy-table')) {
+            scheduleTopicFetch('proxies');
+            refreshSubscriptionsSections();
+        }
     }, 'subscription-nodes');
     onBusinessVersion('rules', () => scheduleTopicFetch('rules'), 'rules');
     onBusinessVersion('subscriptions', () => scheduleTopicFetch('subscriptions'), 'subscriptions');
@@ -1095,7 +1104,7 @@ async function pollReverseList(force, expectedVersion) {
     updateReverseStatus(data);
 }
 
-// ===== Proxies client-side rendering =====
+// ===== Proxies rendering: server-side partials (single source) =====
 async function fetchProxies(expectedVersion) {
     const [proxiesRes, groupsRes] = await Promise.all([
         fetchWithTimeout('./api/proxies'),
@@ -1106,43 +1115,24 @@ async function fetchProxies(expectedVersion) {
     const groupsData = await groupsRes.json();
     if (!Array.isArray(proxiesData)) throw new Error('invalid proxies data');
     if (!Array.isArray(groupsData)) throw new Error('invalid groups data');
-    if (expectedVersion !== undefined && targetVersions.proxies !== expectedVersion) {
-        return;
-    }
-    updateProxies(proxiesData, groupsData);
-}
-
-function updateProxies(proxiesData, groupsData) {
+    if (expectedVersion !== undefined && targetVersions.proxies !== expectedVersion) return;
+    // Data-only refresh for row actions and the P2P cell widget; HTML is rendered
+    // exclusively by the server templates below.
     if (typeof proxies !== 'undefined') proxies = proxiesData;
     if (typeof groups !== 'undefined') groups = groupsData;
+    refreshProxySections();
+}
 
-    const tbody = document.querySelector('#proxy-table tbody');
-    if (tbody) {
-        tbody.innerHTML = renderProxyRows(proxiesData);
-        // The rebuild replaced every row, so an open popover must re-anchor.
-        if (typeof window.refreshP2PPopover === 'function') window.refreshP2PPopover();
+function refreshProxySections() {
+    if (typeof htmx === 'undefined') {
+        reloadPage();
+        return;
     }
-
-    const groupsGrid = document.querySelector('.groups-grid');
-    const groupsCard = document.querySelector('#proxy-table')?.closest('.page-content')?.querySelector('.card:nth-child(2)');
-    if (groupsGrid) {
-        if (groupsData.length === 0) {
-            groupsGrid.innerHTML = '';
-            const noGroups = document.createElement('p');
-            noGroups.className = 'text-muted';
-            noGroups.setAttribute('data-i18n', 'proxy.noGroups');
-            noGroups.textContent = (typeof i18n !== 'undefined' ? i18n.t('proxy.noGroups') : null) || 'No groups defined.';
-            groupsGrid.replaceWith(noGroups);
-        } else {
-            groupsGrid.innerHTML = renderGroupCards(groupsData);
-        }
+    if (document.querySelector('#proxy-table tbody')) {
+        htmx.ajax('GET', './partials/proxy-rows', {target: '#proxy-table tbody', swap: 'innerHTML'});
     }
-
-    // Update proxy count in header — touch only the dedicated count span
-    // so the collapsible toggle icon added around the title is preserved.
-    const countEl = document.getElementById('proxies-count');
-    if (countEl) {
-        countEl.textContent = `(${proxiesData.length})`;
+    if (document.getElementById('groups-section')) {
+        htmx.ajax('GET', './partials/proxy-groups', {target: '#groups-section', swap: 'innerHTML'});
     }
 }
 
@@ -1208,57 +1198,6 @@ function renderP2PCell(proxy) {
 }
 window.renderP2PCell = renderP2PCell;
 
-function renderProxyRows(proxiesData) {
-    // Types whose proxy-level UDP forwarding can be toggled; mirrors the
-    // template condition so a server render and a version-bump rebuild agree.
-    const udpToggled = (t) => ['socks5', 'trojan', 'h_tunnel', 'hysteria2', 'vless'].includes(String(t || '').toLowerCase());
-    const t = (k, fallback) => (typeof i18n !== 'undefined' ? (i18n.t(k) || fallback) : fallback);
-    return proxiesData.map(p => {
-        if (!p || !p.name) return '';
-        const enabled = p.enabled === true;
-        const udp = p.udp === true;
-        const nameAttr = escapeHtml(p.name);
-        const rowClass = enabled ? '' : 'row-disabled';
-        const pwdCell = p.password
-            ? `<span class="password-container" data-proxy="${nameAttr}">
-                <span class="password-text" id="pwd-${nameAttr}">••••••••</span>
-                <span class="password-actual" id="pwd-actual-${nameAttr}" style="display:none;">${escapeHtml(p.password)}</span>
-                <button onclick="togglePassword('${nameAttr}')" class="btn-icon" title="Show/Hide">
-                    <span class="eye-icon" id="eye-${nameAttr}">👁️</span>
-                </button>
-               </span>`
-            : `<span class="text-muted">-</span>`;
-        const udpCell = udpToggled(p.type)
-            ? `<td data-label="UDP" style="cursor:pointer;" onclick="toggleUDP('${nameAttr}', ${udp})">${udp ? '✅' : '❌'}</td>`
-            : `<td data-label="UDP" class="text-muted">–</td>`;
-        const p2pCell = renderP2PCell(p);
-        const viaCell = p.via ? escapeHtml(p.via) : '<span class="text-muted">-</span>';
-        return `<tr data-name="${nameAttr}" class="${rowClass}">
-            <td data-label="Name"><strong>${nameAttr}</strong></td>
-            <td data-label="Type"><code class="type-badge type-${escapeHtml((p.type || '').toLowerCase())}">${escapeHtml(p.type)}</code></td>
-            <td data-label="Server">${escapeHtml(p.server || '')}</td>
-            <td data-label="Port">${p.port || ''}</td>
-            <td data-label="Password">${pwdCell}</td>
-            <td data-label="SNI">${escapeHtml(p.sni || '')}</td>
-            ${udpCell}
-            <td data-label="P2P" class="p2p-cell" id="p2p-cell-${nameAttr}">${p2pCell}</td>
-            <td data-label="Via">${viaCell}</td>
-            <td data-label="Enabled">
-                <label class="switch" title="${enabled ? t('common.enabled', 'Enabled') : t('common.disabled', 'Disabled')}">
-                    <input type="checkbox" ${enabled ? 'checked' : ''} onchange="toggleProxy('${nameAttr}', this.checked)">
-                    <span class="slider"></span>
-                </label>
-            </td>
-            <td data-label="Actions">
-                <button onclick="editProxy('${nameAttr}')" class="btn btn-sm btn-outline" data-i18n="proxy.btnEdit">${t('proxy.btnEdit', 'Edit')}</button>
-                <button onclick="testProxy('${nameAttr}', this)" class="btn btn-sm btn-outline" data-i18n="proxy.btnTest">${t('proxy.btnTest', 'Test')}</button>
-                <button onclick="copyProxy('${nameAttr}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
-                <button onclick="deleteProxy('${nameAttr}')" class="btn btn-sm btn-danger" data-i18n="proxy.btnDelete">${t('proxy.btnDelete', 'Delete')}</button>
-            </td>
-        </tr>`;
-    }).join('');
-}
-
 async function toggleProxy(name, enabled) {
     try {
         const resp = await fetch(`./api/proxies/${encodeURIComponent(name)}`, {
@@ -1275,41 +1214,6 @@ async function toggleProxy(name, enabled) {
     } catch (e) {
         alert('Toggle error: ' + e.message);
     }
-}
-
-function renderGroupCards(groupsData) {
-    return groupsData.map(g => {
-        if (!g || !g.name) return '';
-        const enabled = g.enabled === true;
-        const cardClass = enabled ? '' : 'row-disabled';
-        const members = g.proxies || [];
-        const total = members.length; // g.proxies already contains all proxies (manual + subscription)
-        const activeMember = g['active-member'] || '';
-        const subscription = g.subscription || '';
-        const previewTags = members.slice(0, 5).map(m => {
-            const mName = typeof m === 'string' ? m : (m.name || '');
-            return `<span class="tag">${escapeHtml(mName)}</span>`;
-        }).join('');
-        return `<div class="group-card ${cardClass}" data-group="${escapeHtml(g.name)}" onclick="toggleGroupExpand('${escapeHtml(g.name)}')">
-            <h4><span class="expand-chevron">▶</span> ${escapeHtml(g.name)} <span class="type-badge">${escapeHtml(g.type || '')}</span></h4>
-            <p class="text-muted group-summary">
-                <span data-i18n="proxy.totalMembers">${(typeof i18n !== 'undefined' ? i18n.t('proxy.totalMembers') : null) || 'Total'}</span>: ${total}
-                ${activeMember ? ` · <span data-i18n="proxy.activeMember">${(typeof i18n !== 'undefined' ? i18n.t('proxy.activeMember') : null) || 'Active'}</span>: ${escapeHtml(activeMember)}` : ''}
-                ${subscription ? ` · <span data-i18n="proxy.groupSub">${(typeof i18n !== 'undefined' ? i18n.t('proxy.groupSub') : null) || 'Subscription'}</span>: ${escapeHtml(subscription)}` : ''}
-            </p>
-            <div class="group-preview-tags">${previewTags}</div>
-            <div class="group-actions" onclick="event.stopPropagation()">
-                <button onclick="testGroup('${escapeHtml(g.name)}', this)" class="btn btn-sm btn-outline" data-i18n="proxy.btnTest">${(typeof i18n !== 'undefined' ? i18n.t('proxy.btnTest') : null) || 'Test'}</button>
-                <label class="switch" style="margin-right:0.25rem;" title="${enabled ? 'Enabled' : 'Disabled'}">
-                    <input type="checkbox" ${enabled ? 'checked' : ''} onchange="toggleGroup('${escapeHtml(g.name)}', this.checked)">
-                    <span class="slider"></span>
-                </label>
-                <button onclick="editGroup('${escapeHtml(g.name)}')" class="btn btn-sm btn-outline" data-i18n="proxy.btnEdit">${(typeof i18n !== 'undefined' ? i18n.t('proxy.btnEdit') : null) || 'Edit'}</button>
-                <button onclick="copyGroup('${escapeHtml(g.name)}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
-                <button onclick="deleteGroup('${escapeHtml(g.name)}')" class="btn btn-sm btn-danger" data-i18n="proxy.btnDelete">${(typeof i18n !== 'undefined' ? i18n.t('proxy.btnDelete') : null) || 'Delete'}</button>
-            </div>
-        </div>`;
-    }).join('');
 }
 
 // ===== Rules rendering: server-side partial (single source of truth) =====
@@ -1330,71 +1234,28 @@ function refreshRulesTable() {
     htmx.ajax('GET', './partials/rules-rows', {target: '#rules-tbody', swap: 'innerHTML'});
 }
 
-// ===== Subscriptions client-side rendering =====
+// ===== Subscriptions rendering: server-side partial (single source) =====
 async function fetchSubscriptions(expectedVersion) {
-    const res = await fetchWithTimeout('./api/subscriptions');
-    if (!res.ok) throw new Error('status ' + res.status);
-    const data = await res.json();
-    if (!Array.isArray(data)) throw new Error('invalid subscriptions data');
     if (expectedVersion !== undefined && targetVersions.subscriptions !== expectedVersion) return;
-    updateSubscriptions(data);
+    refreshSubscriptionsSections();
 }
 
-function updateSubscriptions(data) {
-    const rows = data.map(sub => {
-        if (!sub || !sub.name) return '';
-        const enabled = sub.enabled !== false;
-        const rowClass = enabled ? '' : 'row-disabled';
-        return `<tr data-name="${escapeHtml(sub.name)}" data-url="${escapeHtml(sub.url || '')}" data-interval="${sub.interval || 3600}" data-user-agent="${escapeHtml(sub['user-agent'] || '')}" class="${rowClass}">
-            <td data-label="Name"><strong>${escapeHtml(sub.name)}</strong></td>
-            <td data-label="URL" class="text-muted text-small" style="max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(sub.url || '')}</td>
-            <td data-label="Interval">${sub.interval || 3600}s</td>
-            <td data-label="Nodes">${sub.nodeCount || 0}</td>
-            <td data-label="Enabled">
-                <label class="switch" title="${enabled ? 'Enabled' : 'Disabled'}">
-                    <input type="checkbox" ${enabled ? 'checked' : ''} onchange="toggleSubscription('${escapeHtml(sub.name)}', this.checked)">
-                    <span class="slider"></span>
-                </label>
-            </td>
-            <td data-label="Actions">
-                <button onclick="viewSubNodes('${escapeHtml(sub.name)}')" class="btn btn-sm btn-outline" data-i18n="sub.viewNodes">${(typeof i18n !== 'undefined' ? i18n.t('sub.viewNodes') : null) || '📋 Nodes'}</button>
-                <button onclick="refreshSub('${escapeHtml(sub.name)}', this)" class="btn btn-sm btn-outline" data-i18n="sub.refresh">${(typeof i18n !== 'undefined' ? i18n.t('sub.refresh') : null) || '🔄 Refresh'}</button>
-                <button onclick="editSub('${escapeHtml(sub.name)}')" class="btn btn-sm btn-outline" data-i18n="sub.btnEdit">${(typeof i18n !== 'undefined' ? i18n.t('sub.btnEdit') : null) || 'Edit'}</button>
-                <button onclick="copySub('${escapeHtml(sub.name)}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
-                <button onclick="deleteSub('${escapeHtml(sub.name)}')" class="btn btn-sm btn-danger" data-i18n="sub.btnDelete">${(typeof i18n !== 'undefined' ? i18n.t('sub.btnDelete') : null) || 'Delete'}</button>
-            </td>
-        </tr>`;
-    }).join('');
-
-    const tbody = document.querySelector('#sub-table tbody');
-    if (tbody) {
-        tbody.innerHTML = rows;
-        const table = document.querySelector('#sub-table');
-        if (table) table.style.display = data.length === 0 ? 'none' : '';
-        let emptyState = document.querySelector('#sub-empty-state');
-        if (data.length === 0) {
-            if (!emptyState) {
-                emptyState = document.createElement('p');
-                emptyState.id = 'sub-empty-state';
-                emptyState.className = 'text-muted';
-                emptyState.setAttribute('data-i18n', 'sub.noSubs');
-                emptyState.textContent = (typeof i18n !== 'undefined' ? i18n.t('sub.noSubs') : null) || 'No subscriptions defined.';
-                table?.parentNode?.appendChild(emptyState);
-            }
-            emptyState.style.display = 'block';
-        } else if (emptyState) {
-            emptyState.style.display = 'none';
-        }
-        const header = table?.closest('.card')?.querySelector('.card-header h3');
-        if (header) {
-            const label = (typeof i18n !== 'undefined' ? i18n.t('sub.title') : null) || 'Subscriptions';
-            header.innerHTML = `<span data-i18n="sub.title">${label}</span> (${data.length})`;
-        }
+function refreshSubscriptionsSections() {
+    if (typeof htmx === 'undefined') {
+        reloadPage();
+        return;
     }
-
-    // The proxies page embeds the same rows in its collapsible section.
+    if (document.querySelector('#sub-section')) {
+        htmx.ajax('GET', './partials/subscription-section', {target: '#sub-section', swap: 'innerHTML'});
+    }
     const summaryTbody = document.querySelector('#sub-table-summary tbody');
-    if (summaryTbody) summaryTbody.innerHTML = rows;
+    if (summaryTbody) {
+        htmx.ajax('GET', './partials/subscription-summary-rows', {target: '#sub-table-summary tbody', swap: 'innerHTML'});
+    } else if (document.querySelector('#subscriptions-section')) {
+        // First subscription added / last one removed: the summary table itself
+        // is conditional, so fall back to a server-rendered page refresh.
+        reloadPage();
+    }
 }
 
 // ===== Subscription management (shared by subscriptions and proxies pages) =====
@@ -4897,24 +4758,6 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
         document.querySelectorAll('.modal:not(.hidden)').forEach(m => m.classList.add('hidden'));
         flushPendingPageRefreshes();
-    }
-});
-
-    // ===== 拓扑图交互门禁（委托式 capture，元素重建免疫） =====
-// 未点击图块时覆盖层拦截 wheel/mousedown/touch，外层页面正常滚动；
-// 点击覆盖层启用交互；激活状态下点击/滚轮/触摸图块外即重新上锁。
-(function() {
-    if (window._topoGateWired) return;
-    window._topoGateWired = true;
-    const gateEl = () => document.getElementById('mesh-topo-gate');
-    // 点击门禁覆盖层 → 启用交互。重新上锁 = 图块上双击（canvas dblclick）。
-    document.addEventListener('click', function(e) {
-        const g = gateEl();
-        if (!g || g.classList.contains('hidden')) return;
-        if (g.contains(e.target)) g.classList.add('hidden');
-    }, true);
-})();
-eRefreshes();
     }
 });
 

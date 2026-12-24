@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | 版本 | v0.1 |
-| 状态 | rules 已落地；其余列表待迁移 |
+| 状态 | rules / proxies / groups / subscriptions 已落地；mappings/resolvers 无客户端行渲染，无需迁移 |
 | 日期 | 2026-12-24 |
 | 关联 | `docs/plans/rule-publish-own-route.md`（触发本次重构的功能） |
 
@@ -41,11 +41,14 @@
 
 ## 3. 迁移计划
 
-1. rules（本次完成）
-2. proxies / groups
-3. subscriptions / mappings / resolvers
-4. 清理 `app.js` 中对应 `updateXxx` 字符串渲染
-5. 加检查：`app.js` 出现列表行模板即 CI/人工评审拒绝
+1. rules（完成）
+2. proxies rows / groups（完成）
+3. subscriptions 页 + proxies 页订阅摘要（完成）
+4. `app.js` 中 rules/proxies/groups/subscriptions 的 `updateXxx` 字符串渲染已删除
+5. mappings / resolvers 当前没有客户端行渲染，无需迁移
+6. 剩余：加检查，`app.js` 出现列表行模板即 CI/人工评审拒绝
+
+例外：proxies 的 P2P 单元格是运行时小部件（从 `/api/proxies` 数据重绘 cell），不是整行 HTML；行本身仍只由服务端模板渲染。
 
 ## 4. 测试
 

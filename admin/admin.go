@@ -1624,6 +1624,10 @@ func (s *AdminServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/subscriptions", s.handleSubscriptionsPage)
 	mux.HandleFunc("/rules", s.handleRulesPage)
 	mux.HandleFunc("/partials/rules-rows", s.handleRulesRowsPartial)
+	mux.HandleFunc("/partials/proxy-rows", s.handleProxyRowsPartial)
+	mux.HandleFunc("/partials/proxy-groups", s.handleProxyGroupsPartial)
+	mux.HandleFunc("/partials/subscription-section", s.handleSubscriptionSectionPartial)
+	mux.HandleFunc("/partials/subscription-summary-rows", s.handleSubscriptionSummaryRowsPartial)
 	mux.HandleFunc("/mappings", s.handleMappingsPage)
 	mux.HandleFunc("/resolvers", s.handleResolversPage)
 	mux.HandleFunc("/reverse", s.handleReverseWizardPage)
@@ -1837,7 +1841,7 @@ func (s *AdminServer) envInfo() map[string]interface{} {
 	return info
 }
 
-func (s *AdminServer) handleProxiesPage(w http.ResponseWriter, r *http.Request) {
+func (s *AdminServer) proxiesPageData() map[string]interface{} {
 	proxies, _ := db.ListProxies()
 	groups, _ := db.ListProxyGroups()
 	subs, _ := db.ListSubscriptions()
@@ -1913,10 +1917,39 @@ func (s *AdminServer) handleProxiesPage(w http.ResponseWriter, r *http.Request) 
 		"SaveTarget":     "base",
 		"CanSwitch":      false,
 	}
-	s.render(w, r, "proxies.html", data)
+
+	return data
 }
 
-func (s *AdminServer) handleSubscriptionsPage(w http.ResponseWriter, r *http.Request) {
+func (s *AdminServer) handleProxiesPage(w http.ResponseWriter, r *http.Request) {
+	s.render(w, r, "proxies.html", s.proxiesPageData())
+}
+
+func (s *AdminServer) handleProxyRowsPartial(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := s.pages.proxies.ExecuteTemplate(w, "proxy-rows-response", s.proxiesPageData()); err != nil {
+		http.Error(w, "render proxy rows fail: "+err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func (s *AdminServer) handleProxyGroupsPartial(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := s.pages.proxies.ExecuteTemplate(w, "proxy-groups-response", s.proxiesPageData()); err != nil {
+		http.Error(w, "render proxy groups fail: "+err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func (s *AdminServer) subscriptionsPageData() map[string]interface{} {
 	subs, _ := db.ListSubscriptions()
 
 	// Build subscription snapshot from database
@@ -1938,14 +1971,41 @@ func (s *AdminServer) handleSubscriptionsPage(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	data := map[string]interface{}{
+	return map[string]interface{}{
 		"Title":         "Subscriptions",
 		"Subscriptions": subs,
 		"SubData":       subData,
 		"SaveTarget":    "base",
 		"CanSwitch":     false,
 	}
-	s.render(w, r, "subscriptions.html", data)
+}
+
+func (s *AdminServer) handleSubscriptionsPage(w http.ResponseWriter, r *http.Request) {
+	s.render(w, r, "subscriptions.html", s.subscriptionsPageData())
+}
+
+func (s *AdminServer) handleSubscriptionSectionPartial(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := s.pages.subscriptions.ExecuteTemplate(w, "subscription-section-response", s.subscriptionsPageData()); err != nil {
+		http.Error(w, "render subscriptions fail: "+err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func (s *AdminServer) handleSubscriptionSummaryRowsPartial(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := s.pages.proxies.ExecuteTemplate(w, "subscription-summary-rows", s.subscriptionsPageData()); err != nil {
+		http.Error(w, "render subscription summary fail: "+err.Error(), http.StatusInternalServerError)
+	}
 }
 
 func (s *AdminServer) handleRulesPage(w http.ResponseWriter, r *http.Request) {

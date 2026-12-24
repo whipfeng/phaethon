@@ -3,52 +3,11 @@
 <div class="page-content">
     <div class="card">
         <div class="card-header">
-            <h3><span data-i18n="sub.title">Subscriptions</span> ({{len .Subscriptions}})</h3>
+            <h3><span data-i18n="sub.title">Subscriptions</span> <span id="subs-count">({{len .Subscriptions}})</span></h3>
             <button onclick="showAddSub()" class="btn btn-primary btn-sm" data-i18n="sub.add">+ Add Subscription</button>
         </div>
 
-        {{if .Subscriptions}}
-        <div class="table-responsive">
-            <table class="data-table" id="sub-table">
-                <thead>
-                    <tr>
-                        <th data-i18n="sub.name">Name</th>
-                        <th data-i18n="sub.url">URL</th>
-                        <th data-i18n="sub.interval">Interval</th>
-                        <th data-i18n="sub.nodes">Nodes</th>
-                        <th data-i18n="common.enabled">Enabled</th>
-                        <th data-i18n="sub.actions">Actions</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {{range .Subscriptions}}
-                    {{$runtime := index $.SubData .Name}}
-                    <tr data-name="{{.Name}}" data-url="{{.URL}}" data-interval="{{if .Interval}}{{.Interval}}{{else}}3600{{end}}" data-user-agent="{{.UserAgent}}" class="{{if not (.Enabled | enabled)}}row-disabled{{end}}">
-                        <td data-label="Name"><strong>{{.Name}}</strong></td>
-                        <td data-label="URL" class="text-muted text-small" style="max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{.URL}}</td>
-                        <td data-label="Interval">{{if .Interval}}{{.Interval}}{{else}}3600{{end}}s</td>
-                        <td data-label="Nodes">{{if $runtime}}{{len $runtime.nodes}}{{else}}0{{end}}</td>
-                        <td data-label="Enabled">
-                            <label class="switch" title="{{if .Enabled | enabled}}Enabled{{else}}Disabled{{end}}">
-                                <input type="checkbox" {{if .Enabled | enabled}}checked{{end}} onchange="toggleSubscription('{{.Name}}', this.checked)">
-                                <span class="slider"></span>
-                            </label>
-                        </td>
-                        <td data-label="Actions">
-                            <button onclick="viewSubNodes('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="sub.viewNodes">📋 Nodes</button>
-                            <button onclick="refreshSub('{{.Name}}', this)" class="btn btn-sm btn-outline" data-i18n="sub.refresh">🔄 Refresh</button>
-                            <button onclick="editSub('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="sub.btnEdit">Edit</button>
-                            <button onclick="copySub('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
-                            <button onclick="deleteSub('{{.Name}}')" class="btn btn-sm btn-danger" data-i18n="sub.btnDelete">Delete</button>
-                        </td>
-                    </tr>
-                    {{end}}
-                </tbody>
-            </table>
-        </div>
-        {{else}}
-        <p class="text-muted" data-i18n="sub.noSubs">No subscriptions defined.</p>
-        {{end}}
+        <div id="sub-section">{{template "subscription-section" .}}</div>
     </div>
 </div>
 
@@ -87,3 +46,52 @@
 </div>
 
 {{end}}
+
+{{define "subscription-section"}}
+{{if .Subscriptions}}
+<div class="table-responsive">
+    <table class="data-table" id="sub-table">
+        <thead>
+            <tr>
+                <th data-i18n="sub.name">Name</th>
+                <th data-i18n="sub.url">URL</th>
+                <th data-i18n="sub.interval">Interval</th>
+                <th data-i18n="sub.nodes">Nodes</th>
+                <th data-i18n="common.enabled">Enabled</th>
+                <th data-i18n="sub.actions">Actions</th>
+            </tr>
+        </thead>
+        <tbody>{{template "subscription-rows" .}}</tbody>
+    </table>
+</div>
+{{else}}
+<p class="text-muted" data-i18n="sub.noSubs">No subscriptions defined.</p>
+{{end}}
+{{end}}
+
+{{define "subscription-rows"}}
+{{range .Subscriptions}}
+{{$runtime := index $.SubData .Name}}
+<tr data-name="{{.Name}}" data-url="{{.URL}}" data-interval="{{if .Interval}}{{.Interval}}{{else}}3600{{end}}" data-user-agent="{{.UserAgent}}" class="{{if not (.Enabled | enabled)}}row-disabled{{end}}">
+    <td data-label="Name"><strong>{{.Name}}</strong></td>
+    <td data-label="URL" class="text-muted text-small" style="max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{.URL}}</td>
+    <td data-label="Interval">{{if .Interval}}{{.Interval}}{{else}}3600{{end}}s</td>
+    <td data-label="Nodes">{{if $runtime}}{{len $runtime.nodes}}{{else}}0{{end}}</td>
+    <td data-label="Enabled">
+        <label class="switch" title="{{if .Enabled | enabled}}Enabled{{else}}Disabled{{end}}">
+            <input type="checkbox" {{if .Enabled | enabled}}checked{{end}} onchange="toggleSubscription('{{.Name}}', this.checked)">
+            <span class="slider"></span>
+        </label>
+    </td>
+    <td data-label="Actions">
+        <button onclick="viewSubNodes('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="sub.viewNodes">📋 Nodes</button>
+        <button onclick="refreshSub('{{.Name}}', this)" class="btn btn-sm btn-outline" data-i18n="sub.refresh">🔄 Refresh</button>
+        <button onclick="editSub('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="sub.btnEdit">Edit</button>
+        <button onclick="copySub('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
+        <button onclick="deleteSub('{{.Name}}')" class="btn btn-sm btn-danger" data-i18n="sub.btnDelete">Delete</button>
+    </td>
+</tr>
+{{end}}
+{{end}}
+
+{{define "subscription-section-response"}}{{template "subscription-section" .}}<span id="subs-count" hx-swap-oob="innerHTML">({{len .Subscriptions}})</span>{{end}}

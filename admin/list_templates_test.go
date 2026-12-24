@@ -1,0 +1,75 @@
+package admin
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"phaethon/config"
+)
+
+func adminBoolPtr(v bool) *bool { return &v }
+
+func renderAdminTemplate(t *testing.T, page, name string, data map[string]interface{}) string {
+	t.Helper()
+	s := &AdminServer{}
+	s.parseTemplates()
+	var tmpl = s.pages.proxies
+	if page == "subscriptions" {
+		tmpl = s.pages.subscriptions
+	}
+	var buf bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&buf, name, data); err != nil {
+		t.Fatalf("render %s/%s: %v", page, name, err)
+	}
+	return buf.String()
+}
+
+func TestProxyRowsTemplateKeepsActions(t *testing.T) {
+	html := renderAdminTemplate(t, "proxies", "proxy-rows-response", map[string]interface{}{
+		"Proxies": []*config.Proxy{{
+			Name: "P1", Type: "h_tunnel", Server: "example.com", Port: 443, Enabled: adminBoolPtr(true),
+		}},
+	})
+	if !strings.Contains(html, `data-name="P1"`) || !strings.Contains(html, "editProxy('P1')") ||
+		!strings.Contains(html, "toggleProxyEnabled('P1'") {
+		t.Fatal("proxy row lost its action controls")
+	}
+	if !strings.Contains(html, `id="proxies-count"`) || !strings.Contains(html, "hx-swap-oob") {
+		t.Fatal("proxy partial lost the out-of-band count")
+	}
+}
+
+func TestSubscriptionTemplatesKeepActions(t *testing.T) {
+	data := map[string]interface{}{
+		"Subscriptions": []*config.Subscription{{
+			Name: "S1", URL: "https://example.com/sub", Enabled: adminBoolPtr(true),
+		}},
+		"SubData": map[string]map[string]interface{}{},
+	}
+	section := renderAdminTemplate(t, "subscriptions", "subscription-section-response", data)
+	for _, want := range []string{`data-name="S1"`, "editSub('S1')", "deleteSub('S1')", `id="subs-count"`} {
+		if !strings.Contains(section, want) {
+			t.Fatalf("subscription section lost %q", want)
+		}
+	}
+	summary := renderAdminTemplate(t, "proxies", "subscription-summary-rows", data)
+	if !strings.Contains(summary, `data-name="S1"`) || !strings.Contains(summary, "refreshSub('S1'") {
+		t.Fatal("subscription summary rows lost their action controls")
+	}
+}
+
+func TestProxyGroupsTemplateKeepsActions(t *testing.T) {
+	html := renderAdminTemplate(t, "proxies", "proxy-groups-response", map[string]interface{}{
+		"Groups": []*config.ProxyGroup{{Name: "G1", Type: "select", Enabled: adminBoolPtr(true)}},
+		"GroupStats": map[string]map[string]interface{}{
+			"G1": {"total": 0, "active": ""},
+		},
+	})
+	if !strings.Contains(html, `data-group="G1"`) || !strings.Contains(html, "editGroup('G1')") {
+		t.Fatal("group card lost its action controls")
+	}
+	if !strings.Contains(html, `id="groups-count"`) || !strings.Contains(html, "hx-swap-oob") {
+		t.Fatal("group partial lost the out-of-band count")
+	}
+}

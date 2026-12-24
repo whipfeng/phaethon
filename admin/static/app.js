@@ -1363,6 +1363,7 @@ function updateRules(data) {
                 </label>
             </td>
             <td data-label="Actions">
+                ${routeAction}
                 <button onclick="insertRuleAt(${id}, 'above')" class="btn btn-sm btn-outline">⬆ 上方插入</button>
                 <button onclick="insertRuleAt(${id}, 'below')" class="btn btn-sm btn-outline">⬇ 下方插入</button>
                 <button onclick="editRule(${id})" class="btn btn-sm btn-outline">Edit</button>
@@ -4947,6 +4948,24 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
         document.querySelectorAll('.modal:not(.hidden)').forEach(m => m.classList.add('hidden'));
         flushPendingPageRefreshes();
+    }
+});
+
+    // ===== 拓扑图交互门禁（委托式 capture，元素重建免疫） =====
+// 未点击图块时覆盖层拦截 wheel/mousedown/touch，外层页面正常滚动；
+// 点击覆盖层启用交互；激活状态下点击/滚轮/触摸图块外即重新上锁。
+(function() {
+    if (window._topoGateWired) return;
+    window._topoGateWired = true;
+    const gateEl = () => document.getElementById('mesh-topo-gate');
+    // 点击门禁覆盖层 → 启用交互。重新上锁 = 图块上双击（canvas dblclick）。
+    document.addEventListener('click', function(e) {
+        const g = gateEl();
+        if (!g || g.classList.contains('hidden')) return;
+        if (g.contains(e.target)) g.classList.add('hidden');
+    }, true);
+})();
+eRefreshes();
     }
 });
 

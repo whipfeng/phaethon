@@ -39,6 +39,10 @@ owner 固定为本节点，不涉及静态路由、不需要选择 node-ids。
 
 写入后现有 handler 会 `db.PutMeshConfig` + `GlobalMeshManager.UpdateConfig`，无需重启。
 
+## 5. 客户端重渲染
+
+规则保存后 SSE/轮询会走 `admin/static/app.js:updateRules()` 重建表格。该渲染路径必须与服务器模板一致地输出 `→ 域名路由` / `→ 前缀路由` 按钮，否则保存后按钮会消失（2026-12-24 实测问题）。
+
 ## 5. 不做
 
 - 不写静态域名/前缀路由（`/api/mesh/static-*`）

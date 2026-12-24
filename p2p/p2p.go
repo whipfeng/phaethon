@@ -324,6 +324,15 @@ type MeshHandler interface {
 	DeleteLinkNIC(linkNIC *mesh.LinkNIC)
 }
 
+// gossipBootstrapBuilder is implemented by mesh handlers that can build the
+// Phase 2 digest-only adjacency bootstrap. The P2P layer sends this frame
+// before the peer's capabilities are known (capabilities ride in the peer's
+// first gossip), so the sender always uses the digest bootstrap; handlers
+// without this method keep the full BuildGossipInfo path (tests/legacy).
+type gossipBootstrapBuilder interface {
+	BuildGossipBootstrap() *mesh.GossipInfo
+}
+
 // peerSender wraps a P2P peer connection to implement mesh.PeerSender.
 type peerSender struct {
 	peer   *Peer
@@ -2872,6 +2881,9 @@ func peerDeclaredLinkMTU(info mesh.GossipInfo, localNodeID string) uint16 {
 // gossip frame: version check, nodeID extraction, Seq/RemoteSeq learning, mesh
 // registration, and LinkNIC creation. This replaces v7's handleHello (§5.3).
 func (m *P2PManager) establishPeerFromGossip(peer *Peer, info mesh.GossipInfo) {
+	// Direct callers (tests, future handshake paths) may not have gone through
+	// handleGossip's capability recording; keep the floor check independent.
+	peer.recordCapabilities(info.Capabilities)
 	// 1. Version check (range negotiation, D25). Out-of-range peers are
 	// disconnected for this attempt only; StartPeer keeps reconnecting so an
 	// upgrade on either side recovers without manual intervention.
@@ -3070,6 +3082,16 @@ func (m *P2PManager) retireLinkQuality(peer *Peer) {
 // Returns false when the link cannot be made routable.
 func (m *P2PManager) registerPeerWithMesh(peer *Peer, nodeID string, info mesh.GossipInfo) bool {
 	if m.meshHandler == nil {
+		return false
+	}
+	// Hard capability floor (Phase 2): the digest-only bootstrap requires the
+	// peer to understand Digests + FrameGossipPull. Current fleet (v155+) all
+	// advertise this; an old/rollback peer is refused instead of silently
+	// keeping a half-mesh session. The P2P session is mesh-only, so there is
+	// nothing else to preserve here.
+	if !peer.DeclaredCapability(mesh.CapabilityGossipIncremental) {
+		util.LogModuleError("p2p", "[P2P] peer %s (nodeID=%s) does not declare %s; refusing mesh session",
+			peer.ID, nodeID, mesh.CapabilityGossipIncremental)
 		return false
 	}
 
@@ -3793,9 +3815,18 @@ func (m *P2PManager) broadcastGossipToPeer(peer *Peer) {
 		info.FriendlyName = peer.proxy.Name
 	}
 
-	// Build gossip content from mesh handler
+	// Build gossip content from mesh handler. Phase 2 prefers the digest-only
+	// adjacency bootstrap. Peer capabilities are not known yet at this point
+	// (they arrive in the peer's first gossip), so the hard-cut sender always
+	// uses digest; the capability floor is enforced when that first gossip is
+	// folded into the mesh.
 	if m.meshHandler != nil {
-		gossipInfo := m.meshHandler.BuildGossipInfo()
+		var gossipInfo *mesh.GossipInfo
+		if b, ok := m.meshHandler.(gossipBootstrapBuilder); ok {
+			gossipInfo = b.BuildGossipBootstrap()
+		} else {
+			gossipInfo = m.meshHandler.BuildGossipInfo()
+		}
 		info.DomainSuffixes = gossipInfo.DomainSuffixes
 		info.Routes = gossipInfo.Routes
 		info.ClaimedSubnets = gossipInfo.ClaimedSubnets

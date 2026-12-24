@@ -4434,6 +4434,48 @@ func (m *MeshManager) BuildGossipInfo() *GossipInfo {
 	return info
 }
 
+// BuildGossipBootstrap builds the Phase 2 digest-only adjacency bootstrap:
+// this node's own LSA plus the full LSDB digest vector and trust material.
+// Other nodes' LSAs are deliberately omitted; the peer reconciles its LSDB
+// through Digests + FrameGossipPull (OSPF DBD/LSR-style). Full LSDB remains
+// available through BuildGossipInfo for receivers and legacy/test senders.
+//
+// See docs/plans/mesh-gossip-phase2-digest-bootstrap.md.
+func (m *MeshManager) BuildGossipBootstrap() *GossipInfo {
+	allPeers := m.topology.GetAllPeers()
+
+	m.mu.RLock()
+	advertise := make([]string, len(m.advertise))
+	copy(advertise, m.advertise)
+	domainSuffixes := make([]string, len(m.domainSuffixes))
+	copy(domainSuffixes, m.domainSuffixes)
+	m.mu.RUnlock()
+
+	own := m.buildOwnLSA(allPeers, advertise, domainSuffixes)
+	m.resolveOwnLSAVersion(&own)
+	if id := identity.Current(); id != nil {
+		if err := SignTopologyLSA(id.Certificate.PrivateKey, &own); err != nil {
+			util.LogModuleWarn("mesh", "sign own LSA (bootstrap digest): %v", err)
+		}
+	}
+
+	info := &GossipInfo{
+		ClaimedSubnets: []GossipClaimedSubnet{own},
+		Digests:        m.topologyDigests(own.Version),
+	}
+	if id := identity.Current(); id != nil && len(id.Certificate.Certificate) > 0 {
+		info.Cert = id.Certificate.Certificate[0]
+	}
+	info.CertDigests = m.topology.CertDigests()
+	if rl := m.topology.GetRoster(); rl != nil && rl.Roster != nil {
+		info.Rosters = []RosterLSA{*rl.Roster}
+	}
+	if pl := m.topology.GetPolicy(); pl != nil && pl.Policy != nil {
+		info.Policies = []PolicyLSA{*pl.Policy}
+	}
+	return info
+}
+
 // LinkQualityInfo represents a link in the topology graph.
 type LinkQualityInfo struct {
 	From      string   // source node ID

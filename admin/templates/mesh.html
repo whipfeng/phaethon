@@ -598,7 +598,7 @@
             }
             // Rows carry a stable ID; sorting is display-only.
             const sortedSuffixes = [...items].sort((a, b) => a.suffix.localeCompare(b.suffix));
-            tbody.innerHTML = sortedSuffixes.map(({id, suffix, enabled}) => `
+            tbody.innerHTML = routeMasterOffRow() + sortedSuffixes.map(({id, suffix, enabled}) => `
                 <tr class="${enabled === false ? 'route-row-disabled' : ''}">
                     <td>${escapeHtml(suffix)}</td>
                     <td>${routeStatusBadge(enabled)}</td>
@@ -716,6 +716,16 @@
         return i18n.t(enable ? 'mesh.routeEnabledToast' : 'mesh.routeDisabledToast');
     }
 
+    // Banner row shown inside both route tables while the master switch is
+    // off, so a per-entry "已启用" never reads as "currently advertised".
+    function routeMasterOffRow() {
+        if (!_routeSwitchDisabled) return '';
+        const text = typeof i18n !== 'undefined'
+            ? i18n.t('mesh.masterOffHint')
+            : 'Master switch is off: nothing in this table is advertised right now.';
+        return `<tr class="route-row-disabled"><td colspan="3">${text}</td></tr>`;
+    }
+
     // Shared status badge for the two route edit tables.
     function routeStatusBadge(enabled) {
         const off = enabled === false;
@@ -795,7 +805,7 @@
             }
             // Rows carry a stable ID; sorting is display-only.
             const sortedAdvertise = [...items].sort((a, b) => a.cidr.localeCompare(b.cidr));
-            tbody.innerHTML = sortedAdvertise.map(({id, cidr, enabled}) => `
+            tbody.innerHTML = routeMasterOffRow() + sortedAdvertise.map(({id, cidr, enabled}) => `
                 <tr class="${enabled === false ? 'route-row-disabled' : ''}">
                     <td><code>${escapeHtml(cidr)}</code></td>
                     <td>${routeStatusBadge(enabled)}</td>

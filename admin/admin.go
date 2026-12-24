@@ -2429,6 +2429,9 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		meshCfg.EnsureEntryIDs()
+		// Wholesale list replacement can orphan parked IDs; keep the markers
+		// in sync so a later re-added entry never inherits a stale "disabled".
+		meshCfg.PruneDisabledEntryIDs()
 
 		// Identity changes never hot-apply (design §3.3): reset the Fake-IP
 		// bucket so the restarted node rebuilds its pool from scratch, then

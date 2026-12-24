@@ -2678,8 +2678,8 @@ func wireAdminCallbacks(resources *activeResources) {
 		// New h_tunnel mesh channels pick this up; live channels keep their snapshot.
 		config.SetHTunnel(meshConfig.HTunnel)
 
-		util.LogModuleInfo("main", "[MESH] config updated: nodeID=%s subnet=%s advertise=%v",
-			meshConfig.NodeID, meshConfig.GetSubnet(), meshConfig.GetAdvertise())
+		util.LogModuleInfo("main", "[MESH] config updated: nodeID=%s subnet=%s advertise=%v routesDisabled=%v",
+			meshConfig.NodeID, meshConfig.GetSubnet(), meshConfig.ActiveAdvertise(), meshConfig.RoutesDisabled)
 
 		return nil
 	}

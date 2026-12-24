@@ -10,6 +10,7 @@ import (
 
 	"anytls/proxy/padding"
 	"anytls/proxy/session"
+	utls "github.com/refraction-networking/utls"
 
 	"phaethon/util"
 )
@@ -43,6 +44,18 @@ func (d *AnyTLSDialer) DialContext(ctx context.Context, dstAddr string, dstPort 
 			return nil, fmt.Errorf("anytls: connect to server %s:%d fail: %w", d.Proxy.Server, d.Proxy.Port, err)
 		}
 		defer cleanup()
+		if fp := d.Proxy.Fingerprint; fp != "" {
+			uConn := utls.UClient(raw, &utls.Config{
+				ServerName:         sni,
+				InsecureSkipVerify: d.Proxy.SkipCertVerify,
+			}, *fingerprintToUTLS(fp))
+			if err := uConn.Handshake(); err != nil {
+				raw.Close()
+				return nil, fmt.Errorf("anytls: uTLS handshake fail: %w", err)
+			}
+			util.SetTCPNoDelay(uConn)
+			return uConn, nil
+		}
 		tlsConn := cryptotls.Client(raw, &cryptotls.Config{
 			ServerName:         sni,
 			InsecureSkipVerify: d.Proxy.SkipCertVerify,

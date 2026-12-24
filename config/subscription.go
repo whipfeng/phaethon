@@ -109,6 +109,7 @@ func ParseSubscription(content string) ([]*Proxy, error) {
 	normalizeVLESSUUIDs(proxies)
 	fillVLESSMissingSNI(proxies)
 	normalizeVLESSWS(proxies)
+	proxies = filterPseudoProxies(proxies)
 	return proxies, nil
 }
 
@@ -380,8 +381,12 @@ func parseHysteria2URI(u *url.URL, name, host string, port int) (*Proxy, error) 
 		Password: password,
 		Sni:      q.Get("sni"),
 	}
-	if q.Get("insecure") == "1" || q.Get("skip-cert-verify") == "true" {
+	if q.Get("insecure") == "1" || q.Get("insecure") == "true" || q.Get("skip-cert-verify") == "true" {
 		p.SkipCertVerify = true
+	}
+	p.PinSHA256 = q.Get("pinSHA256")
+	if p.PinSHA256 == "" {
+		p.PinSHA256 = q.Get("pin-sha256")
 	}
 	if q.Get("udp") == "true" || q.Get("udp") == "1" {
 		t := true
@@ -446,6 +451,7 @@ func parseVLESSURI(u *url.URL, name, host string, port int) (*Proxy, error) {
 	p.Transport = q.Get("type")
 	p.WSPath = q.Get("path")
 	p.WSHost = q.Get("host")
+	p.Fingerprint = q.Get("fp")
 	return p, nil
 }
 
@@ -463,10 +469,36 @@ func parseAnyTLSURI(u *url.URL, name, host string, port int) (*Proxy, error) {
 	if p.Sni == "" {
 		p.Sni = q.Get("servername")
 	}
-	if q.Get("insecure") == "1" || q.Get("allowInsecure") == "1" || q.Get("skip-cert-verify") == "true" {
+	if q.Get("insecure") == "1" || q.Get("insecure") == "true" || q.Get("allowInsecure") == "1" || q.Get("skip-cert-verify") == "true" {
 		p.SkipCertVerify = true
 	}
+	p.Fingerprint = q.Get("fp")
 	return p, nil
+}
+
+// filterPseudoProxies drops provider information nodes ("remaining traffic",
+// "plan expires", ...) that are not real proxies.
+func filterPseudoProxies(proxies []*Proxy) []*Proxy {
+	out := proxies[:0]
+	for _, p := range proxies {
+		if p == nil {
+			continue
+		}
+		if isPseudoNodeName(p.Name) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func isPseudoNodeName(name string) bool {
+	for _, kw := range []string{"剩余流量", "剩余", "到期", "重置", "套餐", "官网", "客服", "下次", "流量"} {
+		if strings.Contains(name, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeVLESSWS fills flat WS fields from Clash's nested ws-opts so the

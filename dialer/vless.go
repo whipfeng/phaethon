@@ -141,14 +141,48 @@ func (d *VLESSDialer) dialTLS(ctx context.Context) (net.Conn, error) {
 		InsecureSkipVerify: d.Proxy.SkipCertVerify,
 		ServerName:         sni,
 	}
+	var nextProtos []string
+	if strings.EqualFold(d.Proxy.Transport, "ws") {
+		// WebSocket runs over HTTP/1.1; prevent ALPN from selecting h2.
+		nextProtos = []string{"http/1.1"}
+		tlsConf.NextProtos = nextProtos
+	}
 
 	fp := d.Proxy.Fingerprint
 	rawConn.SetDeadline(time.Now().Add(15 * time.Second))
-	if fp != "" {
+	if fp != "" && strings.EqualFold(d.Proxy.Transport, "ws") {
+		// Keep the requested fingerprint but pin ALPN to http/1.1 so the origin
+		// does not see an HTTP/2 ClientHello it will reject.
+		if id := fingerprintToUTLS(fp); id != nil {
+			if spec, serr := utls.UTLSIdToSpec(*id); serr == nil {
+				for i := range spec.Extensions {
+					if alpn, ok := spec.Extensions[i].(*utls.ALPNExtension); ok {
+						alpn.AlpnProtocols = []string{"http/1.1"}
+					}
+				}
+				uConn := utls.UClient(rawConn, &utls.Config{
+					InsecureSkipVerify: d.Proxy.SkipCertVerify,
+					ServerName:         sni,
+					NextProtos:         []string{"http/1.1"},
+				}, utls.HelloCustom)
+				if err := uConn.ApplyPreset(&spec); err == nil {
+					if err := uConn.Handshake(); err != nil {
+						rawConn.Close()
+						return nil, fmt.Errorf("vless: utls ws handshake fail: %w", err)
+					}
+					uConn.SetDeadline(time.Time{})
+					util.SetTCPNoDelay(uConn)
+					return uConn, nil
+				}
+			}
+		}
+	}
+	if fp != "" && !strings.EqualFold(d.Proxy.Transport, "ws") {
 		id := fingerprintToUTLS(fp)
 		uConn := utls.UClient(rawConn, &utls.Config{
 			InsecureSkipVerify: d.Proxy.SkipCertVerify,
 			ServerName:         sni,
+			NextProtos:         nextProtos,
 		}, *id)
 		if err := uConn.Handshake(); err != nil {
 			rawConn.Close()

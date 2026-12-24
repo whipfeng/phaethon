@@ -54,6 +54,22 @@ func TestParseVLESSWSURI(t *testing.T) {
 	}
 }
 
+func TestFilterPseudoNodes(t *testing.T) {
+	yaml := `
+proxies:
+  - {name: "剩余流量：74 GB", type: ss, server: 203.0.113.1, port: 443, cipher: aes-128-gcm, password: x}
+  - {name: "套餐到期：2027-04-09", type: ss, server: 203.0.113.2, port: 443, cipher: aes-128-gcm, password: x}
+  - {name: "hk-01", type: ss, server: 203.0.113.3, port: 443, cipher: aes-128-gcm, password: x}
+`
+	ps, err := ParseSubscription(yaml)
+	if err != nil {
+		t.Fatalf("parse clash: %v", err)
+	}
+	if len(ps) != 1 || ps[0].Name != "hk-01" {
+		t.Fatalf("pseudo nodes not filtered: %#v", ps)
+	}
+}
+
 func TestParseClashVLESSWSOpts(t *testing.T) {
 	yaml := `
 proxies:

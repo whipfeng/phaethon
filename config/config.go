@@ -108,6 +108,10 @@ type Proxy struct {
 	WSHost    string       `yaml:"ws-host,omitempty" json:"ws-host,omitempty"`
 	WSOpts    *ProxyWSOpts `yaml:"ws-opts,omitempty" json:"ws-opts,omitempty"`
 
+	// PinSHA256 pins the server leaf certificate by SHA-256 (hex), used by
+	// subscription URI "pinSHA256".
+	PinSHA256 string `yaml:"pinSHA256,omitempty" json:"pin-sha256,omitempty"`
+
 	SourceGroup     string       `yaml:"-" json:"-"` // 来源订阅组名，手动配置为空
 	Next            *Proxy       `yaml:"-" json:"-"`
 	UpRateLimiter   *RateLimiter `yaml:"-" json:"-"`

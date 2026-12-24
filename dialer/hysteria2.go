@@ -2,9 +2,14 @@ package dialer
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -68,6 +73,23 @@ func (p *hysteria2Pool) getClient(name string, proxy *config.Proxy) (client.Clie
 	}
 	hyConfig.Auth = proxy.Password
 	hyConfig.TLSConfig.InsecureSkipVerify = proxy.SkipCertVerify
+	if pin := strings.ReplaceAll(strings.TrimSpace(proxy.PinSHA256), ":", ""); pin != "" {
+		want, derr := hex.DecodeString(pin)
+		if derr != nil || len(want) != sha256.Size {
+			return nil, fmt.Errorf("hysteria2: invalid pinSHA256")
+		}
+		hyConfig.TLSConfig.InsecureSkipVerify = true
+		hyConfig.TLSConfig.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return fmt.Errorf("hysteria2: no peer certificate")
+			}
+			sum := sha256.Sum256(rawCerts[0])
+			if !hmac.Equal(sum[:], want) {
+				return fmt.Errorf("hysteria2: certificate pin mismatch")
+			}
+			return nil
+		}
+	}
 	if proxy.UpBps > 0 {
 		hyConfig.BandwidthConfig.MaxTx = uint64(proxy.UpBps)
 	}

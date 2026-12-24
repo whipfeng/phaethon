@@ -142,6 +142,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // HTMX SPA: after content swap, re-execute inline scripts, apply i18n, update nav
     document.body.addEventListener('htmx:afterSettle', function(event) {
+        // Re-apply i18n for any htmx swap (full page content and table partials).
+        if (typeof i18n !== 'undefined' && i18n.applyTranslations) i18n.applyTranslations();
         if (event.detail.target.id !== 'main-content') return;
 
         // Clean up timers from previous page
@@ -150,9 +152,6 @@ document.addEventListener('DOMContentLoaded', () => {
         // htmx 2 executes scripts in swapped content natively
         // (allowScriptTags); re-running them here would double-declare
         // block-scoped bindings and double-register listeners.
-
-        // Re-apply i18n to new content
-        if (typeof i18n !== 'undefined' && i18n.applyTranslations) i18n.applyTranslations();
 
         // Take the render-time version snapshot from the new fragment.
         _adoptSSRPageVersions();
@@ -1313,72 +1312,22 @@ function renderGroupCards(groupsData) {
     }).join('');
 }
 
-// ===== Rules client-side rendering =====
+// ===== Rules rendering: server-side partial (single source of truth) =====
 async function fetchRules(expectedVersion) {
-    const res = await fetchWithTimeout('./api/rules');
-    if (!res.ok) throw new Error('status ' + res.status);
-    const data = await res.json();
-    if (!Array.isArray(data)) throw new Error('invalid rules data');
     if (expectedVersion !== undefined && targetVersions.rules !== expectedVersion) return;
-    updateRules(data);
+    refreshRulesTable();
 }
 
-let lastRulesSignature = '';
-
-function updateRules(data) {
-    // Update the global rulesData variable for insertRuleAt
-    if (typeof rulesData !== 'undefined') {
-        rulesData = data;
-    }
-
+function refreshRulesTable() {
     const tbody = document.querySelector('#rules-tbody');
     if (!tbody) return;
-    // Polling refreshes run on every tick; rebuilding the table when the data
-    // is unchanged causes visible flicker and drops in-progress selection.
-    const signature = JSON.stringify(data);
-    if (signature === lastRulesSignature) return;
-    lastRulesSignature = signature;
-    tbody.innerHTML = data.map((r) => {
-        const id = r.id;
-        const enabled = r.enabled !== false;
-        const ruleText = r.rule || '';
-        const rowClass = enabled ? '' : 'row-disabled';
-        // Keep the polling render identical to the server-side template: a raw
-        // rule string in the Match cell (with the other columns blanked) both
-        // loses the target/time info and lets a long comma chain blow out the
-        // table width.
-        const [kw, val, target, mapping, timeRange] = (typeof parseRule === 'function')
-            ? parseRule(ruleText)
-            : [ruleText, '', '', '', ''];
-        return `<tr data-id="${id}" class="${rowClass}">
-            <td data-label="#">${id}</td>
-            <td data-label="Match"><code>${escapeHtml(kw)}</code>${val ? ': ' + escapeHtml(val) : ''}</td>
-            <td data-label="Target"><strong>${escapeHtml(target || '—')}</strong></td>
-            <td data-label="Mapping Source">${mapping ? `<span class="badge badge-info">${escapeHtml(mapping)}</span>` : '<span class="text-muted">—</span>'}</td>
-            <td data-label="Time">${timeRange ? `<span class="badge badge-warn">${escapeHtml(timeRange)}</span>` : '<span class="text-muted">—</span>'}</td>
-            <td data-label="Enabled">
-                <label class="switch" title="${enabled ? 'Enabled' : 'Disabled'}">
-                    <input type="checkbox" ${enabled ? 'checked' : ''} onchange="toggleRule(${id}, this.checked)">
-                    <span class="slider"></span>
-                </label>
-            </td>
-            <td data-label="Actions">
-                ${routeAction}
-                <button onclick="insertRuleAt(${id}, 'above')" class="btn btn-sm btn-outline">⬆ 上方插入</button>
-                <button onclick="insertRuleAt(${id}, 'below')" class="btn btn-sm btn-outline">⬇ 下方插入</button>
-                <button onclick="editRule(${id})" class="btn btn-sm btn-outline">Edit</button>
-                <button onclick="copyRule(${id})" class="btn btn-sm btn-outline" title="Copy">📋</button>
-                <button onclick="deleteRule(${id})" class="btn btn-sm btn-danger">Delete</button>
-            </td>
-        </tr>`;
-    }).join('');
-
-    // Update rule count
-    const cardHeader = document.querySelector('.card-header h3');
-    if (cardHeader) {
-        const label = (typeof i18n !== 'undefined' ? i18n.t('rule.title') : null) || 'Rules';
-        cardHeader.innerHTML = `<span data-i18n="rule.title">${label}</span> (${data.length})`;
+    if (typeof htmx === 'undefined') {
+        // The admin UI is htmx-based; without it a full reload is the safe
+        // fallback instead of maintaining a second HTML renderer here.
+        reloadPage();
+        return;
     }
+    htmx.ajax('GET', './partials/rules-rows', {target: '#rules-tbody', swap: 'innerHTML'});
 }
 
 // ===== Subscriptions client-side rendering =====

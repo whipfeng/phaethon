@@ -1623,6 +1623,7 @@ func (s *AdminServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/proxies", s.handleProxiesPage)
 	mux.HandleFunc("/subscriptions", s.handleSubscriptionsPage)
 	mux.HandleFunc("/rules", s.handleRulesPage)
+	mux.HandleFunc("/partials/rules-rows", s.handleRulesRowsPartial)
 	mux.HandleFunc("/mappings", s.handleMappingsPage)
 	mux.HandleFunc("/resolvers", s.handleResolversPage)
 	mux.HandleFunc("/reverse", s.handleReverseWizardPage)
@@ -1962,6 +1963,28 @@ func (s *AdminServer) handleRulesPage(w http.ResponseWriter, r *http.Request) {
 		"CanSwitch":  false,
 	}
 	s.render(w, r, "rules.html", data)
+}
+
+// handleRulesRowsPartial renders the shared rules-row template for htmx
+// refreshes. The initial page and live updates use this same template, so row
+// actions cannot drift between server rendering and client-side rebuilds.
+func (s *AdminServer) handleRulesRowsPartial(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	rulesWithIDs, err := db.ListRulesWithIDs()
+	if err != nil {
+		http.Error(w, "load rules fail: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := s.pages.rules.ExecuteTemplate(w, "rules-rows-response", map[string]interface{}{
+		"Rules": rulesWithIDs,
+	}); err != nil {
+		http.Error(w, "render rules fail: "+err.Error(), http.StatusInternalServerError)
+	}
 }
 
 func (s *AdminServer) handleMappingsPage(w http.ResponseWriter, r *http.Request) {

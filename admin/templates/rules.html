@@ -3,7 +3,7 @@
 <div class="page-content">
     <div class="card" id="rules-card">
         <div class="card-header" data-collapse>
-            <h3><span class="collapse-icon" style="transform:rotate(90deg);">▶</span> <span data-i18n="rule.title">Rules</span> ({{len .Rules}})</h3>
+            <h3><span class="collapse-icon" style="transform:rotate(90deg);">▶</span> <span data-i18n="rule.title">Rules</span> <span id="rules-count">({{len .Rules}})</span></h3>
             <button onclick="showAddRule()" class="btn btn-primary btn-sm" data-i18n="rule.add">+ Add Rule</button>
         </div>
 
@@ -22,34 +22,7 @@
                     </tr>
                 </thead>
                 <tbody id="rules-tbody">
-                    {{range .Rules}}
-                    {{$parsed := parseRule .Rule}}
-                    <tr data-id="{{.ID}}" class="{{if not (ruleEnabled .Rule)}}row-disabled{{end}}">
-                        <td data-label="#">{{.ID}}</td>
-                        <td data-label="Match"><code>{{index $parsed 0}}</code>{{if index $parsed 1}}: {{index $parsed 1}}{{end}}</td>
-                        <td data-label="Target"><strong>{{index $parsed 2}}</strong></td>
-                        <td data-label="Mapping Source">{{if index $parsed 3}}<span class="badge badge-info">{{index $parsed 3}}</span>{{else}}<span class="text-muted">—</span>{{end}}</td>
-                        <td data-label="Time">{{if index $parsed 4}}<span class="badge badge-warn">{{index $parsed 4}}</span>{{else}}<span class="text-muted">—</span>{{end}}</td>
-                        <td data-label="Enabled">
-                            <label class="switch" title="{{if ruleEnabled .Rule}}Enabled{{else}}Disabled{{end}}">
-                                <input type="checkbox" {{if ruleEnabled .Rule}}checked{{end}} onchange="toggleRule({{.ID}}, this.checked)">
-                                <span class="slider"></span>
-                            </label>
-                        </td>
-                        <td data-label="Actions">
-                            {{if eq (index $parsed 0) "DOMAIN-SUFFIX"}}
-                            <button onclick="publishRuleDomainRoute({{.ID}})" class="btn btn-sm btn-outline" data-i18n="rule.toDomainRoute" title="加入本节点域名路由（owner=本节点）">→ 域名路由</button>
-                            {{else if eq (index $parsed 0) "IP-CIDR"}}
-                            <button onclick="publishRulePrefixRoute({{.ID}})" class="btn btn-sm btn-outline" data-i18n="rule.toPrefixRoute" title="加入本节点前缀路由（owner=本节点）">→ 前缀路由</button>
-                            {{end}}
-                            <button onclick="insertRuleAt({{.ID}}, 'above')" class="btn btn-sm btn-outline" data-i18n="rule.insertAbove">⬆ 上方插入</button>
-                            <button onclick="insertRuleAt({{.ID}}, 'below')" class="btn btn-sm btn-outline" data-i18n="rule.insertBelow">⬇ 下方插入</button>
-                            <button onclick="editRule({{.ID}})" class="btn btn-sm btn-outline">Edit</button>
-                            <button onclick="copyRule({{.ID}})" class="btn btn-sm btn-outline" title="Copy">📋</button>
-                            <button onclick="deleteRule({{.ID}})" class="btn btn-sm btn-danger">Delete</button>
-                        </td>
-                    </tr>
-                    {{end}}
+                    {{template "rules-rows" .}}
                 </tbody>
             </table>
         </div>
@@ -165,8 +138,11 @@ function findRuleById(id) {
     return rulesData.find(r => r.id === id);
 }
 
-// Helper function to get rule string by ID
+// Helper function to get rule string by ID (DOM first: the table is refreshed
+// by server-rendered partials, so rulesData can be stale for new/changed rows)
 function getRuleString(id) {
+    const row = document.querySelector(`#rules-tbody tr[data-id="${id}"]`);
+    if (row && row.dataset && row.dataset.rule !== undefined) return row.dataset.rule;
     const rule = findRuleById(id);
     return rule ? rule.rule : '';
 }
@@ -635,3 +611,36 @@ async function testRule() {
 
 </script>
 {{end}}
+
+{{define "rules-rows"}}
+{{range .Rules}}
+{{$parsed := parseRule .Rule}}
+<tr data-id="{{.ID}}" data-rule="{{.Rule}}" class="{{if not (ruleEnabled .Rule)}}row-disabled{{end}}">
+    <td data-label="#">{{.ID}}</td>
+    <td data-label="Match"><code>{{index $parsed 0}}</code>{{if index $parsed 1}}: {{index $parsed 1}}{{end}}</td>
+    <td data-label="Target"><strong>{{index $parsed 2}}</strong></td>
+    <td data-label="Mapping Source">{{if index $parsed 3}}<span class="badge badge-info">{{index $parsed 3}}</span>{{else}}<span class="text-muted">—</span>{{end}}</td>
+    <td data-label="Time">{{if index $parsed 4}}<span class="badge badge-warn">{{index $parsed 4}}</span>{{else}}<span class="text-muted">—</span>{{end}}</td>
+    <td data-label="Enabled">
+        <label class="switch" title="{{if ruleEnabled .Rule}}Enabled{{else}}Disabled{{end}}">
+            <input type="checkbox" {{if ruleEnabled .Rule}}checked{{end}} onchange="toggleRule({{.ID}}, this.checked)">
+            <span class="slider"></span>
+        </label>
+    </td>
+    <td data-label="Actions">
+        {{if eq (index $parsed 0) "DOMAIN-SUFFIX"}}
+        <button onclick="publishRuleDomainRoute({{.ID}})" class="btn btn-sm btn-outline" data-i18n="rule.toDomainRoute" title="加入本节点域名路由（owner=本节点）">→ 域名路由</button>
+        {{else if eq (index $parsed 0) "IP-CIDR"}}
+        <button onclick="publishRulePrefixRoute({{.ID}})" class="btn btn-sm btn-outline" data-i18n="rule.toPrefixRoute" title="加入本节点前缀路由（owner=本节点）">→ 前缀路由</button>
+        {{end}}
+        <button onclick="insertRuleAt({{.ID}}, 'above')" class="btn btn-sm btn-outline" data-i18n="rule.insertAbove">⬆ 上方插入</button>
+        <button onclick="insertRuleAt({{.ID}}, 'below')" class="btn btn-sm btn-outline" data-i18n="rule.insertBelow">⬇ 下方插入</button>
+        <button onclick="editRule({{.ID}})" class="btn btn-sm btn-outline">Edit</button>
+        <button onclick="copyRule({{.ID}})" class="btn btn-sm btn-outline" title="Copy">📋</button>
+        <button onclick="deleteRule({{.ID}})" class="btn btn-sm btn-danger">Delete</button>
+    </td>
+</tr>
+{{end}}
+{{end}}
+
+{{define "rules-rows-response"}}{{template "rules-rows" .}}<span id="rules-count" hx-swap-oob="innerHTML">({{len .Rules}})</span>{{end}}

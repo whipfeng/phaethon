@@ -444,14 +444,29 @@ func parseVLESSURI(u *url.URL, name, host string, port int) (*Proxy, error) {
 		p.SkipCertVerify = true
 	}
 	if q.Get("flow") != "" {
-		// flow control, store in URL for now
-		p.URL = q.Get("flow")
+		p.Flow = q.Get("flow")
 	}
 	p.Cipher = q.Get("security") // borrow Cipher field to store security type for logging
 	p.Transport = q.Get("type")
 	p.WSPath = q.Get("path")
 	p.WSHost = q.Get("host")
 	p.Fingerprint = q.Get("fp")
+	p.Sni = q.Get("sni")
+	if p.Sni == "" {
+		p.Sni = q.Get("servername")
+	}
+	if strings.EqualFold(p.Cipher, "reality") {
+		opts := map[string]string{}
+		if pbk := q.Get("pbk"); pbk != "" {
+			opts["public-key"] = pbk
+		}
+		if sid := q.Get("sid"); sid != "" {
+			opts["short-id"] = sid
+		}
+		if len(opts) > 0 {
+			p.RealityOpts = opts
+		}
+	}
 	return p, nil
 }
 

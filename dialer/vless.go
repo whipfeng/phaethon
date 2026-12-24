@@ -2,8 +2,18 @@ package dialer
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/sha512"
 	cryptotls "crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +23,7 @@ import (
 
 	"github.com/google/uuid"
 	utls "github.com/refraction-networking/utls"
+	"golang.org/x/crypto/hkdf"
 
 	"phaethon/util"
 )
@@ -136,6 +147,10 @@ func (d *VLESSDialer) dialTLS(ctx context.Context) (net.Conn, error) {
 	}
 	defer cleanup()
 
+	if strings.EqualFold(d.Proxy.Cipher, "reality") {
+		return d.dialRealityTLS(ctx, rawConn)
+	}
+
 	sni := d.sni()
 	tlsConf := &cryptotls.Config{
 		InsecureSkipVerify: d.Proxy.SkipCertVerify,
@@ -212,6 +227,195 @@ func (d *VLESSDialer) sni() string {
 		sni = d.Proxy.Server
 	}
 	return sni
+}
+
+// REALITY client version advertised in the ClientHello session ID. Servers may
+// enforce a min/max client version; 25.10.15 mirrors xray-core v25.10.15.
+const (
+	realityVersionX = byte(25)
+	realityVersionY = byte(10)
+	realityVersionZ = byte(15)
+)
+
+// dialRealityTLS performs the REALITY handshake on top of a raw TCP connection.
+// REALITY reuses a uTLS ClientHello: the X25519 (or ML-KEM) key share is used to
+// derive an auth key from the server public key, and the session ID is sealed
+// with AES-GCM over the ClientHello. A genuine REALITY server answers with a
+// certificate whose signature is an HMAC of its ephemeral public key; anything
+// else (the fallback site) fails verification.
+func (d *VLESSDialer) dialRealityTLS(ctx context.Context, rawConn net.Conn) (net.Conn, error) {
+	publicKey, shortID, err := d.realityParams()
+	if err != nil {
+		return nil, err
+	}
+	serverName := d.sni()
+	fp := d.Proxy.Fingerprint
+	if fp == "" {
+		fp = "chrome"
+	}
+
+	var authKey []byte
+	verified := false
+	uConfig := &utls.Config{
+		ServerName:             serverName,
+		InsecureSkipVerify:     true,
+		SessionTicketsDisabled: true,
+	}
+	uConfig.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+		if len(rawCerts) == 0 {
+			return fmt.Errorf("REALITY: empty certificate")
+		}
+		leaf, perr := x509.ParseCertificate(rawCerts[0])
+		if perr != nil {
+			return fmt.Errorf("REALITY: parse certificate: %w", perr)
+		}
+		if pub, ok := leaf.PublicKey.(ed25519.PublicKey); ok {
+			h := hmac.New(sha512.New, authKey)
+			h.Write(pub)
+			if hmac.Equal(h.Sum(nil), leaf.Signature) {
+				verified = true
+				return nil
+			}
+		}
+		// Fallback verification against the disguise site's real chain. A genuine
+		// REALITY server never reaches this path, so success here means we spoke
+		// to the decoy and must not proceed.
+		opts := x509.VerifyOptions{DNSName: serverName, Intermediates: x509.NewCertPool()}
+		for _, c := range rawCerts[1:] {
+			if ic, ierr := x509.ParseCertificate(c); ierr == nil {
+				opts.Intermediates.AddCert(ic)
+			}
+		}
+		if _, verr := leaf.Verify(opts); verr != nil {
+			return verr
+		}
+		return nil
+	}
+
+	uConn := utls.UClient(rawConn, uConfig, *fingerprintToUTLS(fp))
+	if err := uConn.BuildHandshakeState(); err != nil {
+		rawConn.Close()
+		return nil, fmt.Errorf("vless: REALITY build handshake state: %w", err)
+	}
+	hello := uConn.HandshakeState.Hello
+	if len(hello.Raw) < 39+32 {
+		rawConn.Close()
+		return nil, fmt.Errorf("vless: REALITY unexpected ClientHello length %d", len(hello.Raw))
+	}
+	hello.SessionId = make([]byte, 32)
+	copy(hello.Raw[39:], hello.SessionId)
+	hello.SessionId[0] = realityVersionX
+	hello.SessionId[1] = realityVersionY
+	hello.SessionId[2] = realityVersionZ
+	hello.SessionId[3] = 0
+	binary.BigEndian.PutUint32(hello.SessionId[4:], uint32(time.Now().Unix()))
+	copy(hello.SessionId[8:], shortID[:])
+
+	state13 := uConn.HandshakeState.State13
+	var ecdhe *ecdh.PrivateKey
+	if state13.KeyShareKeys != nil {
+		ecdhe = state13.KeyShareKeys.Ecdhe
+		if ecdhe == nil {
+			ecdhe = state13.KeyShareKeys.MlkemEcdhe
+		}
+	}
+	if ecdhe == nil {
+		rawConn.Close()
+		return nil, fmt.Errorf("vless: REALITY fingerprint %q does not offer a TLS 1.3 key share", fp)
+	}
+	sharedSecret, err := ecdhe.ECDH(publicKey)
+	if err != nil {
+		rawConn.Close()
+		return nil, fmt.Errorf("vless: REALITY ECDH: %w", err)
+	}
+	authKey = make([]byte, 32)
+	if _, err := io.ReadFull(hkdf.New(sha256.New, sharedSecret, hello.Random[:20], []byte("REALITY")), authKey); err != nil {
+		rawConn.Close()
+		return nil, fmt.Errorf("vless: REALITY derive key: %w", err)
+	}
+	block, err := aes.NewCipher(authKey)
+	if err != nil {
+		rawConn.Close()
+		return nil, fmt.Errorf("vless: REALITY cipher: %w", err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		rawConn.Close()
+		return nil, fmt.Errorf("vless: REALITY GCM: %w", err)
+	}
+	aead.Seal(hello.SessionId[:0], hello.Random[20:24], hello.SessionId[:16], hello.Raw)
+	copy(hello.Raw[39:], hello.SessionId)
+
+	rawConn.SetDeadline(time.Now().Add(15 * time.Second))
+	if err := uConn.HandshakeContext(ctx); err != nil {
+		rawConn.Close()
+		return nil, fmt.Errorf("vless: REALITY handshake fail: %w", err)
+	}
+	if !verified {
+		uConn.Close()
+		return nil, fmt.Errorf("vless: REALITY handshake not authenticated (server is not the REALITY target)")
+	}
+	uConn.SetDeadline(time.Time{})
+	util.SetTCPNoDelay(uConn)
+	return uConn, nil
+}
+
+// realityParams decodes the REALITY public key and short ID from the proxy's
+// reality-opts map (Clash/Mihomo spellings) or the subscription pbk/sid fields.
+func (d *VLESSDialer) realityParams() (*ecdh.PublicKey, [8]byte, error) {
+	var shortID [8]byte
+	opts := d.Proxy.RealityOpts
+	rawPub := firstNonEmpty(opts, "public-key", "publicKey", "pbk")
+	if rawPub == "" {
+		return nil, shortID, fmt.Errorf("vless: REALITY public key missing")
+	}
+	rawPub = strings.TrimSpace(rawPub)
+	decoders := []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding}
+	var pubBytes []byte
+	var lastErr error
+	for _, enc := range decoders {
+		b, derr := enc.DecodeString(rawPub)
+		if derr == nil && len(b) == 32 {
+			pubBytes = b
+			lastErr = nil
+			break
+		}
+		if derr != nil {
+			lastErr = derr
+		}
+	}
+	if len(pubBytes) != 32 {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("decoded %d bytes, want 32", len(pubBytes))
+		}
+		return nil, shortID, fmt.Errorf("vless: REALITY public key invalid: %w", lastErr)
+	}
+	publicKey, err := ecdh.X25519().NewPublicKey(pubBytes)
+	if err != nil {
+		return nil, shortID, fmt.Errorf("vless: REALITY public key invalid: %w", err)
+	}
+
+	rawSID := strings.TrimSpace(firstNonEmpty(opts, "short-id", "shortId", "sid"))
+	if rawSID != "" {
+		sidBytes, derr := hex.DecodeString(rawSID)
+		if derr != nil {
+			return nil, shortID, fmt.Errorf("vless: REALITY short id invalid: %w", derr)
+		}
+		if len(sidBytes) > 8 {
+			return nil, shortID, fmt.Errorf("vless: REALITY short id too long (%d bytes)", len(sidBytes))
+		}
+		copy(shortID[:], sidBytes)
+	}
+	return publicKey, shortID, nil
+}
+
+func firstNonEmpty(m map[string]string, keys ...string) string {
+	for _, k := range keys {
+		if v := m[k]; v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func (d *VLESSDialer) writeRequestHeader(w io.Writer, cmd byte, dstAddr string, dstPort int) error {

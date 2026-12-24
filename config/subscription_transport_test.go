@@ -54,6 +54,23 @@ func TestParseVLESSWSURI(t *testing.T) {
 	}
 }
 
+func TestParseVLESSRealityURI(t *testing.T) {
+	uri := "vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&security=reality&sni=updates.example.com&fp=ios&flow=xtls-rprx-vision&pbk=jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0&sid=2edcfbb7#reality-node"
+	p, err := parseURI(uri)
+	if err != nil {
+		t.Fatalf("parse vless reality: %v", err)
+	}
+	if p.Cipher != "reality" || p.Flow != "xtls-rprx-vision" {
+		t.Fatalf("security/flow mismatch: %#v", p)
+	}
+	if p.Sni != "updates.example.com" || p.Fingerprint != "ios" {
+		t.Fatalf("sni/fp mismatch: %#v", p)
+	}
+	if p.RealityOpts["public-key"] == "" || p.RealityOpts["short-id"] != "2edcfbb7" {
+		t.Fatalf("reality opts mismatch: %#v", p.RealityOpts)
+	}
+}
+
 func TestFilterPseudoNodes(t *testing.T) {
 	yaml := `
 proxies:

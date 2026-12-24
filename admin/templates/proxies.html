@@ -998,7 +998,8 @@ async function testProxy(name, btn) {
         const label = alive
             ? (typeof i18n !== 'undefined' ? i18n.t('proxy.alive') : 'alive')
             : (typeof i18n !== 'undefined' ? i18n.t('proxy.dead') : 'dead');
-        showToast(`${name}: ${label} · ${latencyText}`, alive ? 'success' : 'error');
+        const reasonText = !alive && data.lastError ? ' · ' + data.lastError : '';
+        showToast(`${name}: ${label} · ${latencyText}${reasonText}`, alive ? 'success' : 'error');
     } catch (err) {
         const errLabel = (typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error');
         showToast(errLabel + ': ' + err.message, 'error');
@@ -1565,6 +1566,7 @@ function createDetailPanel(name) {
                     <th>Port</th>
                     <th>Status</th>
                     <th>Latency</th>
+                    <th>Actions</th>
                 </tr>
             </thead>
             <tbody></tbody>
@@ -1601,7 +1603,11 @@ function formatMemberStatus(m) {
     }
     if (!checked) return { html: '<span class="status-dot status-inactive"></span> -' };
     if (m.alive) return { html: '<span class="status-dot status-active"></span> alive' };
-    return { html: '<span class="status-dot status-error"></span> dead' };
+    const errTitle = m.lastError ? escapeHtml(m.lastError) : 'dead';
+    const errText = m.lastError
+        ? ' <span class="text-muted" style="font-size:0.8em;" title="' + errTitle + '">' + escapeHtml(m.lastError) + '</span>'
+        : '';
+    return { html: '<span class="status-dot status-error" title="' + errTitle + '"></span> dead' + errText };
 }
 
 function formatMemberLatency(ms) {
@@ -1616,7 +1622,7 @@ function renderGroupMembers(name) {
     const { members } = state;
     const tbody = panel.querySelector('.detail-table tbody');
     if (!members || members.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">No members.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--text-muted);">No members.</td></tr>';
         return;
     }
     const g = groups.find(x => x.name === name);
@@ -1644,7 +1650,15 @@ function renderGroupMembers(name) {
             <td>${m.port || '-'}</td>
             <td>${status.html}</td>
             <td>${formatMemberLatency(m.latencyMs)}</td>
+            <td><button type="button" class="btn btn-sm btn-outline" data-member-test="${escapeHtml(m.name)}">${typeof i18n !== 'undefined' ? i18n.t('proxy.btnTest') : 'Test'}</button></td>
         `;
+        const testBtn = tr.querySelector('[data-member-test]');
+        if (testBtn) {
+            testBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                testGroupMember(name, m, testBtn);
+            });
+        }
         frag.appendChild(tr);
     });
     tbody.appendChild(frag);
@@ -1675,11 +1689,45 @@ async function testGroup(name, btn) {
         if (!res.ok) throw new Error(await res.text());
         delete groupMembersState[name];
         await loadGroupMembers(name);
+        const members = (groupMembersState[name] && groupMembersState[name].members) || [];
+        const alive = members.filter(m => m.alive).length;
+        const dead = members.length - alive;
+        showToast(`${name}: ${alive} alive / ${dead} dead`, dead ? 'error' : 'success');
     } catch (err) {
         showToast('Error: ' + err.message, 'error');
     } finally {
         btn.disabled = false;
         btn.innerHTML = originalHTML;
+    }
+}
+
+async function testGroupMember(groupName, member, btn) {
+    if (!btn) return;
+    const originalHTML = btn.innerHTML;
+    const testingText = typeof i18n !== 'undefined' ? i18n.t('sub.testing') : 'Testing...';
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span>' + testingText;
+    try {
+        const res = await fetch(`./api/groups/${encodeURIComponent(groupName)}/health-check/${encodeURIComponent(member.name)}`, {method: 'POST'});
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        member.alive = !!data.alive;
+        member.latencyMs = data.latencyMs !== undefined ? data.latencyMs : member.latencyMs;
+        member.lastCheck = data.lastCheck || new Date().toISOString();
+        member.lastError = data.lastError || '';
+        const label = member.alive
+            ? (typeof i18n !== 'undefined' ? i18n.t('proxy.alive') : 'alive')
+            : (typeof i18n !== 'undefined' ? i18n.t('proxy.dead') : 'dead');
+        const ms = member.latencyMs !== undefined ? `${member.latencyMs} ms` : '-';
+        showToast(`${member.name}: ${label} · ${ms}${!member.alive && member.lastError ? ' · ' + member.lastError : ''}`, member.alive ? 'success' : 'error');
+    } catch (err) {
+        member.alive = false;
+        member.lastError = err.message;
+        showToast('Error: ' + err.message, 'error');
+    } finally {
+        btn.disabled = false;
+        btn.innerHTML = originalHTML;
+        renderGroupMembers(groupName);
     }
 }
 function setVisible(id, show) {
@@ -1812,7 +1860,9 @@ function formatManualHealth(h, name) {
         : (typeof i18n !== 'undefined' ? i18n.t('proxy.dead') : 'dead');
     const statusHtml = alive
         ? `<span class="status-dot status-active"></span> ${aliveLabel}`
-        : `<span class="status-dot status-error"></span> ${aliveLabel}`;
+        : (h.lastError
+            ? `<span class="status-dot status-error" title="${escapeHtml(h.lastError)}"></span> ${aliveLabel} <span class="text-muted" style="font-size:0.8em;">${escapeHtml(h.lastError)}</span>`
+            : `<span class="status-dot status-error"></span> ${aliveLabel}`);
     const ms = h.latencyMs !== undefined ? h.latencyMs : (h.latency !== undefined ? Math.round(h.latency / 1e6) : undefined);
     const latencyText = ms !== undefined ? `${ms} ms` : '-';
     return { text: `${aliveLabel} · ${latencyText}`, statusHtml, latencyText, checked: true, alive, always: false };
@@ -1830,7 +1880,7 @@ async function testManualNode(name, btn) {
         const data = await res.json();
         manualHealthData[name] = data;
     } catch (err) {
-        manualHealthData[name] = {alive: false, latencyMs: 0, lastCheck: new Date().toISOString()};
+        manualHealthData[name] = {alive: false, latencyMs: 0, lastCheck: new Date().toISOString(), lastError: err.message};
     } finally {
         btn.disabled = false;
         btn.innerHTML = originalHTML;
@@ -1857,7 +1907,7 @@ async function testAllManualNodes() {
                 if (!res.ok) throw new Error(await res.text());
                 manualHealthData[n.name] = await res.json();
             } catch (err) {
-                manualHealthData[n.name] = {alive: false, latencyMs: 0, lastCheck: new Date().toISOString()};
+                manualHealthData[n.name] = {alive: false, latencyMs: 0, lastCheck: new Date().toISOString(), lastError: err.message};
             }
         }));
     } finally {

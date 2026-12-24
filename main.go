@@ -2442,14 +2442,15 @@ func wireAdminCallbacks(resources *activeResources) {
 		testURL := g.HealthCheckURL
 		var alive bool
 		var latency time.Duration
+		var reason string
 		if testURL == "" {
-			alive, latency = checkProxyTCPHealth(p)
+			alive, latency, reason = checkProxyTCPHealth(p)
 		} else {
 			host, port, useHTTP := parseTestURL(testURL)
 			path := getTestPath(testURL)
-			alive, latency = checkProxyHealth(p, host, port, useHTTP, path)
+			alive, latency, reason = checkProxyHealth(p, host, port, useHTTP, path)
 		}
-		g.SetHealthImmediate(key, alive, latency)
+		g.SetHealthImmediate(key, alive, latency, reason)
 		snap := g.HealthSnapshot()
 		db.NotifyGroupHealth(g.Name, snap)
 		_ = db.PutProxyGroup(g)
@@ -2470,7 +2471,7 @@ func wireAdminCallbacks(resources *activeResources) {
 		}
 		host, port, useHTTP := parseTestURL(url)
 		path := getTestPath(url)
-		alive, latency := checkProxyHealth(p, host, port, useHTTP, path)
+		alive, latency, reason := checkProxyHealth(p, host, port, useHTTP, path)
 
 		// Propagate the result to every group that references this subscription
 		// so the proxy-group node popup can show latency without running its
@@ -2481,7 +2482,7 @@ func wireAdminCallbacks(resources *activeResources) {
 			util.LogModuleWarn("main", "[HEALTH] list groups for sub %s fail: %v", subName, err)
 		} else {
 			for _, g := range groups {
-				g.SetHealthImmediate(key, alive, latency)
+				g.SetHealthImmediate(key, alive, latency, reason)
 				// Save health state for this group
 				snap := g.HealthSnapshot()
 				db.NotifyGroupHealth(g.Name, snap)
@@ -2493,6 +2494,7 @@ func wireAdminCallbacks(resources *activeResources) {
 			Alive:     alive,
 			Latency:   latency,
 			LastCheck: time.Now(),
+			LastError: reason,
 		}, nil
 	}
 	adminSrv.CheckProxyHealth = func(proxyName string) (config.HealthInfo, error) {
@@ -2514,20 +2516,22 @@ func wireAdminCallbacks(resources *activeResources) {
 		if p.HealthCheckURL != "" {
 			host, port, useHTTP := parseTestURL(p.HealthCheckURL)
 			path := getTestPath(p.HealthCheckURL)
-			alive, latency := checkProxyHealth(p, host, port, useHTTP, path)
+			alive, latency, reason := checkProxyHealth(p, host, port, useHTTP, path)
 			return config.HealthInfo{
 				Alive:     alive,
 				Latency:   latency,
 				LastCheck: time.Now(),
+				LastError: reason,
 			}, nil
 		}
 
 		// Otherwise, just test TCP connectivity to the proxy server
-		alive, latency := checkProxyTCPHealth(p)
+		alive, latency, reason := checkProxyTCPHealth(p)
 		return config.HealthInfo{
 			Alive:     alive,
 			Latency:   latency,
 			LastCheck: time.Now(),
+			LastError: reason,
 		}, nil
 	}
 	adminSrv.GetReverseBindings = func() []server.PortBinding {
@@ -3023,14 +3027,15 @@ func checkGroupHealth(g *config.ProxyGroup) {
 			defer func() { <-sem }()
 			var alive bool
 			var latency time.Duration
+			var reason string
 			if testURL == "" {
 				// TCP-only check: dial through p.Next to reach p's server
-				alive, latency = checkProxyTCPHealth(it.p)
+				alive, latency, reason = checkProxyTCPHealth(it.p)
 			} else {
 				// Deep check: dial through proxy to test URL
-				alive, latency = checkProxyHealth(it.p, host, port, useHTTP, path)
+				alive, latency, reason = checkProxyHealth(it.p, host, port, useHTTP, path)
 			}
-			g.SetHealth(it.key, alive, latency)
+			g.SetHealth(it.key, alive, latency, reason)
 		}(it)
 	}
 	wg.Wait()
@@ -3109,12 +3114,13 @@ func checkGroupTest(g *config.ProxyGroup) {
 			defer func() { <-sem }()
 			var alive bool
 			var latency time.Duration
+			var reason string
 			if testURL == "" {
-				alive, latency = checkProxyTCPHealth(p)
+				alive, latency, reason = checkProxyTCPHealth(p)
 			} else {
-				alive, latency = checkProxyHealth(p, host, port, useHTTP, path)
+				alive, latency, reason = checkProxyHealth(p, host, port, useHTTP, path)
 			}
-			g.SetHealthImmediate(key, alive, latency)
+			g.SetHealthImmediate(key, alive, latency, reason)
 		}(key, p)
 	}
 	wg.Wait()
@@ -3139,7 +3145,7 @@ func healthCheckBudget(p *config.Proxy) time.Duration {
 }
 
 // checkProxyTCPHealth tests TCP connectivity to the proxy's own server.
-func checkProxyTCPHealth(p *config.Proxy) (bool, time.Duration) {
+func checkProxyTCPHealth(p *config.Proxy) (bool, time.Duration, string) {
 	budget := healthCheckBudget(p)
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
@@ -3150,13 +3156,13 @@ func checkProxyTCPHealth(p *config.Proxy) (bool, time.Duration) {
 		if ctx.Err() == context.DeadlineExceeded {
 			util.LogModuleWarn("main", "[HEALTH] %s: TCP check timed out after %s (dial cancelled)", p.Name, budget)
 		}
-		return false, 0
+		return false, 0, err.Error()
 	}
 	conn.Close()
-	return true, time.Since(start)
+	return true, time.Since(start), ""
 }
 
-func checkProxyHealth(p *config.Proxy, host string, port int, useHTTP bool, path string) (bool, time.Duration) {
+func checkProxyHealth(p *config.Proxy, host string, port int, useHTTP bool, path string) (bool, time.Duration, string) {
 	budget := healthCheckBudget(p)
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
@@ -3167,10 +3173,11 @@ func checkProxyHealth(p *config.Proxy, host string, port int, useHTTP bool, path
 		if ctx.Err() == context.DeadlineExceeded {
 			util.LogModuleWarn("main", "[HEALTH] %s: deep check timed out after %s (dial cancelled)", p.Name, budget)
 		}
-		return false, 0
+		return false, 0, err.Error()
 	}
 	latency := time.Since(start)
 	alive := true
+	reason := ""
 
 	// If HTTP URL, verify with a simple HEAD request.
 	if useHTTP {
@@ -3181,16 +3188,25 @@ func checkProxyHealth(p *config.Proxy, host string, port int, useHTTP bool, path
 		n, err := conn.Read(buf)
 		if (err != nil && err != io.EOF) || n < 12 {
 			alive = false
+			if err != nil && err != io.EOF {
+				reason = err.Error()
+			} else {
+				reason = "short response"
+			}
 		} else {
 			// Check status code starts with 2 or 3.
 			if buf[9] != '2' && buf[9] != '3' {
 				alive = false
+				reason = fmt.Sprintf("HTTP status %q", string(buf[9]))
 			}
 		}
 	}
 
 	conn.Close()
-	return alive, latency
+	if alive {
+		return true, latency, ""
+	}
+	return false, latency, reason
 }
 
 func parseTestURL(url string) (host string, port int, useHTTP bool) {

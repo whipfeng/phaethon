@@ -4460,8 +4460,9 @@ window.NodeViewer = (function() {
         const alive = raw.Alive !== undefined ? raw.Alive : raw.alive;
         const latencyMs = raw.LatencyMs !== undefined ? raw.LatencyMs : raw.latencyMs;
         const lastCheck = raw.LastCheck || raw.lastCheck;
+        const lastError = raw.LastError || raw.lastError || '';
         const checked = alive !== undefined && alive !== null;
-        return { alive, latencyMs, lastCheck, checked };
+        return { alive, latencyMs, lastCheck, lastError, checked };
     }
 
     function setHealth(name, raw) {
@@ -4514,7 +4515,11 @@ window.NodeViewer = (function() {
     function statusHtml(h) {
         if (!h || !h.checked) return '<span class="status-dot status-inactive" title="' + t('nodeViewer.unchecked','unchecked') + '"></span> <span class="text-muted">-</span>';
         if (h.alive) return '<span class="status-dot status-active" title="alive"></span> <span class="text-small">' + formatLatency(h.latencyMs) + '</span>';
-        return '<span class="status-dot status-error" title="dead"></span> <span class="text-muted">' + t('nodeViewer.dead','dead') + '</span>';
+        const errTitle = h.lastError ? escapeHtml(h.lastError) : 'dead';
+        const errText = h.lastError
+            ? ' <span class="text-muted text-small node-viewer-err" title="' + errTitle + '">' + escapeHtml(h.lastError) + '</span>'
+            : '';
+        return '<span class="status-dot status-error" title="' + errTitle + '"></span> <span class="text-muted">' + t('nodeViewer.dead','dead') + '</span>' + errText;
     }
 
     function renderTable() {
@@ -4659,7 +4664,7 @@ window.NodeViewer = (function() {
             if (!res.ok) throw new Error(await res.text());
             setHealth(name, await res.json());
         } catch (err) {
-            setHealth(name, { alive: false, latencyMs: 0, lastCheck: new Date().toISOString() });
+            setHealth(name, { alive: false, latencyMs: 0, lastCheck: new Date().toISOString(), lastError: err.message });
             showToast(t('nodeViewer.testError','Test failed') + ': ' + err.message, 'error');
         } finally {
             if (btn) {
@@ -4694,7 +4699,7 @@ window.NodeViewer = (function() {
                         if (!res.ok) throw new Error(await res.text());
                         setHealth(n.name, await res.json());
                     } catch (err) {
-                        setHealth(n.name, { alive: false, latencyMs: 0, lastCheck: new Date().toISOString() });
+                        setHealth(n.name, { alive: false, latencyMs: 0, lastCheck: new Date().toISOString(), lastError: err.message });
                     }
                 }));
                 done += chunk.length;

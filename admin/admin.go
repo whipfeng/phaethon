@@ -3814,10 +3814,12 @@ func (s *AdminServer) apiGroupSubscription(w http.ResponseWriter, r *http.Reques
 			var alive bool
 			var latencyMs int64
 			var lastCheck time.Time
+			var lastError string
 			if h, ok := healthMap[key]; ok {
 				alive = h.Alive
 				latencyMs = h.Latency.Milliseconds()
 				lastCheck = h.LastCheck
+				lastError = h.LastError
 			}
 			respNodes = append(respNodes, map[string]interface{}{
 				"name":      name,
@@ -3827,6 +3829,7 @@ func (s *AdminServer) apiGroupSubscription(w http.ResponseWriter, r *http.Reques
 				"alive":     alive,
 				"latencyMs": latencyMs,
 				"lastCheck": lastCheck,
+				"lastError": lastError,
 			})
 		}
 		jsonResponse(w, map[string]interface{}{
@@ -3907,6 +3910,7 @@ func (s *AdminServer) apiGroupHealthCheck(w http.ResponseWriter, r *http.Request
 			"alive":     info.Alive,
 			"latencyMs": info.Latency.Milliseconds(),
 			"lastCheck": info.LastCheck,
+			"lastError": info.LastError,
 		})
 		return
 	}
@@ -3989,6 +3993,7 @@ func (s *AdminServer) apiGroupTest(w http.ResponseWriter, r *http.Request) {
 			"alive":     h.Alive,
 			"latencyMs": h.Latency.Milliseconds(),
 			"lastCheck": h.LastCheck,
+			"lastError": h.LastError,
 		}
 	}
 	jsonResponse(w, resp)
@@ -4107,10 +4112,12 @@ func buildGroupMemberList(g *config.ProxyGroup) []map[string]interface{} {
 		var alive bool
 		var latencyMs int64
 		var lastCheck time.Time
+		var lastError string
 		if h, ok := healthMap[key]; ok {
 			alive = h.Alive
 			latencyMs = h.Latency.Milliseconds()
 			lastCheck = h.LastCheck
+			lastError = h.LastError
 		} else if !m.FromSubscription {
 			// Manual proxies are considered alive until explicitly tested.
 			alive = true
@@ -4123,6 +4130,7 @@ func buildGroupMemberList(g *config.ProxyGroup) []map[string]interface{} {
 			"alive":     alive,
 			"latencyMs": latencyMs,
 			"lastCheck": lastCheck,
+			"lastError": lastError,
 			"active":    m == active,
 			"selected":  true,
 		}

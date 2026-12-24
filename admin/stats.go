@@ -40,6 +40,7 @@ type ProxyHealth struct {
 	Latency   time.Duration `json:"latencyMs"`
 	LastCheck time.Time     `json:"lastCheck"`
 	FailCount int           `json:"failCount"`
+	LastError string        `json:"lastError,omitempty"`
 }
 
 func NewStatsCollector() *StatsCollector {
@@ -100,6 +101,7 @@ func (s *StatsCollector) IngestGroupHealth(groupName string, snap map[string]con
 			Latency:   hi.Latency,
 			LastCheck: hi.LastCheck,
 			FailCount: hi.FailCount,
+			LastError: hi.LastError,
 		})
 	}
 	s.UpdateHealth(groupName, health)

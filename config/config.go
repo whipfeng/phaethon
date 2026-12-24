@@ -310,6 +310,7 @@ type healthStatus struct {
 	failCount    int
 	successCount int
 	lastCheck    time.Time
+	lastError    string
 }
 
 // LinkOverride is a consumer-side override for one subscription node. A nil
@@ -952,6 +953,7 @@ func (g *ProxyGroup) HealthSnapshot() map[string]HealthInfo {
 			Latency:   hs.latency,
 			FailCount: hs.failCount,
 			LastCheck: hs.lastCheck,
+			LastError: hs.lastError,
 		}
 	}
 	return result
@@ -963,6 +965,7 @@ type HealthInfo struct {
 	Latency   time.Duration
 	FailCount int
 	LastCheck time.Time
+	LastError string
 }
 
 // nextSelectMember returns the active member for a select group. If the
@@ -1061,7 +1064,7 @@ func (g *ProxyGroup) nextByHealthMember(members []GroupMember) GroupMember {
 // failures, and marked alive only after healthSuccessThreshold consecutive
 // successes. The key must be GroupMember.HealthKey(). It returns true if the
 // member's alive state actually changed.
-func (g *ProxyGroup) SetHealth(key string, checkAlive bool, latency time.Duration) bool {
+func (g *ProxyGroup) SetHealth(key string, checkAlive bool, latency time.Duration, errs ...string) bool {
 	globalHealthRegistry.mu.Lock()
 	defer globalHealthRegistry.mu.Unlock()
 
@@ -1076,6 +1079,11 @@ func (g *ProxyGroup) SetHealth(key string, checkAlive bool, latency time.Duratio
 
 	h.latency = latency
 	h.lastCheck = time.Now()
+	if checkAlive {
+		h.lastError = ""
+	} else if len(errs) > 0 {
+		h.lastError = errs[0]
+	}
 
 	if checkAlive {
 		h.successCount++
@@ -1099,7 +1107,7 @@ func (g *ProxyGroup) SetHealth(key string, checkAlive bool, latency time.Duratio
 // success/failure thresholds used by periodic automated checks. This is intended
 // for explicit manual health tests where the user expects the result to be
 // reflected immediately in dynamic subscription selection.
-func (g *ProxyGroup) SetHealthImmediate(key string, alive bool, latency time.Duration) bool {
+func (g *ProxyGroup) SetHealthImmediate(key string, alive bool, latency time.Duration, errs ...string) bool {
 	globalHealthRegistry.mu.Lock()
 	defer globalHealthRegistry.mu.Unlock()
 
@@ -1117,9 +1125,13 @@ func (g *ProxyGroup) SetHealthImmediate(key string, alive bool, latency time.Dur
 	h.lastCheck = time.Now()
 	h.alive = alive
 	if alive {
+		h.lastError = ""
 		h.successCount++
 		h.failCount = 0
 	} else {
+		if len(errs) > 0 {
+			h.lastError = errs[0]
+		}
 		h.failCount++
 		h.successCount = 0
 	}
@@ -1142,6 +1154,7 @@ func (g *ProxyGroup) GetHealthInfo(key string) HealthInfo {
 			Latency:   hs.latency,
 			FailCount: hs.failCount,
 			LastCheck: hs.lastCheck,
+			LastError: hs.lastError,
 		}
 	}
 	return HealthInfo{}

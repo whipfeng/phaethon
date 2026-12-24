@@ -246,6 +246,11 @@ func (d *VLESSDialer) writeRequestHeader(w io.Writer, cmd byte, dstAddr string, 
 
 	buf = append(buf, cmd)
 
+	// VLESS wire order: Command, Port (2), AddressType, Address.
+	var portBuf [2]byte
+	binary.BigEndian.PutUint16(portBuf[:], uint16(dstPort))
+	buf = append(buf, portBuf[:]...)
+
 	atyp, addrBytes, err := encodeVlessAddr(dstAddr, dstPort)
 	if err != nil {
 		return err
@@ -331,9 +336,6 @@ func encodeVlessAddr(host string, port int) (atyp byte, b []byte, err error) {
 		b = append(b, byte(len(host)))
 		b = append(b, []byte(host)...)
 	}
-	portBuf := make([]byte, 2)
-	binary.BigEndian.PutUint16(portBuf, uint16(port))
-	b = append(b, portBuf...)
 	return atyp, b, nil
 }
 

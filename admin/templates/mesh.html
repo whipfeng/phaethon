@@ -148,6 +148,7 @@
                 <thead>
                     <tr>
                         <th data-i18n="mesh.domainSuffix">Domain Suffix</th>
+                        <th data-i18n="mesh.routeStatus">Status</th>
                         <th data-i18n="proxy.actions">Actions</th>
                     </tr>
                 </thead>
@@ -166,6 +167,7 @@
                 <thead>
                     <tr>
                         <th data-i18n="mesh.cidr">CIDR</th>
+                        <th data-i18n="mesh.routeStatus">Status</th>
                         <th data-i18n="proxy.actions">Actions</th>
                     </tr>
                 </thead>
@@ -578,21 +580,40 @@
             const items = await res.json();
             const tbody = document.getElementById('domain-suffixes-tbody');
             if (!items || items.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="2" class="text-muted" data-i18n="common.noData">No data</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="3" class="text-muted" data-i18n="common.noData">No data</td></tr>';
                 return;
             }
             // Rows carry a stable ID; sorting is display-only.
             const sortedSuffixes = [...items].sort((a, b) => a.suffix.localeCompare(b.suffix));
-            tbody.innerHTML = sortedSuffixes.map(({id, suffix}) => `
-                <tr>
+            tbody.innerHTML = sortedSuffixes.map(({id, suffix, enabled}) => `
+                <tr class="${enabled === false ? 'route-row-disabled' : ''}">
                     <td>${escapeHtml(suffix)}</td>
+                    <td>${routeStatusBadge(enabled)}</td>
                     <td>
+                        <button onclick="toggleDomainSuffix(${id}, ${enabled === false})" class="btn btn-sm btn-outline">${routeToggleLabel(enabled)}</button>
                         <button onclick="editDomainSuffix(${id})" class="btn btn-sm btn-outline" data-i18n="common.edit">Edit</button>
                         <button onclick="deleteDomainSuffix(${id})" class="btn btn-sm btn-danger" data-i18n="common.delete">Delete</button>
                     </td>
                 </tr>`).join('');
         } catch (err) {
             console.error('loadDomainSuffixes error:', err);
+        }
+    }
+
+    // Disabled entries stay in the config (re-enable instead of re-creating),
+    // but are excluded from gossip and local route matching.
+    async function toggleDomainSuffix(id, enable) {
+        try {
+            const res = await fetch(`./api/mesh/domain-suffixes/${id}`, {
+                method: 'PUT',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({enabled: enable})
+            });
+            if (!res.ok) throw new Error(await res.text());
+            loadDomainSuffixes();
+            showToast(routeToggleToast(enable), 'success');
+        } catch (err) {
+            showToast((typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error') + ': ' + err.message, 'error');
         }
     }
 
@@ -669,6 +690,28 @@
         document.getElementById('domain-suffix-modal').classList.add('hidden');
     }
 
+    // Shared labels for the two route edit tables (i18n may not be loaded
+    // yet on very early renders, so keep a plain-text fallback).
+    function routeToggleLabel(enabled) {
+        const off = enabled === false;
+        if (typeof i18n === 'undefined') return off ? 'Enable' : 'Disable';
+        return i18n.t(off ? 'mesh.enableRoute' : 'mesh.disableRoute');
+    }
+
+    function routeToggleToast(enable) {
+        if (typeof i18n === 'undefined') return enable ? 'Route enabled' : 'Route disabled';
+        return i18n.t(enable ? 'mesh.routeEnabledToast' : 'mesh.routeDisabledToast');
+    }
+
+    // Shared status badge for the two route edit tables.
+    function routeStatusBadge(enabled) {
+        const off = enabled === false;
+        const text = typeof i18n !== 'undefined'
+            ? i18n.t(off ? 'mesh.routeDisabled' : 'mesh.routeEnabled')
+            : (off ? 'Disabled' : 'Enabled');
+        return `<span class="badge ${off ? 'badge-warn' : 'badge-info'}">${text}</span>`;
+    }
+
     // Advertise CRUD
     async function loadAdvertise() {
         try {
@@ -677,15 +720,17 @@
             const items = await res.json();
             const tbody = document.getElementById('advertise-tbody');
             if (!items || items.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="2" class="text-muted" data-i18n="common.noData">No data</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="3" class="text-muted" data-i18n="common.noData">No data</td></tr>';
                 return;
             }
             // Rows carry a stable ID; sorting is display-only.
             const sortedAdvertise = [...items].sort((a, b) => a.cidr.localeCompare(b.cidr));
-            tbody.innerHTML = sortedAdvertise.map(({id, cidr}) => `
-                <tr>
+            tbody.innerHTML = sortedAdvertise.map(({id, cidr, enabled}) => `
+                <tr class="${enabled === false ? 'route-row-disabled' : ''}">
                     <td><code>${escapeHtml(cidr)}</code></td>
+                    <td>${routeStatusBadge(enabled)}</td>
                     <td>
+                        <button onclick="toggleAdvertise(${id}, ${enabled === false})" class="btn btn-sm btn-outline">${routeToggleLabel(enabled)}</button>
                         <button onclick="editAdvertise(${id})" class="btn btn-sm btn-outline" data-i18n="common.edit">Edit</button>
                         <button onclick="deleteAdvertise(${id})" class="btn btn-sm btn-danger" data-i18n="common.delete">Delete</button>
                     </td>
@@ -693,6 +738,21 @@
             `).join('');
         } catch (err) {
             console.error('loadAdvertise error:', err);
+        }
+    }
+
+    async function toggleAdvertise(id, enable) {
+        try {
+            const res = await fetch(`./api/mesh/advertise/${id}`, {
+                method: 'PUT',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({enabled: enable})
+            });
+            if (!res.ok) throw new Error(await res.text());
+            loadAdvertise();
+            showToast(routeToggleToast(enable), 'success');
+        } catch (err) {
+            showToast((typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error') + ': ' + err.message, 'error');
         }
     }
 

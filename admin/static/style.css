@@ -3066,3 +3066,8 @@ td[data-label="P2P"] .p2p-cfg-line {
 .route-tree-agg .route-tree-owner {
     display: none;
 }
+
+/* Parked (disabled) prefix/domain route rows: config kept, not advertised. */
+.route-row-disabled td {
+    opacity: 0.55;
+}

@@ -4440,9 +4440,9 @@ func (s *AdminServer) apiSubscriptions(w http.ResponseWriter, r *http.Request) {
 			proxies := s.getSubscriptionProxies(sub.Name)
 			nodeCount := len(proxies)
 			summaries = append(summaries, map[string]interface{}{
-				"name":      sub.Name,
-				"url":       sub.URL,
-				"interval":  interval,
+				"name":       sub.Name,
+				"url":        sub.URL,
+				"interval":   interval,
 				"enabled":    sub.IsEnabled(),
 				"nodeCount":  nodeCount,
 				"user-agent": sub.UserAgent,
@@ -5494,8 +5494,6 @@ func (s *AdminServer) apiMeshConfigPatch(w http.ResponseWriter, r *http.Request)
 		req.Advertise[i] = ipNet.String()
 	}
 
-	mesh.GlobalMeshManager.UpdateConfig(req.DomainSuffixes, req.Advertise)
-
 	s.mu.Lock()
 	meshCfg, _ := db.GetMeshConfig()
 	if meshCfg != nil {
@@ -5510,12 +5508,22 @@ func (s *AdminServer) apiMeshConfigPatch(w http.ResponseWriter, r *http.Request)
 		}
 		meshCfg.DomainSuffixes = req.DomainSuffixes
 		meshCfg.Advertise = req.Advertise
+		// Wholesale replacement invalidates parked IDs: backfill stable IDs for
+		// the new list, then drop disabled markers that no longer point at an
+		// entry.
+		meshCfg.EnsureEntryIDs()
+		meshCfg.PruneDisabledEntryIDs()
 	}
 	if err := db.PutMeshConfig(meshCfg); err != nil {
 		s.mu.Unlock()
 		httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	domainSuffixes, advertise := req.DomainSuffixes, req.Advertise
+	if meshCfg != nil {
+		domainSuffixes, advertise = meshCfg.ActiveDomainSuffixes(), meshCfg.ActiveAdvertise()
+	}
+	mesh.GlobalMeshManager.UpdateConfig(domainSuffixes, advertise)
 	s.mu.Unlock()
 
 	util.LogModuleInfo("admin", "mesh config updated: domainSuffixes=%v advertise=%v", req.DomainSuffixes, req.Advertise)
@@ -5563,7 +5571,12 @@ func (s *AdminServer) apiMeshDomainSuffixes(w http.ResponseWriter, r *http.Reque
 		}
 		out := make([]map[string]interface{}, 0, len(meshCfg.DomainSuffixes))
 		for i, suffix := range meshCfg.DomainSuffixes {
-			out = append(out, map[string]interface{}{"id": meshCfg.DomainSuffixIDs[i], "suffix": suffix})
+			id := meshCfg.DomainSuffixIDs[i]
+			out = append(out, map[string]interface{}{
+				"id":      id,
+				"suffix":  suffix,
+				"enabled": meshCfg.DomainSuffixEntryEnabled(id),
+			})
 		}
 		jsonResponse(w, out)
 
@@ -5598,7 +5611,7 @@ func (s *AdminServer) apiMeshDomainSuffixes(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		if mesh.GlobalMeshManager != nil {
-			mesh.GlobalMeshManager.UpdateConfig(meshCfg.DomainSuffixes, meshCfg.Advertise)
+			mesh.GlobalMeshManager.UpdateConfig(meshCfg.ActiveDomainSuffixes(), meshCfg.ActiveAdvertise())
 		}
 		s.mu.Unlock()
 
@@ -5622,14 +5635,15 @@ func (s *AdminServer) apiMeshDomainSuffixItem(w http.ResponseWriter, r *http.Req
 	switch r.Method {
 	case http.MethodPut:
 		var req struct {
-			Suffix string `json:"suffix"`
+			Suffix  string `json:"suffix"`
+			Enabled *bool  `json:"enabled"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "parse fail: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		if req.Suffix == "" {
-			httpError(w, "suffix required", http.StatusBadRequest)
+		if req.Suffix == "" && req.Enabled == nil {
+			httpError(w, "suffix or enabled required", http.StatusBadRequest)
 			return
 		}
 
@@ -5647,18 +5661,25 @@ func (s *AdminServer) apiMeshDomainSuffixItem(w http.ResponseWriter, r *http.Req
 			httpError(w, "id not found", http.StatusNotFound)
 			return
 		}
-		meshCfg.DomainSuffixes[index] = req.Suffix
+		if req.Suffix != "" {
+			meshCfg.DomainSuffixes[index] = req.Suffix
+		}
+		if req.Enabled != nil {
+			meshCfg.SetDomainSuffixEntryEnabled(id, *req.Enabled)
+		}
 		if err := db.PutMeshConfig(meshCfg); err != nil {
 			s.mu.Unlock()
 			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		if mesh.GlobalMeshManager != nil {
-			mesh.GlobalMeshManager.UpdateConfig(meshCfg.DomainSuffixes, meshCfg.Advertise)
+			mesh.GlobalMeshManager.UpdateConfig(meshCfg.ActiveDomainSuffixes(), meshCfg.ActiveAdvertise())
 		}
+		savedSuffix := meshCfg.DomainSuffixes[index]
+		enabled := meshCfg.DomainSuffixEntryEnabled(id)
 		s.mu.Unlock()
 
-		util.LogModuleInfo("admin", "mesh domain-suffix updated: id=%d suffix=%s", id, req.Suffix)
+		util.LogModuleInfo("admin", "mesh domain-suffix updated: id=%d suffix=%s enabled=%v", id, savedSuffix, enabled)
 		jsonResponse(w, map[string]interface{}{"ok": true})
 
 	case http.MethodDelete:
@@ -5676,6 +5697,7 @@ func (s *AdminServer) apiMeshDomainSuffixItem(w http.ResponseWriter, r *http.Req
 			httpError(w, "id not found", http.StatusNotFound)
 			return
 		}
+		meshCfg.SetDomainSuffixEntryEnabled(id, true)
 		meshCfg.DomainSuffixes = append(meshCfg.DomainSuffixes[:index], meshCfg.DomainSuffixes[index+1:]...)
 		meshCfg.DomainSuffixIDs = append(meshCfg.DomainSuffixIDs[:index], meshCfg.DomainSuffixIDs[index+1:]...)
 		if err := db.PutMeshConfig(meshCfg); err != nil {
@@ -5684,7 +5706,7 @@ func (s *AdminServer) apiMeshDomainSuffixItem(w http.ResponseWriter, r *http.Req
 			return
 		}
 		if mesh.GlobalMeshManager != nil {
-			mesh.GlobalMeshManager.UpdateConfig(meshCfg.DomainSuffixes, meshCfg.Advertise)
+			mesh.GlobalMeshManager.UpdateConfig(meshCfg.ActiveDomainSuffixes(), meshCfg.ActiveAdvertise())
 		}
 		s.mu.Unlock()
 
@@ -5710,7 +5732,12 @@ func (s *AdminServer) apiMeshAdvertise(w http.ResponseWriter, r *http.Request) {
 		}
 		out := make([]map[string]interface{}, 0, len(meshCfg.Advertise))
 		for i, cidr := range meshCfg.Advertise {
-			out = append(out, map[string]interface{}{"id": meshCfg.AdvertiseIDs[i], "cidr": cidr})
+			id := meshCfg.AdvertiseIDs[i]
+			out = append(out, map[string]interface{}{
+				"id":      id,
+				"cidr":    cidr,
+				"enabled": meshCfg.AdvertiseEntryEnabled(id),
+			})
 		}
 		jsonResponse(w, out)
 
@@ -5747,7 +5774,7 @@ func (s *AdminServer) apiMeshAdvertise(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if mesh.GlobalMeshManager != nil {
-			mesh.GlobalMeshManager.UpdateConfig(meshCfg.DomainSuffixes, meshCfg.Advertise)
+			mesh.GlobalMeshManager.UpdateConfig(meshCfg.ActiveDomainSuffixes(), meshCfg.ActiveAdvertise())
 		}
 		s.mu.Unlock()
 
@@ -5771,18 +5798,25 @@ func (s *AdminServer) apiMeshAdvertiseItem(w http.ResponseWriter, r *http.Reques
 	switch r.Method {
 	case http.MethodPut:
 		var req struct {
-			CIDR string `json:"cidr"`
+			CIDR    string `json:"cidr"`
+			Enabled *bool  `json:"enabled"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "parse fail: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		_, ipNet, err := net.ParseCIDR(req.CIDR)
-		if err != nil {
-			httpError(w, "invalid CIDR: "+req.CIDR, http.StatusBadRequest)
+		if req.CIDR == "" && req.Enabled == nil {
+			httpError(w, "cidr or enabled required", http.StatusBadRequest)
 			return
 		}
-		req.CIDR = ipNet.String()
+		if req.CIDR != "" {
+			_, ipNet, err := net.ParseCIDR(req.CIDR)
+			if err != nil {
+				httpError(w, "invalid CIDR: "+req.CIDR, http.StatusBadRequest)
+				return
+			}
+			req.CIDR = ipNet.String()
+		}
 
 		s.mu.Lock()
 		meshCfg, _ := db.GetMeshConfig()
@@ -5798,18 +5832,25 @@ func (s *AdminServer) apiMeshAdvertiseItem(w http.ResponseWriter, r *http.Reques
 			httpError(w, "id not found", http.StatusNotFound)
 			return
 		}
-		meshCfg.Advertise[index] = req.CIDR
+		if req.CIDR != "" {
+			meshCfg.Advertise[index] = req.CIDR
+		}
+		if req.Enabled != nil {
+			meshCfg.SetAdvertiseEntryEnabled(id, *req.Enabled)
+		}
 		if err := db.PutMeshConfig(meshCfg); err != nil {
 			s.mu.Unlock()
 			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		if mesh.GlobalMeshManager != nil {
-			mesh.GlobalMeshManager.UpdateConfig(meshCfg.DomainSuffixes, meshCfg.Advertise)
+			mesh.GlobalMeshManager.UpdateConfig(meshCfg.ActiveDomainSuffixes(), meshCfg.ActiveAdvertise())
 		}
+		savedCIDR := meshCfg.Advertise[index]
+		enabled := meshCfg.AdvertiseEntryEnabled(id)
 		s.mu.Unlock()
 
-		util.LogModuleInfo("admin", "mesh advertise updated: id=%d cidr=%s", id, req.CIDR)
+		util.LogModuleInfo("admin", "mesh advertise updated: id=%d cidr=%s enabled=%v", id, savedCIDR, enabled)
 		jsonResponse(w, map[string]interface{}{"ok": true})
 
 	case http.MethodDelete:
@@ -5827,6 +5868,7 @@ func (s *AdminServer) apiMeshAdvertiseItem(w http.ResponseWriter, r *http.Reques
 			httpError(w, "id not found", http.StatusNotFound)
 			return
 		}
+		meshCfg.SetAdvertiseEntryEnabled(id, true)
 		meshCfg.Advertise = append(meshCfg.Advertise[:index], meshCfg.Advertise[index+1:]...)
 		meshCfg.AdvertiseIDs = append(meshCfg.AdvertiseIDs[:index], meshCfg.AdvertiseIDs[index+1:]...)
 		if err := db.PutMeshConfig(meshCfg); err != nil {
@@ -5835,7 +5877,7 @@ func (s *AdminServer) apiMeshAdvertiseItem(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		if mesh.GlobalMeshManager != nil {
-			mesh.GlobalMeshManager.UpdateConfig(meshCfg.DomainSuffixes, meshCfg.Advertise)
+			mesh.GlobalMeshManager.UpdateConfig(meshCfg.ActiveDomainSuffixes(), meshCfg.ActiveAdvertise())
 		}
 		s.mu.Unlock()
 

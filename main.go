@@ -382,8 +382,10 @@ func run(prev *activeResources) (*activeResources, error) {
 		util.LogModuleDebug("system", "[MESH-DEBUG] Before MeshManager creation: nodeID=%s subnet=%s vip=%s",
 			meshConfig.NodeID, meshSubnetStr, vip)
 
-		domainSuffixes := meshConfig.GetDomainSuffixes()
-		advertise := meshConfig.GetAdvertise()
+		// Disabled route entries stay stored but must never reach the data
+		// plane: start from the active (filtered) lists.
+		domainSuffixes := meshConfig.ActiveDomainSuffixes()
+		advertise := meshConfig.ActiveAdvertise()
 		meshMgr = mesh.NewMeshManager(meshConfig.NodeID, vip, nil, meshSubnet, meshSubnetStr, domainSuffixes, advertise, meshNetwork, subnetPrefixLen)
 		mesh.SetForwardingTrace(meshConfig.ForwardingTrace)
 		util.LogModuleDebug("system", "[MESH-DEBUG] ForwardingTrace config=%v enabled=%v", meshConfig.ForwardingTrace, mesh.ForwardingTraceEnabled())
@@ -2667,10 +2669,11 @@ func wireAdminCallbacks(resources *activeResources) {
 				currentNodeID, meshConfig.NodeID, currentSubnet, meshConfig.GetSubnet())
 		}
 
-		// Hot-reload non-identity config (domainSuffixes, advertise)
+		// Hot-reload non-identity config (domainSuffixes, advertise). Disabled
+		// entries stay stored but must not be advertised or matched.
 		if mesh.GlobalMeshManager != nil {
 			util.LogModuleInfo("main", "[MESH] updating mesh manager config (domainSuffixes, advertise)")
-			mesh.GlobalMeshManager.UpdateConfig(meshConfig.GetDomainSuffixes(), meshConfig.GetAdvertise())
+			mesh.GlobalMeshManager.UpdateConfig(meshConfig.ActiveDomainSuffixes(), meshConfig.ActiveAdvertise())
 		}
 		// New h_tunnel mesh channels pick this up; live channels keep their snapshot.
 		config.SetHTunnel(meshConfig.HTunnel)

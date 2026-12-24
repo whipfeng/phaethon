@@ -1696,24 +1696,30 @@ type MeshConfig struct {
 	// NodeID 已废弃（docs/plans/mesh-node-identity-pki-design.md D3）：
 	// nodeID 唯一来源是身份证书 CN（identity/）。字段仅为 optional 混跑期
 	// 回落与首次向导保留；身份部署后运行时忽略残留值并告警，改名走换证流程。
-	NodeID               string                   `yaml:"node-id,omitempty" json:"node-id,omitempty"`
-	IdentityMode         string                   `yaml:"identity-mode,omitempty" json:"identity-mode,omitempty"`                   // optional（缺省）| required
-	PolicyMode           string                   `yaml:"policy-mode,omitempty" json:"policy-mode,omitempty"`                       // 授权策略：optional（缺省）| required
-	P2PIdentityMode      string                   `yaml:"p2p-identity-mode,omitempty" json:"p2p-identity-mode,omitempty"`           // 链路 mTLS 节点级基线：optional（迁移期缺省）| required
-	E2EMode              string                   `yaml:"e2e-mode,omitempty" json:"e2e-mode,omitempty"`                             // E2E 数据面：off（缺省）| optional | required
-	GossipInterval       int                      `yaml:"gossip-interval,omitempty" json:"gossip-interval,omitempty"`               // LSDB 兜底全量周期秒（缺省 60）；LSA TTL=3×
-	Network              string                   `yaml:"network,omitempty" json:"network,omitempty"`                               // Overall mesh network (e.g., "100.0.0.0/8"), default "100.0.0.0/8"
-	Subnet               string                   `yaml:"subnet,omitempty" json:"subnet,omitempty"`                                 // This node's subnet (e.g., "100.0.0.0/16")
-	DomainSuffixes       []string                 `yaml:"domain-suffixes,omitempty" json:"domain-suffixes,omitempty"`               // Advertised domain suffixes (dynamic, via gossip)
-	Advertise            []string                 `yaml:"advertise,omitempty" json:"advertise,omitempty"`                           // Advertised IP CIDRs (dynamic, via gossip)
-	AdvertiseIDs         []uint64                 `yaml:"advertise-ids,omitempty" json:"advertise-ids,omitempty"`                   // Stable admin IDs for Advertise (local only)
-	DomainSuffixIDs      []uint64                 `yaml:"domain-suffix-ids,omitempty" json:"domain-suffix-ids,omitempty"`           // Stable admin IDs for DomainSuffixes (local only)
-	NextMeshEntryID      uint64                   `yaml:"next-mesh-entry-id,omitempty" json:"next-mesh-entry-id,omitempty"`         // Monotonic ID allocator
-	StaticRoutes         []MeshStaticRoute        `yaml:"static-routes,omitempty" json:"static-routes,omitempty"`                   // Static IPIP routes by IP CIDR
-	StaticDomainSuffixes []MeshStaticDomainSuffix `yaml:"static-domain-suffixes,omitempty" json:"static-domain-suffixes,omitempty"` // Static IPIP routes by domain suffix
-	TCPKeepalive         *MeshTCPKeepalive        `yaml:"tcp-keepalive,omitempty" json:"tcp-keepalive,omitempty"`                   // TCP keepalive settings
-	ForwardingTrace      bool                     `yaml:"forwarding-trace,omitempty" json:"forwarding-trace,omitempty"`             // Cross-layer forwarding diagnostics
-	HTunnel              *HTunnelConfig           `yaml:"htunnel,omitempty" json:"htunnel,omitempty"`                               // h_tunnel mesh channel tuning (nil = defaults)
+	NodeID          string   `yaml:"node-id,omitempty" json:"node-id,omitempty"`
+	IdentityMode    string   `yaml:"identity-mode,omitempty" json:"identity-mode,omitempty"`         // optional（缺省）| required
+	PolicyMode      string   `yaml:"policy-mode,omitempty" json:"policy-mode,omitempty"`             // 授权策略：optional（缺省）| required
+	P2PIdentityMode string   `yaml:"p2p-identity-mode,omitempty" json:"p2p-identity-mode,omitempty"` // 链路 mTLS 节点级基线：optional（迁移期缺省）| required
+	E2EMode         string   `yaml:"e2e-mode,omitempty" json:"e2e-mode,omitempty"`                   // E2E 数据面：off（缺省）| optional | required
+	GossipInterval  int      `yaml:"gossip-interval,omitempty" json:"gossip-interval,omitempty"`     // LSDB 兜底全量周期秒（缺省 60）；LSA TTL=3×
+	Network         string   `yaml:"network,omitempty" json:"network,omitempty"`                     // Overall mesh network (e.g., "100.0.0.0/8"), default "100.0.0.0/8"
+	Subnet          string   `yaml:"subnet,omitempty" json:"subnet,omitempty"`                       // This node's subnet (e.g., "100.0.0.0/16")
+	DomainSuffixes  []string `yaml:"domain-suffixes,omitempty" json:"domain-suffixes,omitempty"`     // Advertised domain suffixes (dynamic, via gossip)
+	Advertise       []string `yaml:"advertise,omitempty" json:"advertise,omitempty"`                 // Advertised IP CIDRs (dynamic, via gossip)
+	AdvertiseIDs    []uint64 `yaml:"advertise-ids,omitempty" json:"advertise-ids,omitempty"`         // Stable admin IDs for Advertise (local only)
+	DomainSuffixIDs []uint64 `yaml:"domain-suffix-ids,omitempty" json:"domain-suffix-ids,omitempty"` // Stable admin IDs for DomainSuffixes (local only)
+	// DisabledAdvertiseIDs parks prefix-route entries: they stay stored (so the
+	// operator can re-enable or edit them) but are excluded from gossip, from
+	// local egress selection and from the console's route trees.
+	DisabledAdvertiseIDs []uint64 `yaml:"disabled-advertise-ids,omitempty" json:"disabled-advertise-ids,omitempty"`
+	// DisabledDomainSuffixIDs is the domain-route counterpart.
+	DisabledDomainSuffixIDs []uint64                 `yaml:"disabled-domain-suffix-ids,omitempty" json:"disabled-domain-suffix-ids,omitempty"`
+	NextMeshEntryID         uint64                   `yaml:"next-mesh-entry-id,omitempty" json:"next-mesh-entry-id,omitempty"`         // Monotonic ID allocator
+	StaticRoutes            []MeshStaticRoute        `yaml:"static-routes,omitempty" json:"static-routes,omitempty"`                   // Static IPIP routes by IP CIDR
+	StaticDomainSuffixes    []MeshStaticDomainSuffix `yaml:"static-domain-suffixes,omitempty" json:"static-domain-suffixes,omitempty"` // Static IPIP routes by domain suffix
+	TCPKeepalive            *MeshTCPKeepalive        `yaml:"tcp-keepalive,omitempty" json:"tcp-keepalive,omitempty"`                   // TCP keepalive settings
+	ForwardingTrace         bool                     `yaml:"forwarding-trace,omitempty" json:"forwarding-trace,omitempty"`             // Cross-layer forwarding diagnostics
+	HTunnel                 *HTunnelConfig           `yaml:"htunnel,omitempty" json:"htunnel,omitempty"`                               // h_tunnel mesh channel tuning (nil = defaults)
 }
 
 // 身份强制模式（设计 §10 混跑三步走）。
@@ -2015,4 +2021,125 @@ func (m *MeshConfig) DomainSuffixIndexByID(id uint64) int {
 		return -1
 	}
 	return indexOfMeshEntryID(m.DomainSuffixIDs, id)
+}
+
+// meshEntryEnabled reports whether id is absent from the disabled-ID list.
+func meshEntryEnabled(disabled []uint64, id uint64) bool {
+	return indexOfMeshEntryID(disabled, id) < 0
+}
+
+// setMeshEntryEnabled adds/removes id in the disabled-ID list without
+// disturbing the relative order of the remaining entries.
+func setMeshEntryEnabled(disabled []uint64, id uint64, enabled bool) []uint64 {
+	out := make([]uint64, 0, len(disabled)+1)
+	for _, d := range disabled {
+		if d != id {
+			out = append(out, d)
+		}
+	}
+	if !enabled {
+		out = append(out, id)
+	}
+	return out
+}
+
+// AdvertiseEntryEnabled reports whether a prefix-route entry is enabled.
+func (m *MeshConfig) AdvertiseEntryEnabled(id uint64) bool {
+	if m == nil {
+		return false
+	}
+	return meshEntryEnabled(m.DisabledAdvertiseIDs, id)
+}
+
+// DomainSuffixEntryEnabled reports whether a domain-route entry is enabled.
+func (m *MeshConfig) DomainSuffixEntryEnabled(id uint64) bool {
+	if m == nil {
+		return false
+	}
+	return meshEntryEnabled(m.DisabledDomainSuffixIDs, id)
+}
+
+// SetAdvertiseEntryEnabled parks or restores a prefix-route entry.
+func (m *MeshConfig) SetAdvertiseEntryEnabled(id uint64, enabled bool) {
+	if m == nil {
+		return
+	}
+	m.DisabledAdvertiseIDs = setMeshEntryEnabled(m.DisabledAdvertiseIDs, id, enabled)
+}
+
+// SetDomainSuffixEntryEnabled parks or restores a domain-route entry.
+func (m *MeshConfig) SetDomainSuffixEntryEnabled(id uint64, enabled bool) {
+	if m == nil {
+		return
+	}
+	m.DisabledDomainSuffixIDs = setMeshEntryEnabled(m.DisabledDomainSuffixIDs, id, enabled)
+}
+
+// ActiveAdvertise returns the prefix routes that are currently live
+// (disabled entries filtered out). This is what the mesh manager must use for
+// gossip and egress selection.
+func (m *MeshConfig) ActiveAdvertise() []string {
+	if m == nil {
+		return nil
+	}
+	out := make([]string, 0, len(m.Advertise))
+	for i, cidr := range m.Advertise {
+		id := uint64(0)
+		if i < len(m.AdvertiseIDs) {
+			id = m.AdvertiseIDs[i]
+		}
+		if id != 0 && !meshEntryEnabled(m.DisabledAdvertiseIDs, id) {
+			continue
+		}
+		out = append(out, cidr)
+	}
+	return out
+}
+
+// ActiveDomainSuffixes returns the domain routes that are currently live.
+func (m *MeshConfig) ActiveDomainSuffixes() []string {
+	if m == nil {
+		return nil
+	}
+	out := make([]string, 0, len(m.DomainSuffixes))
+	for i, suffix := range m.DomainSuffixes {
+		id := uint64(0)
+		if i < len(m.DomainSuffixIDs) {
+			id = m.DomainSuffixIDs[i]
+		}
+		if id != 0 && !meshEntryEnabled(m.DisabledDomainSuffixIDs, id) {
+			continue
+		}
+		out = append(out, suffix)
+	}
+	return out
+}
+
+// PruneDisabledEntryIDs drops parked IDs whose entries no longer exist
+// (delete, wholesale list replacement). Returns true when it changed anything.
+func (m *MeshConfig) PruneDisabledEntryIDs() bool {
+	if m == nil {
+		return false
+	}
+	prune := func(disabled []uint64, ids []uint64) []uint64 {
+		out := disabled[:0]
+		for _, d := range disabled {
+			if indexOfMeshEntryID(ids, d) >= 0 {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+	changed := false
+	a := prune(m.DisabledAdvertiseIDs, m.AdvertiseIDs)
+	if len(a) != len(m.DisabledAdvertiseIDs) {
+		changed = true
+	}
+	m.DisabledAdvertiseIDs = a
+	d := prune(m.DisabledDomainSuffixIDs, m.DomainSuffixIDs)
+	if len(d) != len(m.DisabledDomainSuffixIDs) {
+		changed = true
+	}
+	m.DisabledDomainSuffixIDs = d
+	return changed
 }

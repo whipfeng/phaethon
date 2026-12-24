@@ -33,11 +33,11 @@ import (
 )
 
 const (
-	vlessVersion      = byte(0)
-	vlessFlowXRV      = "xtls-rprx-vision"
-	vlessFlowXRVUDP   = "xtls-rprx-vision-udp443"
-	vlessCommandTCP   = byte(0x01)
-	vlessCommandUDP   = byte(0x02)
+	vlessVersion    = byte(0)
+	vlessFlowXRV    = "xtls-rprx-vision"
+	vlessFlowXRVUDP = "xtls-rprx-vision-udp443"
+	vlessCommandTCP = byte(0x01)
+	vlessCommandUDP = byte(0x02)
 	// VLESS address types (xray-core common/protocol): IPv4=1, Domain=2, IPv6=3.
 	// These are NOT the SOCKS5 values (domain=3, IPv6=4).
 	vlessAddrTypeIPv4   = byte(0x01)
@@ -78,6 +78,11 @@ func (d *VLESSDialer) DialPacket() (net.PacketConn, error) {
 }
 
 func (d *VLESSDialer) dialWithCommand(ctx context.Context, dstAddr string, dstPort int, cmd byte) (net.Conn, error) {
+	if ctx == nil {
+		// Dial()/DialPacket() have no caller context; REALITY's uTLS handshake
+		// calls context.WithCancel and panics on a nil parent.
+		ctx = context.Background()
+	}
 	// Resolve target address / port
 	host, port := dstAddr, dstPort
 	if h, po, err := net.SplitHostPort(dstAddr); err == nil {
@@ -779,7 +784,7 @@ func (c *vlessPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	return c.Conn.Write(b)
 }
 
-func (c *vlessPacketConn) LocalAddr() net.Addr  { return c.Conn.LocalAddr() }
+func (c *vlessPacketConn) LocalAddr() net.Addr { return c.Conn.LocalAddr() }
 func (c *vlessPacketConn) SetDeadline(t time.Time) error {
 	return c.Conn.SetDeadline(t)
 }

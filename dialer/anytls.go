@@ -45,9 +45,32 @@ func (d *AnyTLSDialer) DialContext(ctx context.Context, dstAddr string, dstPort 
 		}
 		defer cleanup()
 		if fp := d.Proxy.Fingerprint; fp != "" {
+			if id := fingerprintToUTLS(fp); id != nil {
+				if spec, serr := utls.UTLSIdToSpec(*id); serr == nil && len(d.Proxy.ALPN) > 0 {
+					for i := range spec.Extensions {
+						if alpn, ok := spec.Extensions[i].(*utls.ALPNExtension); ok {
+							alpn.AlpnProtocols = d.Proxy.ALPN
+						}
+					}
+					uConn := utls.UClient(raw, &utls.Config{
+						ServerName:         sni,
+						InsecureSkipVerify: d.Proxy.SkipCertVerify,
+						NextProtos:         d.Proxy.ALPN,
+					}, utls.HelloCustom)
+					if err := uConn.ApplyPreset(&spec); err == nil {
+						if err := uConn.Handshake(); err != nil {
+							raw.Close()
+							return nil, fmt.Errorf("anytls: uTLS handshake fail: %w", err)
+						}
+						util.SetTCPNoDelay(uConn)
+						return uConn, nil
+					}
+				}
+			}
 			uConn := utls.UClient(raw, &utls.Config{
 				ServerName:         sni,
 				InsecureSkipVerify: d.Proxy.SkipCertVerify,
+				NextProtos:         d.Proxy.ALPN,
 			}, *fingerprintToUTLS(fp))
 			if err := uConn.Handshake(); err != nil {
 				raw.Close()
@@ -59,6 +82,7 @@ func (d *AnyTLSDialer) DialContext(ctx context.Context, dstAddr string, dstPort 
 		tlsConn := cryptotls.Client(raw, &cryptotls.Config{
 			ServerName:         sni,
 			InsecureSkipVerify: d.Proxy.SkipCertVerify,
+			NextProtos:         d.Proxy.ALPN,
 		})
 		if err := tlsConn.HandshakeContext(dctx); err != nil {
 			raw.Close()

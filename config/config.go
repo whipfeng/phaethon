@@ -112,6 +112,9 @@ type Proxy struct {
 	// subscription URI "pinSHA256".
 	PinSHA256 string `yaml:"pinSHA256,omitempty" json:"pin-sha256,omitempty"`
 
+	// ALPN lists TLS ALPN protocols required by the server (Clash "alpn").
+	ALPN []string `yaml:"alpn,omitempty" json:"alpn,omitempty"`
+
 	SourceGroup     string       `yaml:"-" json:"-"` // 来源订阅组名，手动配置为空
 	Next            *Proxy       `yaml:"-" json:"-"`
 	UpRateLimiter   *RateLimiter `yaml:"-" json:"-"`

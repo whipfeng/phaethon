@@ -163,6 +163,9 @@ func (c *wsConn) readFrame() error {
 		c.readBuf = append(c.readBuf, payload...)
 		return nil
 	case 0x8: // close
+		if len(payload) > 0 {
+			return fmt.Errorf("ws: closed by peer: %q", string(payload))
+		}
 		return io.EOF
 	case 0x9: // ping -> pong
 		_ = c.writeFrame(0xA, payload)

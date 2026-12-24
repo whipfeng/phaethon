@@ -351,3 +351,50 @@ func TestMain(m *testing.M) {
 	// 测试前确保没有残留的全局状态
 	os.Exit(m.Run())
 }
+
+func TestDBGroupsResolveSubscriptionMembers(t *testing.T) {
+	dir := t.TempDir()
+	if err := Init(filepath.Join(dir, "test.db")); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	defer Close()
+
+	sub := &config.Subscription{Name: "sub-a"}
+	if err := PutSubscription(sub); err != nil {
+		t.Fatalf("PutSubscription: %v", err)
+	}
+	nodes := map[string]*config.Proxy{
+		"node-1": {Name: "node-1", Type: config.ProxyVLESS, Server: "127.0.0.1", Port: 443},
+	}
+	if err := PutSubscriptionNodes("sub-a", nodes); err != nil {
+		t.Fatalf("PutSubscriptionNodes: %v", err)
+	}
+
+	inner := &config.ProxyGroup{Name: "inner", Type: "select", Subscription: "sub-a", ManualProxies: []string{"node-1"}}
+	outer := &config.ProxyGroup{Name: "outer", Type: "select", ManualProxies: []string{"inner"}}
+	for _, g := range []*config.ProxyGroup{inner, outer} {
+		if err := PutProxyGroup(g); err != nil {
+			t.Fatalf("PutProxyGroup %s: %v", g.Name, err)
+		}
+	}
+
+	groups, err := ListProxyGroups()
+	if err != nil {
+		t.Fatalf("ListProxyGroups: %v", err)
+	}
+	var gotInner *config.ProxyGroup
+	for _, g := range groups {
+		if g.Name == "inner" {
+			gotInner = g
+		}
+	}
+	if gotInner == nil {
+		t.Fatal("inner group missing")
+	}
+	if p := gotInner.ResolveMember(config.GroupMember{Name: "node-1", FromSubscription: true}); p == nil {
+		t.Fatal("DB-loaded group cannot resolve subscription member")
+	}
+	if p := gotInner.Next(); p == nil || p.Name != "node-1" {
+		t.Fatalf("Next() = %v, want node-1", p)
+	}
+}

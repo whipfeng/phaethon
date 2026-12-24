@@ -6,6 +6,7 @@ import (
 
 	bolt "go.etcd.io/bbolt"
 	"phaethon/config"
+	"phaethon/util"
 )
 
 // 拆分后各标量配置在其专属 bucket 内使用统一的 key
@@ -245,6 +246,18 @@ func injectGroupResolvers(groups []*config.ProxyGroup) {
 	subs, _ := ListSubscriptions()
 	subMap := make(map[string]*config.Subscription, len(subs))
 	for _, s := range subs {
+		// Subscription records only carry metadata; the node pool lives in its
+		// own bucket. Without it, DB-loaded groups cannot resolve subscription
+		// members (single-node tests and nested-group lookups saw nil).
+		if nodes, err := GetSubscriptionNodes(s.Name); err != nil {
+			util.LogModuleWarn("db", "load subscription nodes %s failed: %v", s.Name, err)
+		} else if len(nodes) > 0 {
+			list := make([]*config.Proxy, 0, len(nodes))
+			for _, p := range nodes {
+				list = append(list, p)
+			}
+			s.SetNodes(list)
+		}
 		subMap[s.Name] = s
 	}
 

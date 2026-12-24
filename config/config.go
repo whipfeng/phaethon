@@ -49,6 +49,12 @@ const (
 	ProxySSH       = "SSH"
 )
 
+// ProxyWSOpts mirrors Clash's ws-opts for VLESS/VMess WebSocket transports.
+type ProxyWSOpts struct {
+	Path    string            `yaml:"path,omitempty" json:"path,omitempty"`
+	Headers map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
+}
+
 type Proxy struct {
 	Name                 string `yaml:"name" json:"name"`
 	Enabled              *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
@@ -94,6 +100,12 @@ type Proxy struct {
 	Flow        string            `yaml:"flow,omitempty" json:"flow,omitempty"`
 	Fingerprint string            `yaml:"client-fingerprint,omitempty" json:"client-fingerprint,omitempty"`
 	RealityOpts map[string]string `yaml:"reality-opts,omitempty" json:"reality-opts,omitempty"`
+
+	// Transport selects the VLESS stream carrier: "" / "tcp" or "ws".
+	Transport string       `yaml:"network,omitempty" json:"transport,omitempty"`
+	WSPath    string       `yaml:"ws-path,omitempty" json:"ws-path,omitempty"`
+	WSHost    string       `yaml:"ws-host,omitempty" json:"ws-host,omitempty"`
+	WSOpts    *ProxyWSOpts `yaml:"ws-opts,omitempty" json:"ws-opts,omitempty"`
 
 	SourceGroup     string       `yaml:"-" json:"-"` // 来源订阅组名，手动配置为空
 	Next            *Proxy       `yaml:"-" json:"-"`
@@ -308,10 +320,11 @@ func (o LinkOverride) IsZero() bool {
 }
 
 type Subscription struct {
-	Name     string `yaml:"name" json:"name"`
-	Enabled  *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
-	URL      string `yaml:"url" json:"url"`
-	Interval *int   `yaml:"interval" json:"interval,omitempty"` // seconds
+	Name      string `yaml:"name" json:"name"`
+	Enabled   *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	URL       string `yaml:"url" json:"url"`
+	Interval  *int   `yaml:"interval" json:"interval,omitempty"` // seconds
+	UserAgent string `yaml:"user-agent,omitempty" json:"user-agent,omitempty"`
 
 	// Overrides holds per-node local switch overrides, keyed by node name.
 	// nil = follow the subscription; non-nil = force locally.

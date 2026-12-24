@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -70,7 +71,7 @@ func (d *VLESSDialer) dialWithCommand(ctx context.Context, dstAddr string, dstPo
 	}
 
 	// Establish transport to the VLESS server.
-	conn, err := d.dialTLS(ctx)
+	conn, err := d.dialTransport(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -90,6 +91,41 @@ func (d *VLESSDialer) dialWithCommand(ctx context.Context, dstAddr string, dstPo
 	conn.SetDeadline(time.Time{})
 
 	util.LogModuleDebug("vless", "Connecting %s:%d via %s:%d", d.Proxy.Name, d.ConnIDStr(), dstAddr, dstPort, d.Proxy.Server, d.Proxy.Port)
+	return conn, nil
+}
+
+// dialTransport opens the stream to the VLESS server and applies the
+// configured carrier (plain TCP when security=none, optional WebSocket).
+func (d *VLESSDialer) dialTransport(ctx context.Context) (net.Conn, error) {
+	sec := strings.ToLower(d.Proxy.Cipher)
+	var conn net.Conn
+	var err error
+	if sec == "none" {
+		var cleanup func()
+		conn, cleanup, err = dialHandshakeConn(ctx, d.Proxy.Next, d.Proxy.Server, d.Proxy.Port)
+		if err != nil {
+			return nil, fmt.Errorf("vless: connect to server %s:%d fail: %w", d.Proxy.Server, d.Proxy.Port, err)
+		}
+		defer cleanup()
+		util.SetTCPNoDelay(conn)
+	} else {
+		conn, err = d.dialTLS(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(d.Proxy.Transport, "ws") {
+		host := d.Proxy.WSHost
+		if host == "" {
+			host = d.sni()
+		}
+		ws, werr := dialWSClient(ctx, conn, host, d.Proxy.WSPath)
+		if werr != nil {
+			conn.Close()
+			return nil, werr
+		}
+		return ws, nil
+	}
 	return conn, nil
 }
 

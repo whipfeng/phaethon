@@ -24,11 +24,22 @@ func FetchSubscription(subURL string, dialFunc func(network, addr string) (net.C
 	return FetchSubscriptionWithRoots(subURL, dialFunc, nil)
 }
 
+// DefaultSubscriptionUA is sent when a subscription does not set user-agent.
+// Many providers vary the response by UA; older Clash UAs can return a reduced
+// or empty node list, so default to a modern client's UA.
+const DefaultSubscriptionUA = "v2rayN/6.31"
+
 // FetchSubscriptionWithRoots downloads subscription content trusting rootCAs in
 // addition to the system pool. Subscription endpoints are often mesh nodes whose
 // certificates are issued by the mesh CA and therefore not in the OS trust store.
 // A nil rootCAs keeps the default system-only behavior.
 func FetchSubscriptionWithRoots(subURL string, dialFunc func(network, addr string) (net.Conn, error), rootCAs *x509.CertPool) (string, error) {
+	return FetchSubscriptionWithUA(subURL, "", dialFunc, rootCAs)
+}
+
+// FetchSubscriptionWithUA is FetchSubscriptionWithRoots with a configurable
+// User-Agent. An empty userAgent selects DefaultSubscriptionUA.
+func FetchSubscriptionWithUA(subURL, userAgent string, dialFunc func(network, addr string) (net.Conn, error), rootCAs *x509.CertPool) (string, error) {
 	transport := &http.Transport{Dial: dialFunc}
 	if rootCAs != nil {
 		transport.TLSClientConfig = &tls.Config{RootCAs: rootCAs}
@@ -38,7 +49,10 @@ func FetchSubscriptionWithRoots(subURL string, dialFunc func(network, addr strin
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "ClashForWindows/0.20.39")
+	if userAgent == "" {
+		userAgent = DefaultSubscriptionUA
+	}
+	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "*/*")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -94,6 +108,7 @@ func ParseSubscription(content string) ([]*Proxy, error) {
 	// Post-process: normalize VLESS UUIDs and fill missing SNI/skipVerify
 	normalizeVLESSUUIDs(proxies)
 	fillVLESSMissingSNI(proxies)
+	normalizeVLESSWS(proxies)
 	return proxies, nil
 }
 
@@ -426,7 +441,35 @@ func parseVLESSURI(u *url.URL, name, host string, port int) (*Proxy, error) {
 		p.URL = q.Get("flow")
 	}
 	p.Cipher = q.Get("security") // borrow Cipher field to store security type for logging
+	p.Transport = q.Get("type")
+	p.WSPath = q.Get("path")
+	p.WSHost = q.Get("host")
 	return p, nil
+}
+
+// normalizeVLESSWS fills flat WS fields from Clash's nested ws-opts so the
+// dialer does not depend on the YAML shape.
+func normalizeVLESSWS(proxies []*Proxy) {
+	for _, p := range proxies {
+		if p == nil {
+			continue
+		}
+		if p.WSOpts != nil {
+			if p.WSPath == "" {
+				p.WSPath = p.WSOpts.Path
+			}
+			if p.WSHost == "" {
+				if h, ok := p.WSOpts.Headers["Host"]; ok {
+					p.WSHost = h
+				} else if h, ok := p.WSOpts.Headers["host"]; ok {
+					p.WSHost = h
+				}
+			}
+		}
+		if p.Transport == "" && p.WSPath != "" {
+			p.Transport = "ws"
+		}
+	}
 }
 
 // parseClashSubscription parses Clash YAML subscription format

@@ -3321,9 +3321,9 @@ func refreshSubscription(sub *config.Subscription) error {
 			port, _ := strconv.Atoi(portStr)
 			return dialer.ChainDial(proxy, host, port)
 		}
-		content, err = config.FetchSubscriptionWithRoots(sub.URL, dialFunc, roots)
+		content, err = config.FetchSubscriptionWithUA(sub.URL, sub.UserAgent, dialFunc, roots)
 	} else {
-		content, err = config.FetchSubscriptionWithRoots(sub.URL, nil, roots)
+		content, err = config.FetchSubscriptionWithUA(sub.URL, sub.UserAgent, nil, roots)
 	}
 
 	var proxies []*config.Proxy

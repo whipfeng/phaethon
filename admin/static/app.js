@@ -1391,58 +1391,226 @@ async function fetchSubscriptions(expectedVersion) {
 }
 
 function updateSubscriptions(data) {
+    const rows = data.map(sub => {
+        if (!sub || !sub.name) return '';
+        const enabled = sub.enabled !== false;
+        const rowClass = enabled ? '' : 'row-disabled';
+        return `<tr data-name="${escapeHtml(sub.name)}" data-url="${escapeHtml(sub.url || '')}" data-interval="${sub.interval || 3600}" data-user-agent="${escapeHtml(sub['user-agent'] || '')}" class="${rowClass}">
+            <td data-label="Name"><strong>${escapeHtml(sub.name)}</strong></td>
+            <td data-label="URL" class="text-muted text-small" style="max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(sub.url || '')}</td>
+            <td data-label="Interval">${sub.interval || 3600}s</td>
+            <td data-label="Nodes">${sub.nodeCount || 0}</td>
+            <td data-label="Enabled">
+                <label class="switch" title="${enabled ? 'Enabled' : 'Disabled'}">
+                    <input type="checkbox" ${enabled ? 'checked' : ''} onchange="toggleSubscription('${escapeHtml(sub.name)}', this.checked)">
+                    <span class="slider"></span>
+                </label>
+            </td>
+            <td data-label="Actions">
+                <button onclick="viewSubNodes('${escapeHtml(sub.name)}')" class="btn btn-sm btn-outline" data-i18n="sub.viewNodes">${(typeof i18n !== 'undefined' ? i18n.t('sub.viewNodes') : null) || '📋 Nodes'}</button>
+                <button onclick="refreshSub('${escapeHtml(sub.name)}', this)" class="btn btn-sm btn-outline" data-i18n="sub.refresh">${(typeof i18n !== 'undefined' ? i18n.t('sub.refresh') : null) || '🔄 Refresh'}</button>
+                <button onclick="editSub('${escapeHtml(sub.name)}')" class="btn btn-sm btn-outline" data-i18n="sub.btnEdit">${(typeof i18n !== 'undefined' ? i18n.t('sub.btnEdit') : null) || 'Edit'}</button>
+                <button onclick="copySub('${escapeHtml(sub.name)}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
+                <button onclick="deleteSub('${escapeHtml(sub.name)}')" class="btn btn-sm btn-danger" data-i18n="sub.btnDelete">${(typeof i18n !== 'undefined' ? i18n.t('sub.btnDelete') : null) || 'Delete'}</button>
+            </td>
+        </tr>`;
+    }).join('');
+
     const tbody = document.querySelector('#sub-table tbody');
-    if (!tbody) return;
-    if (data.length === 0) {
-        tbody.innerHTML = '';
+    if (tbody) {
+        tbody.innerHTML = rows;
         const table = document.querySelector('#sub-table');
-        if (table) table.style.display = 'none';
+        if (table) table.style.display = data.length === 0 ? 'none' : '';
         let emptyState = document.querySelector('#sub-empty-state');
-        if (!emptyState) {
-            emptyState = document.createElement('p');
-            emptyState.id = 'sub-empty-state';
-            emptyState.className = 'text-muted';
-            emptyState.setAttribute('data-i18n', 'sub.noSubs');
-            emptyState.textContent = (typeof i18n !== 'undefined' ? i18n.t('sub.noSubs') : null) || 'No subscriptions defined.';
-            table?.parentNode?.appendChild(emptyState);
+        if (data.length === 0) {
+            if (!emptyState) {
+                emptyState = document.createElement('p');
+                emptyState.id = 'sub-empty-state';
+                emptyState.className = 'text-muted';
+                emptyState.setAttribute('data-i18n', 'sub.noSubs');
+                emptyState.textContent = (typeof i18n !== 'undefined' ? i18n.t('sub.noSubs') : null) || 'No subscriptions defined.';
+                table?.parentNode?.appendChild(emptyState);
+            }
+            emptyState.style.display = 'block';
+        } else if (emptyState) {
+            emptyState.style.display = 'none';
         }
-        emptyState.style.display = 'block';
-    } else {
-        const table = document.querySelector('#sub-table');
-        if (table) table.style.display = '';
-        const emptyState = document.querySelector('#sub-empty-state');
-        if (emptyState) emptyState.style.display = 'none';
-        tbody.innerHTML = data.map(sub => {
-            if (!sub || !sub.name) return '';
-            const enabled = sub.enabled !== false;
-            const rowClass = enabled ? '' : 'row-disabled';
-            return `<tr data-name="${escapeHtml(sub.name)}" data-url="${escapeHtml(sub.url || '')}" data-interval="${sub.interval || 3600}" data-user-agent="${escapeHtml(sub['user-agent'] || '')}" class="${rowClass}">
-                <td data-label="Name"><strong>${escapeHtml(sub.name)}</strong></td>
-                <td data-label="URL" class="text-muted text-small" style="max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(sub.url || '')}</td>
-                <td data-label="Interval">${sub.interval || 3600}s</td>
-                <td data-label="Nodes">${sub.nodeCount || 0}</td>
-                <td data-label="Enabled">
-                    <label class="switch" title="${enabled ? 'Enabled' : 'Disabled'}">
-                        <input type="checkbox" ${enabled ? 'checked' : ''} onchange="toggleSubscription('${escapeHtml(sub.name)}', this.checked)">
-                        <span class="slider"></span>
-                    </label>
-                </td>
-                <td data-label="Actions">
-                    <button onclick="viewSubNodes('${escapeHtml(sub.name)}')" class="btn btn-sm btn-outline" data-i18n="sub.viewNodes">${(typeof i18n !== 'undefined' ? i18n.t('sub.viewNodes') : null) || '📋 Nodes'}</button>
-                    <button onclick="refreshSub('${escapeHtml(sub.name)}', this)" class="btn btn-sm btn-outline" data-i18n="sub.refresh">${(typeof i18n !== 'undefined' ? i18n.t('sub.refresh') : null) || '🔄 Refresh'}</button>
-                    <button onclick="editSub('${escapeHtml(sub.name)}')" class="btn btn-sm btn-outline" data-i18n="sub.btnEdit">${(typeof i18n !== 'undefined' ? i18n.t('sub.btnEdit') : null) || 'Edit'}</button>
-                    <button onclick="copySub('${escapeHtml(sub.name)}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
-                    <button onclick="deleteSub('${escapeHtml(sub.name)}')" class="btn btn-sm btn-danger" data-i18n="sub.btnDelete">${(typeof i18n !== 'undefined' ? i18n.t('sub.btnDelete') : null) || 'Delete'}</button>
-                </td>
-            </tr>`;
-        }).join('');
+        const header = table?.closest('.card')?.querySelector('.card-header h3');
+        if (header) {
+            const label = (typeof i18n !== 'undefined' ? i18n.t('sub.title') : null) || 'Subscriptions';
+            header.innerHTML = `<span data-i18n="sub.title">${label}</span> (${data.length})`;
+        }
     }
 
-    const header = document.querySelector('#sub-table')?.closest('.card')?.querySelector('.card-header h3');
-    if (header) {
-        const label = (typeof i18n !== 'undefined' ? i18n.t('sub.title') : null) || 'Subscriptions';
-        header.innerHTML = `<span data-i18n="sub.title">${label}</span> (${data.length})`;
+    // The proxies page embeds the same rows in its collapsible section.
+    const summaryTbody = document.querySelector('#sub-table-summary tbody');
+    if (summaryTbody) summaryTbody.innerHTML = rows;
+}
+
+// ===== Subscription management (shared by subscriptions and proxies pages) =====
+function subRow(name) {
+    return document.querySelector(`#sub-table tr[data-name="${CSS.escape(name)}"]`) ||
+           document.querySelector(`#sub-table-summary tr[data-name="${CSS.escape(name)}"]`);
+}
+
+function closeSubModal() {
+    document.getElementById('sub-modal').classList.add('hidden');
+}
+
+function copySub(name) {
+    const row = subRow(name);
+    if (!row) return;
+    const data = {
+        version: 1,
+        type: 'subscription',
+        data: {
+            name: name,
+            url: row.dataset.url || '',
+            interval: parseInt(row.dataset.interval) || 3600,
+            'user-agent': row.dataset.userAgent || ''
+        }
+    };
+    navigator.clipboard.writeText(JSON.stringify(data, null, 2)).then(() => {
+        showToast(typeof i18n !== 'undefined' ? i18n.t('sub.copied') : 'Subscription copied', 'success');
+    }).catch(err => {
+        showToast((typeof i18n !== 'undefined' ? i18n.t('proxy.copyFailed') : 'Copy failed') + ': ' + err.message, 'error');
+    });
+}
+
+async function pasteSub() {
+    try {
+        const text = await navigator.clipboard.readText();
+        const parsed = JSON.parse(text);
+        const d = (parsed.version === 1 && parsed.type === 'subscription') ? parsed.data : parsed;
+        if (!d.name || !d.url) throw new Error('Missing required fields');
+        document.getElementById('sub-edit-name').value = '';
+        document.getElementById('sub-name').value = d.name || '';
+        document.getElementById('sub-url').value = d.url || '';
+        document.getElementById('sub-interval').value = d.interval || 3600;
+        document.getElementById('sub-user-agent').value = d['user-agent'] || '';
+        showToast(typeof i18n !== 'undefined' ? i18n.t('proxy.pasted') : 'Pasted from clipboard', 'success');
+    } catch (err) {
+        showToast((typeof i18n !== 'undefined' ? i18n.t('proxy.importFailed') : 'Paste failed') + ': ' + err.message, 'error');
     }
+}
+
+function showAddSub() {
+    document.getElementById('sub-modal-title').textContent = (typeof i18n !== 'undefined' ? i18n.t('sub.modalAdd') : 'Add Subscription');
+    document.getElementById('sub-edit-name').value = '';
+    document.getElementById('sub-form').reset();
+    document.getElementById('sub-interval').value = '3600';
+    document.getElementById('sub-user-agent').value = '';
+    document.getElementById('sub-modal').classList.remove('hidden');
+}
+
+function editSub(name) {
+    const row = subRow(name);
+    if (!row) return;
+    document.getElementById('sub-modal-title').textContent = (typeof i18n !== 'undefined' ? i18n.t('sub.modalEdit') : 'Edit Subscription');
+    document.getElementById('sub-edit-name').value = name;
+    document.getElementById('sub-name').value = name;
+    document.getElementById('sub-url').value = row.dataset.url || '';
+    document.getElementById('sub-interval').value = row.dataset.interval || '3600';
+    document.getElementById('sub-user-agent').value = row.dataset.userAgent || '';
+    document.getElementById('sub-modal').classList.remove('hidden');
+}
+
+async function saveSub(e) {
+    e.preventDefault();
+    const payload = {
+        name: document.getElementById('sub-name').value,
+        url: document.getElementById('sub-url').value,
+        interval: parseInt(document.getElementById('sub-interval').value) || 3600,
+        'user-agent': document.getElementById('sub-user-agent').value.trim(),
+    };
+    try {
+        const res = await fetch('./api/subscriptions', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(payload)
+        });
+        if (!res.ok) throw new Error(await res.text());
+        closeSubModal();
+    } catch (err) {
+        const errLabel = (typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error');
+        showToast(errLabel + ': ' + err.message, 'error');
+    }
+}
+
+async function deleteSub(name) {
+    const confirmLabel = typeof i18n !== 'undefined' ? i18n.t('sub.confirmDelete') : 'Delete subscription';
+    showConfirm(confirmLabel + ' "' + name + '"?', async () => {
+        try {
+            const res = await fetch(`./api/subscriptions/${name}`, {method: 'DELETE'});
+            if (!res.ok) throw new Error(await res.text());
+        } catch (err) {
+            const errLabel = (typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error');
+            showToast(errLabel + ': ' + err.message, 'error');
+        }
+    });
+}
+
+async function toggleSubscription(name, enabled) {
+    try {
+        const res = await fetch(`./api/subscriptions/${encodeURIComponent(name)}/toggle`, {
+            method: 'PATCH',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({enabled})
+        });
+        if (!res.ok) throw new Error(await res.text());
+        const row = subRow(name);
+        if (row) row.classList.toggle('row-disabled', !enabled);
+    } catch (err) {
+        const errLabel = (typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error');
+        showToast(errLabel + ': ' + err.message, 'error');
+    }
+}
+
+async function refreshSub(name, btn) {
+    if (!btn) btn = event && event.target;
+    if (!btn) return;
+    const originalHTML = btn.innerHTML;
+    const refreshingText = typeof i18n !== 'undefined' ? i18n.t('sub.refreshing') : 'Refreshing...';
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span>' + refreshingText;
+    showToast(refreshingText + ': ' + name, 'info');
+    try {
+        const res = await fetch(`./api/subscriptions/${name}/refresh`, {method: 'POST'});
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        const okLabel = typeof i18n !== 'undefined' ? i18n.t('sub.refreshed') : 'Refreshed';
+        const nodesLabel = typeof i18n !== 'undefined' ? i18n.t('sub.nodes') : 'nodes';
+        showToast(`${okLabel} ${name}: ${data.nodeCount} ${nodesLabel}`, 'success');
+        const row = subRow(name);
+        if (row) {
+            const countCell = row.querySelector('td:nth-child(4)');
+            if (countCell) countCell.textContent = data.nodeCount;
+        }
+    } catch (err) {
+        const errLabel = (typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error');
+        showToast(errLabel + ': ' + err.message, 'error');
+    } finally {
+        btn.disabled = false;
+        btn.innerHTML = originalHTML;
+    }
+}
+
+function viewSubNodes(name) {
+    const title = (typeof i18n !== 'undefined' ? i18n.t('sub.nodesTitle') : 'Subscription Nodes') + ': ' + name;
+    NodeViewer.open({
+        context: 'subscription',
+        name: name,
+        title: title,
+        mode: 'table',
+        selectable: false,
+        showHealthUrl: false,
+        nodes: async () => {
+            const res = await fetch(`./api/subscriptions/${encodeURIComponent(name)}/nodes`);
+            if (!res.ok) throw new Error(await res.text());
+            return await res.json();
+        },
+        healthEndpoint: (nodeName) => `./api/subscriptions/${encodeURIComponent(name)}/health-check/${encodeURIComponent(nodeName)}`,
+    });
 }
 
 // NOTE: A faster string-replacement version is defined below (line ~557).

@@ -37,6 +37,11 @@
                             </label>
                         </td>
                         <td data-label="Actions">
+                            {{if eq (index $parsed 0) "DOMAIN-SUFFIX"}}
+                            <button onclick="publishRuleDomainRoute({{.ID}})" class="btn btn-sm btn-outline" data-i18n="rule.toDomainRoute" title="加入本节点域名路由（owner=本节点）">→ 域名路由</button>
+                            {{else if eq (index $parsed 0) "IP-CIDR"}}
+                            <button onclick="publishRulePrefixRoute({{.ID}})" class="btn btn-sm btn-outline" data-i18n="rule.toPrefixRoute" title="加入本节点前缀路由（owner=本节点）">→ 前缀路由</button>
+                            {{end}}
                             <button onclick="insertRuleAt({{.ID}}, 'above')" class="btn btn-sm btn-outline" data-i18n="rule.insertAbove">⬆ 上方插入</button>
                             <button onclick="insertRuleAt({{.ID}}, 'below')" class="btn btn-sm btn-outline" data-i18n="rule.insertBelow">⬇ 下方插入</button>
                             <button onclick="editRule({{.ID}})" class="btn btn-sm btn-outline">Edit</button>
@@ -309,6 +314,81 @@ function splitTargetMapping(target) {
         }
     }
     return [s, mapping, timeRange];
+}
+
+// Normalize a DOMAIN-SUFFIX rule value for the local mesh domain-suffix list.
+function normalizeRuleDomainSuffix(value) {
+    return String(value || '').trim().replace(/^\*\./, '').replace(/^\.+/, '').replace(/\.+$/, '').toLowerCase();
+}
+
+// Canonicalize an IPv4 CIDR so duplicate checks match the server's net.ParseCIDR.
+function canonicalIPv4CIDR(value) {
+    const m = String(value || '').trim().match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/);
+    if (!m) return '';
+    const octets = m.slice(1, 5).map(Number);
+    const prefix = Number(m[5]);
+    if (octets.some(o => o < 0 || o > 255) || prefix < 0 || prefix > 32) return '';
+    const addr = ((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0;
+    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+    const net = (addr & mask) >>> 0;
+    const n = [(net >>> 24) & 255, (net >>> 16) & 255, (net >>> 8) & 255, net & 255];
+    return `${n.join('.')}/${prefix}`;
+}
+
+function ownRouteLabel(key, fallback) {
+    return typeof i18n !== 'undefined' ? i18n.t(key, fallback) : fallback;
+}
+
+async function publishRuleDomainRoute(id) {
+    const [keyword, value] = parseRule(getRuleString(id));
+    if (keyword !== 'DOMAIN-SUFFIX') return;
+    const suffix = normalizeRuleDomainSuffix(value);
+    if (!suffix || /[\s/]/.test(suffix)) {
+        showToast(ownRouteLabel('rule.invalidDomainSuffix', '无效域名后缀'), 'error');
+        return;
+    }
+    try {
+        const list = await fetch('./api/mesh/domain-suffixes').then(r => r.json());
+        if (Array.isArray(list) && list.some(x => normalizeRuleDomainSuffix(x.suffix) === suffix)) {
+            showToast(ownRouteLabel('rule.ownRouteExists', '本节点路由已存在') + ': ' + suffix, 'info');
+            return;
+        }
+        const res = await fetch('./api/mesh/domain-suffixes', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({suffix})
+        });
+        if (!res.ok) throw new Error((await res.text()) || ('HTTP ' + res.status));
+        showToast(ownRouteLabel('rule.ownRouteAdded', '已加入本节点路由') + ': ' + suffix, 'success');
+    } catch (err) {
+        showToast(ownRouteLabel('rule.ownRouteFailed', '加入本节点路由失败') + ': ' + err.message, 'error');
+    }
+}
+
+async function publishRulePrefixRoute(id) {
+    const [keyword, value] = parseRule(getRuleString(id));
+    if (keyword !== 'IP-CIDR') return;
+    const cidr = canonicalIPv4CIDR(value);
+    if (!cidr) {
+        showToast(ownRouteLabel('rule.invalidCIDR', '无效 CIDR'), 'error');
+        return;
+    }
+    try {
+        const list = await fetch('./api/mesh/advertise').then(r => r.json());
+        if (Array.isArray(list) && list.some(x => canonicalIPv4CIDR(x.cidr) === cidr)) {
+            showToast(ownRouteLabel('rule.ownRouteExists', '本节点路由已存在') + ': ' + cidr, 'info');
+            return;
+        }
+        const res = await fetch('./api/mesh/advertise', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({cidr})
+        });
+        if (!res.ok) throw new Error((await res.text()) || ('HTTP ' + res.status));
+        showToast(ownRouteLabel('rule.ownRouteAdded', '已加入本节点路由') + ': ' + cidr, 'success');
+    } catch (err) {
+        showToast(ownRouteLabel('rule.ownRouteFailed', '加入本节点路由失败') + ': ' + err.message, 'error');
+    }
 }
 
 function showAddRule() {

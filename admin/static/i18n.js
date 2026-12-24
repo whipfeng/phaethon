@@ -604,6 +604,13 @@
             'rule.noMatch': '未找到匹配规则',
             'rule.insertAbove': '⬆ 上方插入',
             'rule.insertBelow': '⬇ 下方插入',
+            'rule.toDomainRoute': '→ 域名路由',
+            'rule.toPrefixRoute': '→ 前缀路由',
+            'rule.ownRouteAdded': '已加入本节点路由',
+            'rule.ownRouteExists': '本节点路由已存在',
+            'rule.ownRouteFailed': '加入本节点路由失败',
+            'rule.invalidDomainSuffix': '无效域名后缀',
+            'rule.invalidCIDR': '无效 CIDR',
 
             // ===== Mappings =====
             'map.title': '映射',
@@ -1549,6 +1556,13 @@
             'rule.noMatch': 'No explicit match found',
             'rule.insertAbove': '⬆ Insert above',
             'rule.insertBelow': '⬇ Insert below',
+            'rule.toDomainRoute': '→ Domain route',
+            'rule.toPrefixRoute': '→ Prefix route',
+            'rule.ownRouteAdded': 'Added to this node route',
+            'rule.ownRouteExists': 'Route already exists on this node',
+            'rule.ownRouteFailed': 'Failed to add this node route',
+            'rule.invalidDomainSuffix': 'Invalid domain suffix',
+            'rule.invalidCIDR': 'Invalid CIDR',
 
             // ===== Mappings =====
             'map.title': 'Mappings',

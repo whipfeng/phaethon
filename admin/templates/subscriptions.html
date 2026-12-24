@@ -161,7 +161,6 @@ async function saveSub(e) {
         });
         if (!res.ok) throw new Error(await res.text());
         closeSubModal();
-        if (typeof fetchSubscriptions === 'function') fetchSubscriptions();
     } catch (err) {
         const errLabel = (typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error');
         showToast(errLabel + ': ' + err.message, 'error');

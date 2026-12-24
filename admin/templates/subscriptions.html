@@ -23,7 +23,7 @@
                 <tbody>
                     {{range .Subscriptions}}
                     {{$runtime := index $.SubData .Name}}
-                    <tr data-name="{{.Name}}" data-url="{{.URL}}" data-interval="{{if .Interval}}{{.Interval}}{{else}}3600{{end}}" class="{{if not (.Enabled | enabled)}}row-disabled{{end}}">
+                    <tr data-name="{{.Name}}" data-url="{{.URL}}" data-interval="{{if .Interval}}{{.Interval}}{{else}}3600{{end}}" data-user-agent="{{.UserAgent}}" class="{{if not (.Enabled | enabled)}}row-disabled{{end}}">
                         <td data-label="Name"><strong>{{.Name}}</strong></td>
                         <td data-label="URL" class="text-muted text-small" style="max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{.URL}}</td>
                         <td data-label="Interval">{{if .Interval}}{{.Interval}}{{else}}3600{{end}}s</td>
@@ -73,6 +73,10 @@
                 <label><span data-i18n="sub.interval">Interval</span> (s)</label>
                 <input type="number" id="sub-interval" value="3600" min="60" placeholder="3600">
             </div>
+            <div class="form-group">
+                <label>User-Agent</label>
+                <input type="text" id="sub-user-agent" placeholder="v2rayN/6.31">
+            </div>
             <div class="form-actions">
                 <button type="button" onclick="closeSubModal()" class="btn btn-outline" data-i18n="sub.cancel">Cancel</button>
                 <button type="button" onclick="pasteSub()" class="btn btn-outline" data-i18n="sub.paste">📋 Paste</button>
@@ -92,7 +96,8 @@ function copySub(name) {
         data: {
             name: name,
             url: row.dataset.url || '',
-            interval: parseInt(row.dataset.interval) || 3600
+            interval: parseInt(row.dataset.interval) || 3600,
+            'user-agent': row.dataset.userAgent || ''
         }
     };
     navigator.clipboard.writeText(JSON.stringify(data, null, 2)).then(() => {
@@ -112,6 +117,7 @@ async function pasteSub() {
         document.getElementById('sub-name').value = d.name || '';
         document.getElementById('sub-url').value = d.url || '';
         document.getElementById('sub-interval').value = d.interval || 3600;
+        document.getElementById('sub-user-agent').value = d['user-agent'] || '';
         showToast(typeof i18n !== 'undefined' ? i18n.t('proxy.pasted') : 'Pasted from clipboard', 'success');
     } catch (err) {
         showToast((typeof i18n !== 'undefined' ? i18n.t('proxy.importFailed') : 'Paste failed') + ': ' + err.message, 'error');
@@ -123,6 +129,7 @@ function showAddSub() {
     document.getElementById('sub-edit-name').value = '';
     document.getElementById('sub-form').reset();
     document.getElementById('sub-interval').value = '3600';
+    document.getElementById('sub-user-agent').value = '';
     document.getElementById('sub-modal').classList.remove('hidden');
 }
 
@@ -134,6 +141,7 @@ function editSub(name) {
     document.getElementById('sub-name').value = name;
     document.getElementById('sub-url').value = row.dataset.url || '';
     document.getElementById('sub-interval').value = row.dataset.interval || '3600';
+    document.getElementById('sub-user-agent').value = row.dataset.userAgent || '';
     document.getElementById('sub-modal').classList.remove('hidden');
 }
 
@@ -143,6 +151,7 @@ async function saveSub(e) {
         name: document.getElementById('sub-name').value,
         url: document.getElementById('sub-url').value,
         interval: parseInt(document.getElementById('sub-interval').value) || 3600,
+        'user-agent': document.getElementById('sub-user-agent').value.trim(),
     };
     try {
         const res = await fetch('./api/subscriptions', {
@@ -152,6 +161,7 @@ async function saveSub(e) {
         });
         if (!res.ok) throw new Error(await res.text());
         closeSubModal();
+        if (typeof scheduleTopicFetch === 'function') scheduleTopicFetch('subscriptions');
     } catch (err) {
         const errLabel = (typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error');
         showToast(errLabel + ': ' + err.message, 'error');

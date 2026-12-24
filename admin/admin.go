@@ -4351,17 +4351,19 @@ func (s *AdminServer) apiSubscriptions(w http.ResponseWriter, r *http.Request) {
 				"name":      sub.Name,
 				"url":       sub.URL,
 				"interval":  interval,
-				"enabled":   sub.IsEnabled(),
-				"nodeCount": nodeCount,
+				"enabled":    sub.IsEnabled(),
+				"nodeCount":  nodeCount,
+				"user-agent": sub.UserAgent,
 			})
 		}
 		jsonResponse(w, summaries)
 
 	case http.MethodPost:
 		var req struct {
-			Name     string `json:"name"`
-			URL      string `json:"url"`
-			Interval *int   `json:"interval"`
+			Name      string `json:"name"`
+			URL       string `json:"url"`
+			Interval  *int   `json:"interval"`
+			UserAgent string `json:"user-agent"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "decode fail", http.StatusBadRequest)
@@ -4376,9 +4378,13 @@ func (s *AdminServer) apiSubscriptions(w http.ResponseWriter, r *http.Request) {
 		existing, _ := db.GetSubscription(req.Name)
 
 		sub := config.Subscription{
-			Name:     req.Name,
-			URL:      req.URL,
-			Interval: req.Interval,
+			Name:      req.Name,
+			URL:       req.URL,
+			Interval:  req.Interval,
+			UserAgent: req.UserAgent,
+		}
+		if sub.UserAgent == "" && existing != nil {
+			sub.UserAgent = existing.UserAgent
 		}
 		if sub.Interval == nil {
 			if existing != nil {
@@ -4423,10 +4429,11 @@ func (s *AdminServer) apiSubscriptions(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusCreated)
 		}
 		jsonResponse(w, map[string]interface{}{
-			"name":      sub.Name,
-			"url":       sub.URL,
-			"interval":  interval,
-			"nodeCount": len(sub.SubProxies),
+			"name":       sub.Name,
+			"url":        sub.URL,
+			"interval":   interval,
+			"nodeCount":  len(sub.SubProxies),
+			"user-agent": sub.UserAgent,
 		})
 
 	case http.MethodDelete:
@@ -4646,11 +4653,12 @@ func (s *AdminServer) apiToggleSubscription(w http.ResponseWriter, r *http.Reque
 		nodeCount = len(proxies)
 	}
 	jsonResponse(w, map[string]interface{}{
-		"name":      sub.Name,
-		"enabled":   sub.IsEnabled(),
-		"url":       sub.URL,
-		"interval":  interval,
-		"nodeCount": nodeCount,
+		"name":       sub.Name,
+		"enabled":    sub.IsEnabled(),
+		"url":        sub.URL,
+		"interval":   interval,
+		"nodeCount":  nodeCount,
+		"user-agent": sub.UserAgent,
 	})
 }
 

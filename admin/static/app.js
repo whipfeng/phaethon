@@ -787,6 +787,12 @@ function registerDefaultVersionHandlers() {
     }, 'tun');
     onBusinessVersion('mesh', () => fetchMeshStatus(), 'mesh');
     onBusinessVersion('proxies', () => scheduleTopicFetch('proxies'), 'proxies');
+    onBusinessVersion('proxy-groups', () => {
+        if (document.querySelector('#proxy-table')) scheduleTopicFetch('proxies');
+    }, 'proxy-groups');
+    onBusinessVersion('subscription-nodes', () => {
+        if (document.querySelector('#proxy-table')) scheduleTopicFetch('proxies');
+    }, 'subscription-nodes');
     onBusinessVersion('rules', () => scheduleTopicFetch('rules'), 'rules');
     onBusinessVersion('subscriptions', () => scheduleTopicFetch('subscriptions'), 'subscriptions');
     onBusinessVersion('p2p', () => {
@@ -1410,7 +1416,7 @@ function updateSubscriptions(data) {
             if (!sub || !sub.name) return '';
             const enabled = sub.enabled !== false;
             const rowClass = enabled ? '' : 'row-disabled';
-            return `<tr data-name="${escapeHtml(sub.name)}" data-url="${escapeHtml(sub.url || '')}" data-interval="${sub.interval || 3600}" class="${rowClass}">
+            return `<tr data-name="${escapeHtml(sub.name)}" data-url="${escapeHtml(sub.url || '')}" data-interval="${sub.interval || 3600}" data-user-agent="${escapeHtml(sub['user-agent'] || '')}" class="${rowClass}">
                 <td data-label="Name"><strong>${escapeHtml(sub.name)}</strong></td>
                 <td data-label="URL" class="text-muted text-small" style="max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(sub.url || '')}</td>
                 <td data-label="Interval">${sub.interval || 3600}s</td>

@@ -119,6 +119,17 @@
             </table>
         </div>
 
+        <!-- Route master switch -->
+        <div class="mesh-section" id="mesh-route-switch-section">
+            <div class="mesh-section-header" data-collapse>
+                <span class="collapse-icon" style="transform:rotate(90deg);">▶</span>
+                <h4 data-i18n="mesh.routeSwitch">Route Master Switch</h4>
+                <span id="route-switch-status" style="margin-left:0.5rem"></span>
+                <button id="route-switch-btn" onclick="toggleRouteSwitch()" class="btn btn-sm btn-outline" data-i18n="mesh.disableAllRoutes">Disable All</button>
+            </div>
+            <p class="text-muted" data-i18n="mesh.routeSwitchHelp">Off stops advertising every prefix route and domain route of this node. Entries and their per-entry state are kept, so turning it back on restores exactly the previous selection.</p>
+        </div>
+
         <!-- Routes -->
         <div class="mesh-section" id="mesh-routes-section">
             <div class="mesh-section-header" data-collapse>
@@ -339,8 +350,10 @@
     // lazily via data-collapse-load on first expand.
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', fetchMeshStatus);
+        document.addEventListener('DOMContentLoaded', loadRouteSwitch);
     } else {
         fetchMeshStatus();
+        loadRouteSwitch();
     }
 
     // Mesh Identity (Foundational Settings)
@@ -710,6 +723,63 @@
             ? i18n.t(off ? 'mesh.routeDisabled' : 'mesh.routeEnabled')
             : (off ? 'Disabled' : 'Enabled');
         return `<span class="badge ${off ? 'badge-warn' : 'badge-info'}">${text}</span>`;
+    }
+
+    // Master switch for this node's prefix + domain routes. It is a bulk
+    // alternative to toggling rows: the per-entry config (and each row's own
+    // enabled state) is untouched, only the advertised set goes empty.
+    var _routeSwitchDisabled = false;
+
+    function routeSwitchStatus(disabled) {
+        const text = typeof i18n !== 'undefined'
+            ? i18n.t(disabled ? 'mesh.allRoutesOff' : 'mesh.allRoutesOn')
+            : (disabled ? 'Advertisements off' : 'Advertising');
+        return `<span class="badge ${disabled ? 'badge-warn' : 'badge-info'}">${text}</span>`;
+    }
+
+    function routeSwitchButtonLabel(disabled) {
+        if (typeof i18n === 'undefined') return disabled ? 'Enable All' : 'Disable All';
+        return i18n.t(disabled ? 'mesh.enableAllRoutes' : 'mesh.disableAllRoutes');
+    }
+
+    function renderRouteSwitch(disabled) {
+        _routeSwitchDisabled = disabled;
+        const status = document.getElementById('route-switch-status');
+        if (status) status.innerHTML = routeSwitchStatus(disabled);
+        const btn = document.getElementById('route-switch-btn');
+        if (btn) btn.textContent = routeSwitchButtonLabel(disabled);
+    }
+
+    async function loadRouteSwitch() {
+        try {
+            const res = await fetch('./api/mesh/route-switch');
+            if (!res.ok) return;
+            const data = await res.json();
+            renderRouteSwitch(data.disabled === true);
+        } catch (err) {
+            console.error('loadRouteSwitch error:', err);
+        }
+    }
+
+    async function toggleRouteSwitch() {
+        const next = !_routeSwitchDisabled;
+        try {
+            const res = await fetch('./api/mesh/route-switch', {
+                method: 'PUT',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({disabled: next})
+            });
+            if (!res.ok) throw new Error(await res.text());
+            renderRouteSwitch(next);
+            showToast(typeof i18n !== 'undefined'
+                ? i18n.t(next ? 'mesh.allRoutesDisabledToast' : 'mesh.allRoutesEnabledToast')
+                : (next ? 'All routes disabled' : 'All routes enabled'), 'success');
+            loadDomainSuffixes();
+            loadAdvertise();
+            fetchMeshStatus();
+        } catch (err) {
+            showToast((typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error') + ': ' + err.message, 'error');
+        }
     }
 
     // Advertise CRUD

@@ -1713,13 +1713,18 @@ type MeshConfig struct {
 	// local egress selection and from the console's route trees.
 	DisabledAdvertiseIDs []uint64 `yaml:"disabled-advertise-ids,omitempty" json:"disabled-advertise-ids,omitempty"`
 	// DisabledDomainSuffixIDs is the domain-route counterpart.
-	DisabledDomainSuffixIDs []uint64                 `yaml:"disabled-domain-suffix-ids,omitempty" json:"disabled-domain-suffix-ids,omitempty"`
-	NextMeshEntryID         uint64                   `yaml:"next-mesh-entry-id,omitempty" json:"next-mesh-entry-id,omitempty"`         // Monotonic ID allocator
-	StaticRoutes            []MeshStaticRoute        `yaml:"static-routes,omitempty" json:"static-routes,omitempty"`                   // Static IPIP routes by IP CIDR
-	StaticDomainSuffixes    []MeshStaticDomainSuffix `yaml:"static-domain-suffixes,omitempty" json:"static-domain-suffixes,omitempty"` // Static IPIP routes by domain suffix
-	TCPKeepalive            *MeshTCPKeepalive        `yaml:"tcp-keepalive,omitempty" json:"tcp-keepalive,omitempty"`                   // TCP keepalive settings
-	ForwardingTrace         bool                     `yaml:"forwarding-trace,omitempty" json:"forwarding-trace,omitempty"`             // Cross-layer forwarding diagnostics
-	HTunnel                 *HTunnelConfig           `yaml:"htunnel,omitempty" json:"htunnel,omitempty"`                               // h_tunnel mesh channel tuning (nil = defaults)
+	DisabledDomainSuffixIDs []uint64 `yaml:"disabled-domain-suffix-ids,omitempty" json:"disabled-domain-suffix-ids,omitempty"`
+	// RoutesDisabled is the master switch: when true, this node advertises
+	// neither prefix routes nor domain routes, regardless of the per-entry
+	// state. Entry-level config (and the disabled markers) are preserved so
+	// flipping it back restores exactly the previous selection.
+	RoutesDisabled       bool                     `yaml:"routes-disabled,omitempty" json:"routes-disabled,omitempty"`
+	NextMeshEntryID      uint64                   `yaml:"next-mesh-entry-id,omitempty" json:"next-mesh-entry-id,omitempty"`         // Monotonic ID allocator
+	StaticRoutes         []MeshStaticRoute        `yaml:"static-routes,omitempty" json:"static-routes,omitempty"`                   // Static IPIP routes by IP CIDR
+	StaticDomainSuffixes []MeshStaticDomainSuffix `yaml:"static-domain-suffixes,omitempty" json:"static-domain-suffixes,omitempty"` // Static IPIP routes by domain suffix
+	TCPKeepalive         *MeshTCPKeepalive        `yaml:"tcp-keepalive,omitempty" json:"tcp-keepalive,omitempty"`                   // TCP keepalive settings
+	ForwardingTrace      bool                     `yaml:"forwarding-trace,omitempty" json:"forwarding-trace,omitempty"`             // Cross-layer forwarding diagnostics
+	HTunnel              *HTunnelConfig           `yaml:"htunnel,omitempty" json:"htunnel,omitempty"`                               // h_tunnel mesh channel tuning (nil = defaults)
 }
 
 // 身份强制模式（设计 §10 混跑三步走）。
@@ -2079,7 +2084,7 @@ func (m *MeshConfig) SetDomainSuffixEntryEnabled(id uint64, enabled bool) {
 // (disabled entries filtered out). This is what the mesh manager must use for
 // gossip and egress selection.
 func (m *MeshConfig) ActiveAdvertise() []string {
-	if m == nil {
+	if m == nil || m.RoutesDisabled {
 		return nil
 	}
 	out := make([]string, 0, len(m.Advertise))
@@ -2098,7 +2103,7 @@ func (m *MeshConfig) ActiveAdvertise() []string {
 
 // ActiveDomainSuffixes returns the domain routes that are currently live.
 func (m *MeshConfig) ActiveDomainSuffixes() []string {
-	if m == nil {
+	if m == nil || m.RoutesDisabled {
 		return nil
 	}
 	out := make([]string, 0, len(m.DomainSuffixes))

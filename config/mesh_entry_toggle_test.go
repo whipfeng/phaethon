@@ -99,3 +99,32 @@ func TestActiveListsWithoutIDsTreatAllAsEnabled(t *testing.T) {
 		t.Fatalf("ActiveDomainSuffixes = %v, want the legacy entry", got)
 	}
 }
+
+func TestRoutesDisabledMasterSwitchOverridesEntryState(t *testing.T) {
+	m := newToggleFixture(t)
+	// Park one entry so we can verify the per-entry state survives the master
+	// switch round-trip.
+	m.SetAdvertiseEntryEnabled(m.AdvertiseIDs[0], false)
+	if got := m.ActiveAdvertise(); len(got) != 1 {
+		t.Fatalf("ActiveAdvertise before master off = %v, want 1 entry", got)
+	}
+
+	m.RoutesDisabled = true
+	if got := m.ActiveAdvertise(); len(got) != 0 {
+		t.Fatalf("ActiveAdvertise with master off = %v, want empty", got)
+	}
+	if got := m.ActiveDomainSuffixes(); len(got) != 0 {
+		t.Fatalf("ActiveDomainSuffixes with master off = %v, want empty", got)
+	}
+
+	m.RoutesDisabled = false
+	if got := m.ActiveAdvertise(); len(got) != 1 {
+		t.Fatalf("ActiveAdvertise after master on = %v, want the previously enabled entry", got)
+	}
+	if got := m.ActiveDomainSuffixes(); len(got) != 2 {
+		t.Fatalf("ActiveDomainSuffixes after master on = %v, want both entries", got)
+	}
+	if m.AdvertiseEntryEnabled(m.AdvertiseIDs[0]) {
+		t.Fatal("per-entry disabled marker must survive the master switch")
+	}
+}

@@ -162,3 +162,67 @@ func TestDomainSuffixDisableKeepsEntry(t *testing.T) {
 		t.Fatalf("ActiveDomainSuffixes = %v, want 1 entry", got)
 	}
 }
+
+func getRouteSwitch(t *testing.T, s *AdminServer) bool {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.apiMeshRouteSwitch(rec, httptest.NewRequest(http.MethodGet, "/api/mesh/route-switch", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET route-switch status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Disabled bool `json:"disabled"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode route-switch: %v", err)
+	}
+	return out.Disabled
+}
+
+func putRouteSwitch(t *testing.T, s *AdminServer, disabled bool) {
+	t.Helper()
+	body := `{"disabled": false}`
+	if disabled {
+		body = `{"disabled": true}`
+	}
+	rec := httptest.NewRecorder()
+	s.apiMeshRouteSwitch(rec, httptest.NewRequest(http.MethodPut, "/api/mesh/route-switch", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT route-switch status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRouteSwitchDisablesAllAdvertisedLists(t *testing.T) {
+	putMeshToggleFixture(t)
+	s := NewAdminServer(&config.AdminConfig{Enabled: true})
+
+	if getRouteSwitch(t, s) {
+		t.Fatal("route switch must default to on")
+	}
+	putRouteSwitch(t, s, true)
+	if !getRouteSwitch(t, s) {
+		t.Fatal("route switch should report disabled after PUT")
+	}
+
+	saved, err := db.GetMeshConfig()
+	if err != nil || saved == nil {
+		t.Fatalf("load mesh config: %v", err)
+	}
+	if !saved.RoutesDisabled {
+		t.Fatal("RoutesDisabled not persisted")
+	}
+	if len(saved.ActiveAdvertise()) != 0 || len(saved.ActiveDomainSuffixes()) != 0 {
+		t.Fatalf("active lists must be empty with master off: %v / %v",
+			saved.ActiveAdvertise(), saved.ActiveDomainSuffixes())
+	}
+	// Entries themselves must be kept.
+	if len(saved.Advertise) != 2 || len(saved.DomainSuffixes) != 2 {
+		t.Fatalf("entries must be kept: advertise=%v domain=%v", saved.Advertise, saved.DomainSuffixes)
+	}
+
+	putRouteSwitch(t, s, false)
+	saved, _ = db.GetMeshConfig()
+	if len(saved.ActiveAdvertise()) != 2 || len(saved.ActiveDomainSuffixes()) != 2 {
+		t.Fatalf("active lists not restored: %v / %v", saved.ActiveAdvertise(), saved.ActiveDomainSuffixes())
+	}
+}

@@ -1729,6 +1729,7 @@ func (s *AdminServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/mesh/domain-suffixes/", s.apiMeshDomainSuffixItem)
 	mux.HandleFunc("/api/mesh/advertise", s.apiMeshAdvertise)
 	mux.HandleFunc("/api/mesh/advertise/", s.apiMeshAdvertiseItem)
+	mux.HandleFunc("/api/mesh/route-switch", s.apiMeshRouteSwitch)
 	mux.HandleFunc("/api/mesh/static-routes", s.apiMeshStaticRoutes)
 	mux.HandleFunc("/api/mesh/static-routes/", s.apiMeshStaticRouteItem)
 	mux.HandleFunc("/api/mesh/static-domain-suffixes", s.apiMeshStaticDomainSuffixes)
@@ -5890,6 +5891,59 @@ func (s *AdminServer) apiMeshAdvertiseItem(w http.ResponseWriter, r *http.Reques
 }
 
 // --- static routes / static domain suffixes (local policy, not gossiped) ---
+
+// apiMeshRouteSwitch handles GET/PUT /api/mesh/route-switch: the master
+// switch for this node's own prefix + domain routes. Turning it off keeps
+// every entry (and its per-entry enabled state) but stops advertising both
+// lists, so it is the bulk alternative to toggling rows one by one.
+func (s *AdminServer) apiMeshRouteSwitch(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		meshCfg, _ := db.GetMeshConfig()
+		disabled := false
+		if meshCfg != nil {
+			disabled = meshCfg.RoutesDisabled
+		}
+		jsonResponse(w, map[string]interface{}{"disabled": disabled})
+
+	case http.MethodPut:
+		var req struct {
+			Disabled *bool `json:"disabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			httpError(w, "parse fail: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Disabled == nil {
+			httpError(w, "disabled required", http.StatusBadRequest)
+			return
+		}
+
+		s.mu.Lock()
+		meshCfg, _ := db.GetMeshConfig()
+		if meshCfg == nil {
+			s.mu.Unlock()
+			httpError(w, "mesh config not found", http.StatusNotFound)
+			return
+		}
+		meshCfg.RoutesDisabled = *req.Disabled
+		if err := db.PutMeshConfig(meshCfg); err != nil {
+			s.mu.Unlock()
+			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if mesh.GlobalMeshManager != nil {
+			mesh.GlobalMeshManager.UpdateConfig(meshCfg.ActiveDomainSuffixes(), meshCfg.ActiveAdvertise())
+		}
+		s.mu.Unlock()
+
+		util.LogModuleInfo("admin", "mesh route switch: disabled=%v", *req.Disabled)
+		jsonResponse(w, map[string]interface{}{"ok": true, "disabled": *req.Disabled})
+
+	default:
+		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
 
 func ensureStaticRouteIDs(cfg *config.MeshConfig) bool {
 	if cfg == nil {

@@ -315,6 +315,19 @@ function ownRouteLabel(key, fallback) {
     return typeof i18n !== 'undefined' ? i18n.t(key, fallback) : fallback;
 }
 
+// The mesh route master switch is a bulk off; a publish still saves the entry
+// but nothing is advertised. Tell the operator rather than implying success.
+async function ownRouteMasterOff() {
+    try {
+        const res = await fetch('./api/mesh/route-switch');
+        if (!res.ok) return false;
+        const data = await res.json();
+        return data.disabled === true;
+    } catch (_) {
+        return false;
+    }
+}
+
 async function publishRuleDomainRoute(id) {
     const [keyword, value] = parseRule(getRuleString(id));
     if (keyword !== 'DOMAIN-SUFFIX') return;
@@ -338,6 +351,10 @@ async function publishRuleDomainRoute(id) {
                     body: JSON.stringify({enabled: true})
                 });
                 if (!res.ok) throw new Error((await res.text()) || ('HTTP ' + res.status));
+                if (await ownRouteMasterOff()) {
+                    showToast(ownRouteLabel('rule.ownRouteMasterOff', '已保存，但路由总开关处于禁用状态（暂不通告）') + ': ' + suffix, 'info');
+                    return;
+                }
                 showToast(ownRouteLabel('rule.ownRouteReenabled', '本节点路由已存在，已重新启用') + ': ' + suffix, 'success');
                 return;
             }
@@ -350,6 +367,10 @@ async function publishRuleDomainRoute(id) {
             body: JSON.stringify({suffix})
         });
         if (!res.ok) throw new Error((await res.text()) || ('HTTP ' + res.status));
+        if (await ownRouteMasterOff()) {
+            showToast(ownRouteLabel('rule.ownRouteMasterOff', '已保存，但路由总开关处于禁用状态（暂不通告）') + ': ' + suffix, 'info');
+            return;
+        }
         showToast(ownRouteLabel('rule.ownRouteAdded', '已加入本节点路由') + ': ' + suffix, 'success');
     } catch (err) {
         showToast(ownRouteLabel('rule.ownRouteFailed', '加入本节点路由失败') + ': ' + err.message, 'error');
@@ -377,6 +398,10 @@ async function publishRulePrefixRoute(id) {
                     body: JSON.stringify({enabled: true})
                 });
                 if (!res.ok) throw new Error((await res.text()) || ('HTTP ' + res.status));
+                if (await ownRouteMasterOff()) {
+                    showToast(ownRouteLabel('rule.ownRouteMasterOff', '已保存，但路由总开关处于禁用状态（暂不通告）') + ': ' + cidr, 'info');
+                    return;
+                }
                 showToast(ownRouteLabel('rule.ownRouteReenabled', '本节点路由已存在，已重新启用') + ': ' + cidr, 'success');
                 return;
             }
@@ -389,6 +414,10 @@ async function publishRulePrefixRoute(id) {
             body: JSON.stringify({cidr})
         });
         if (!res.ok) throw new Error((await res.text()) || ('HTTP ' + res.status));
+        if (await ownRouteMasterOff()) {
+            showToast(ownRouteLabel('rule.ownRouteMasterOff', '已保存，但路由总开关处于禁用状态（暂不通告）') + ': ' + cidr, 'info');
+            return;
+        }
         showToast(ownRouteLabel('rule.ownRouteAdded', '已加入本节点路由') + ': ' + cidr, 'success');
     } catch (err) {
         showToast(ownRouteLabel('rule.ownRouteFailed', '加入本节点路由失败') + ': ' + err.message, 'error');

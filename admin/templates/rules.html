@@ -271,10 +271,6 @@ function isRuleEnabled(rule) {
     return !rule.trim().startsWith('//');
 }
 
-function escapeHtml(s) {
-    if (!s) return '';
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
 
 function parseRule(rule) {
     const r = rule.trim().replace(/^\/\//, '');

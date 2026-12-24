@@ -943,10 +943,7 @@
         document.getElementById('static-domain-suffix-modal').classList.add('hidden');
     }
 
-    function escapeHtml(s) {
-        if (!s) return '';
-        return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    }
+    onPageBusinessVersion('mesh-config', () => loadMeshIdentity(), 'mesh-config');
     </script>
     {{end}}
 </div>

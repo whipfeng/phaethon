@@ -97,7 +97,7 @@
                             <span class="password-container" data-proxy="{{.Name}}">
                                 <span class="password-text" id="pwd-{{.Name}}">••••••••</span>
                                 <span class="password-actual" id="pwd-actual-{{.Name}}" style="display:none;">{{.Password}}</span>
-                                <button onclick="togglePassword('{{.Name}}')" class="btn-icon" title="Show/Hide">
+                                <button onclick="toggleProxyPassword('{{.Name}}')" class="btn-icon" title="Show/Hide">
                                     <span class="eye-icon" id="eye-{{.Name}}">👁️</span>
                                 </button>
                             </span>
@@ -131,7 +131,7 @@
                         <td data-label="Via">{{if .ViaProxy}}{{.ViaProxy}}{{else}}<span class="text-muted">-</span>{{end}}</td>
                         <td data-label="Enabled">
                             <label class="switch" title="{{if .Enabled | enabled}}Enabled{{else}}Disabled{{end}}">
-                                <input type="checkbox" {{if .Enabled | enabled}}checked{{end}} onchange="toggleProxy('{{.Name}}', this.checked)">
+                                <input type="checkbox" {{if .Enabled | enabled}}checked{{end}} onchange="toggleProxyEnabled('{{.Name}}', this.checked)">
                                 <span class="slider"></span>
                             </label>
                         </td>
@@ -529,7 +529,7 @@ var manualHealthData = {}; // current group's health snapshot: name -> ProxyHeal
 var currentManualGroupName = '';
 var manualTesting = false;
 
-function togglePassword(proxyName) {
+function toggleProxyPassword(proxyName) {
     const pwdText = document.getElementById('pwd-' + proxyName);
     const pwdActual = document.getElementById('pwd-actual-' + proxyName);
     const eyeIcon = document.getElementById('eye-' + proxyName);
@@ -1200,7 +1200,7 @@ async function deleteGroup(name) {
     });
 }
 
-async function toggleProxy(name, enabled) {
+async function toggleProxyEnabled(name, enabled) {
     const row = document.querySelector(`#proxy-table tr[data-name="${CSS.escape(name)}"]`);
     const checkbox = row ? row.querySelector('input[type="checkbox"]') : null;
     try {
@@ -2102,11 +2102,6 @@ async function selectGroupNodes(name) {
     } catch (err) {
         showToast('Error: ' + err.message, 'error');
     }
-}
-
-function escapeHtml(s) {
-    if (!s) return '';
-    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
 // P2P runtime ships inside each /api/proxies row (proxy.runtime) and is

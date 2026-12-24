@@ -3196,11 +3196,6 @@ function timeAgo(date) {
     return i18n.t('time.daysAgo').replace('{}', days);
 }
 
-function escapeHtml(s) {
-    if (!s) return '';
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
-
 async function triggerMeshGossip() {
     const btn = event.target;
     await withButtonLoading(btn, async () => {

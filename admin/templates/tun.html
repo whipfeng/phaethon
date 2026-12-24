@@ -119,10 +119,6 @@
             .catch(function() {});
     }
 
-    function escapeHtml(s) {
-        if (!s) return '';
-        return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    }
 
     function renderTUN(data) {
         var card = document.getElementById('tun-card');

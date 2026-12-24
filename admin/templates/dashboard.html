@@ -197,11 +197,6 @@
         fetchMeshStatus();
     }
 
-    function logout() {
-        fetch('./api/logout', {method: 'POST'})
-            .then(() => location.href = 'login')
-            .catch(() => location.href = 'login');
-    }
     </script>
 </div>
 {{end}}

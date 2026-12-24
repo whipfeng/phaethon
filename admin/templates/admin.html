@@ -589,6 +589,7 @@
     };
 
     loadPortRange();
+    onPageBusinessVersion('port-range-config', () => loadPortRange(), 'port-range');
 })();
 </script>
 
@@ -707,6 +708,7 @@
     };
 
     loadAdminSettings();
+    onPageBusinessVersion('admin-config', () => loadAdminSettings(), 'admin-settings');
 })();
 </script>
 <script>

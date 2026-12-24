@@ -2,6 +2,7 @@ package admin
 
 import (
 	"bytes"
+	"html/template"
 	"strings"
 	"testing"
 
@@ -71,5 +72,38 @@ func TestProxyGroupsTemplateKeepsActions(t *testing.T) {
 	}
 	if !strings.Contains(html, `id="groups-count"`) || !strings.Contains(html, "hx-swap-oob") {
 		t.Fatal("group partial lost the out-of-band count")
+	}
+}
+
+func TestInitialListTemplatesRender(t *testing.T) {
+	s := &AdminServer{}
+	s.parseTemplates()
+	cases := []struct {
+		page string
+		tmpl *template.Template
+		want string
+	}{
+		{"rules", s.pages.rules, `id="rules-tbody"`},
+		{"proxies", s.pages.proxies, `id="proxy-table"`},
+		{"subscriptions", s.pages.subscriptions, `id="sub-section"`},
+	}
+	for _, tc := range cases {
+		var buf bytes.Buffer
+		data := map[string]interface{}{
+			"Title":          tc.page,
+			"Rules":          []interface{}{},
+			"Proxies":        []interface{}{},
+			"ProxySummaries": []interface{}{},
+			"Groups":         []interface{}{},
+			"GroupStats":     map[string]map[string]interface{}{},
+			"Subscriptions":  []interface{}{},
+			"SubData":        map[string]map[string]interface{}{},
+		}
+		if err := tc.tmpl.ExecuteTemplate(&buf, "content", data); err != nil {
+			t.Fatalf("render initial %s: %v", tc.page, err)
+		}
+		if !strings.Contains(buf.String(), tc.want) {
+			t.Fatalf("initial %s lost %s", tc.page, tc.want)
+		}
 	}
 }

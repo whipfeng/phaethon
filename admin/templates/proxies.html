@@ -6,7 +6,7 @@
         <div class="card-header" style="cursor:pointer;" onclick="toggleSubscriptions()">
             <h3 style="display:flex;align-items:center;gap:0.5rem;">
                 <span id="subscriptions-toggle-icon" style="transition:transform 0.2s;">▶</span>
-                <span data-i18n="sub.title">Subscriptions</span> ({{len .Subscriptions}})
+                <span data-i18n="sub.title">Subscriptions</span> <span id="sub-summary-count">({{len .Subscriptions}})</span>
             </h3>
             <div style="display:flex;gap:0.5rem;align-items:center;" onclick="event.stopPropagation();">
                 <button onclick="showAddSub()" class="btn btn-primary btn-sm" data-i18n="sub.add">+ Add</button>
@@ -2217,5 +2217,6 @@ function toggleGroupsSection() {
         <p class="text-muted" data-i18n="proxy.noGroups">No groups defined.</p>
         {{end}}{{end}}
 
+{{define "subscription-summary-response"}}{{template "subscription-summary-rows" .}}<span id="sub-summary-count" hx-swap-oob="innerHTML">({{len .Subscriptions}})</span>{{end}}
 {{define "proxy-rows-response"}}{{template "proxy-rows" .}}<span id="proxies-count" hx-swap-oob="innerHTML">({{len .Proxies}})</span>{{end}}
 {{define "proxy-groups-response"}}{{template "proxy-groups-section" .}}<span id="groups-count" hx-swap-oob="innerHTML">({{len .Groups}})</span>{{end}}

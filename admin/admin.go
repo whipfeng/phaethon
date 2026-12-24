@@ -2003,7 +2003,7 @@ func (s *AdminServer) handleSubscriptionSummaryRowsPartial(w http.ResponseWriter
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	if err := s.pages.proxies.ExecuteTemplate(w, "subscription-summary-rows", s.subscriptionsPageData()); err != nil {
+	if err := s.pages.proxies.ExecuteTemplate(w, "subscription-summary-response", s.subscriptionsPageData()); err != nil {
 		http.Error(w, "render subscription summary fail: "+err.Error(), http.StatusInternalServerError)
 	}
 }

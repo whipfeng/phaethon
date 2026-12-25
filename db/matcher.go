@@ -157,6 +157,7 @@ func BuildRuleMatcher() (*RuleMatcher, error) {
 			}
 			if nodes != nil {
 				sub.ApplyOverridesTo(nodes)
+				attachSubscriptionResolver(sub, nodes)
 				sub.SubMu.Lock()
 				sub.SubProxies = nodes
 				sub.SubMu.Unlock()
@@ -949,6 +950,7 @@ func onConfigChange(event ChangeEvent) {
 			nodes, err := GetSubscriptionNodes(key)
 			if err == nil && nodes != nil {
 				sub.ApplyOverridesTo(nodes)
+				attachSubscriptionResolver(sub, nodes)
 				sub.SubMu.Lock()
 				sub.SubProxies = nodes
 				sub.SubMu.Unlock()
@@ -964,6 +966,7 @@ func onConfigChange(event ChangeEvent) {
 			nodes, err := GetSubscriptionNodes(key)
 			if err == nil && nodes != nil {
 				sub.ApplyOverridesTo(nodes)
+				attachSubscriptionResolver(sub, nodes)
 				sub.SubMu.Lock()
 				sub.SubProxies = nodes
 				sub.SubMu.Unlock()
@@ -1045,4 +1048,13 @@ func ResolveMatch(req *config.AddrRequest, mappingName string) (
 	}
 
 	return m.ResolveMatch(req, mappingName)
+}
+
+// attachSubscriptionResolver builds (when needed) and applies the
+// subscription-scoped proxy-server resolver to a node pool. Matcher rebuilds
+// pools straight from the DB, bypassing config.SetNodes, so without this every
+// dial would fall back to OS DNS.
+func attachSubscriptionResolver(sub *config.Subscription, nodes map[string]*config.Proxy) {
+	config.EnsureSubscriptionResolver(sub)
+	config.AttachResolverToNodes(nodes, sub.Resolver)
 }

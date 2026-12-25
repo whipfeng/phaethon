@@ -424,6 +424,7 @@ type Subscription struct {
 // subscription name so health checks can distinguish subscription nodes from
 // manual proxies.
 func (s *Subscription) SetNodes(nodes []*Proxy) {
+	EnsureSubscriptionResolver(s)
 	s.SubMu.Lock()
 	defer s.SubMu.Unlock()
 	s.SubProxies = make(map[string]*Proxy)

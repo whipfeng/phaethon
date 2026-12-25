@@ -918,6 +918,13 @@ func main() {
 		return
 	}
 
+	// The matcher rebuilds subscription pools from the DB (bypassing
+	// config.SetNodes), so the resolver factory must be wired before any
+	// subscription is materialized.
+	config.SetSubscriptionResolverFactory(func(d *config.ClashDNS) config.ProxyResolver {
+		return dialer.NewProxyResolver(d.ProxyServerNameservers(), d.DefaultNameserver)
+	})
+
 	// Adaptive cwnd BDP gain: the gVisor fork defaults to the conservative 4x
 	// (lossy / reordering carriers regress at 16x). Nodes whose mesh carrier is
 	// clean and low-reorder (e.g. the direct UDP leg) opt in explicitly.

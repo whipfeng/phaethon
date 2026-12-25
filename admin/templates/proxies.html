@@ -1549,19 +1549,31 @@ function renderGroupMembers(name) {
     const L = (k, f) => (typeof i18n !== 'undefined' && i18n.t(k)) ? i18n.t(k) : f;
     tbody.innerHTML = '';
     const frag = document.createDocumentFragment();
+    if (!isSelect) {
+        const hint = document.createElement('tr');
+        hint.className = 'group-hint-row';
+        hint.innerHTML = `<td colspan="9">${escapeHtml(L('proxy.autoGroupHint', 'This group picks members automatically by health. Switch its type to select to pin a member.'))}</td>`;
+        frag.appendChild(hint);
+    }
     members.forEach(m => {
         const status = formatMemberStatus(m);
         const tr = document.createElement('tr');
         if (m.active) tr.classList.add('row-active');
-        if (isSelect && !m.isGroup) {
+        if (isSelect) {
             tr.style.cursor = 'pointer';
-            tr.title = 'Click to set as active member';
+            tr.title = L('proxy.tapToActivate', 'Tap to use this member');
             tr.addEventListener('click', (e) => {
                 if (e.target.closest('a, button, input')) return;
                 setActiveMember(name, m);
             });
         }
         const latTitle = memberLatencyTitle(m);
+        const useBtn = isSelect && !m.active
+            ? `<button type="button" class="btn btn-sm btn-primary" data-member-use="${escapeHtml(m.name)}">${typeof i18n !== 'undefined' ? i18n.t('proxy.btnUse') : 'Use'}</button>`
+            : '';
+        const testBtn = !m.isGroup
+            ? `<button type="button" class="btn btn-sm btn-outline" data-member-test="${escapeHtml(m.name)}">${typeof i18n !== 'undefined' ? i18n.t('proxy.btnTest') : 'Test'}</button>`
+            : '';
         tr.innerHTML = `
             <td data-label="${escapeHtml(L('proxy.activeMember', 'Active'))}">${m.active ? '<span class="status-dot status-active" title="active">●</span>' : ''}</td>
             <td data-label="${escapeHtml(L('nodeViewer.name', 'Name'))}"><strong>${escapeHtml(m.name)}</strong></td>
@@ -1571,13 +1583,20 @@ function renderGroupMembers(name) {
             <td data-label="${escapeHtml(L('nodeViewer.port', 'Port'))}">${m.port || '-'}</td>
             <td data-label="${escapeHtml(L('nodeViewer.status', 'Status'))}">${status.html}</td>
             <td data-label="${escapeHtml(L('nodeViewer.latency', 'Latency'))}"><span title="${escapeHtml(latTitle)}">${formatMemberLatency(m.latencyMs)}</span></td>
-            <td data-label="${escapeHtml(L('nodeViewer.actions', 'Actions'))}"><button type="button" class="btn btn-sm btn-outline" data-member-test="${escapeHtml(m.name)}">${typeof i18n !== 'undefined' ? i18n.t('proxy.btnTest') : 'Test'}</button></td>
+            <td data-label="${escapeHtml(L('nodeViewer.actions', 'Actions'))}"><div class="row-actions">${useBtn}${testBtn}</div></td>
         `;
-        const testBtn = tr.querySelector('[data-member-test]');
-        if (testBtn) {
-            testBtn.addEventListener('click', (e) => {
+        const testBtnEl = tr.querySelector('[data-member-test]');
+        if (testBtnEl) {
+            testBtnEl.addEventListener('click', (e) => {
                 e.stopPropagation();
-                testGroupMember(name, m, testBtn);
+                testGroupMember(name, m, testBtnEl);
+            });
+        }
+        const useBtnEl = tr.querySelector('[data-member-use]');
+        if (useBtnEl) {
+            useBtnEl.addEventListener('click', (e) => {
+                e.stopPropagation();
+                setActiveMember(name, m);
             });
         }
         frag.appendChild(tr);

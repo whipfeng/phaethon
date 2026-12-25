@@ -4165,6 +4165,14 @@ func (s *AdminServer) apiGroupActiveMember(w http.ResponseWriter, r *http.Reques
 		httpError(w, "group not found", http.StatusNotFound)
 		return
 	}
+	// The DB copy is detached: without resolver callbacks it cannot enumerate
+	// manual proxies or nested groups, so every membership check would fail.
+	// Prefer the matcher's runtime group, which has the resolvers wired.
+	if matcher, merr := db.GetMatcher(); merr == nil && matcher != nil {
+		if rg := matcher.GetGroup(groupName); rg != nil {
+			runtimeGroup = rg
+		}
+	}
 	if runtimeGroup.Type != config.GroupSelect {
 		httpError(w, "only select groups support active member", http.StatusBadRequest)
 		return

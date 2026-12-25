@@ -1200,7 +1200,7 @@ details summary { color: var(--accent); font-size: 0.88rem; user-select: none; }
     .mesh-route-table td { padding: 0.4rem 0.5rem; }
     .mesh-peer-table th:last-child,
     .mesh-peer-table td:last-child { display: none; }
-    .modal-content { margin: 1rem; max-height: calc(100vh - 2rem); }
+    .modal-content { margin: 0.5rem; max-height: calc(100vh - 1rem); width: auto; padding: 1rem; }
 
     /* Hide sidebar, show bottom nav */
     .sidebar {
@@ -3082,6 +3082,19 @@ td[data-label="P2P"] .p2p-cfg-line {
     opacity: 0.55;
 }
 
+.row-actions {
+    display: flex;
+    gap: 0.35rem;
+    flex-wrap: wrap;
+}
+
+.group-hint-row td {
+    color: var(--text-secondary);
+    background: rgba(88, 166, 255, 0.06);
+    font-size: 0.85rem;
+    text-align: left;
+}
+
 /* Group member table: on phones the generic .data-table card layout takes
    over, so the desktop min-width must not force page-level horizontal scroll. */
 @media (max-width: 767px) {
@@ -3090,5 +3103,52 @@ td[data-label="P2P"] .p2p-cfg-line {
     }
     .group-detail-panel .detail-table-wrap {
         overflow-x: visible;
+    }
+    .row-actions {
+        justify-content: flex-end;
+    }
+
+    /* Group editor on phones: let the form scroll inside the viewport, stack
+       the two-pane member picker and keep the save bar reachable. */
+    #group-form {
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+        overscroll-behavior: contain;
+    }
+    .manual-picker-layout {
+        flex-direction: column;
+        min-height: 0;
+        max-height: none;
+        gap: 0.5rem;
+    }
+    .manual-picker-layout .picker-pane {
+        max-height: none;
+    }
+    .manual-picker-layout .picker-list {
+        flex: 0 1 auto;
+        max-height: 30vh;
+    }
+    .manual-picker-layout .picker-pane h4 {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        background: var(--bg-secondary);
+        padding-bottom: 0.25rem;
+    }
+    .segmented-control {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+    }
+    .segmented-control .mode-btn {
+        min-width: 0;
+    }
+    #group-form .form-actions {
+        position: sticky;
+        bottom: 0;
+        z-index: 2;
+        margin-top: 1rem;
+        padding: 0.75rem 0 calc(0.75rem + env(safe-area-inset-bottom, 0px));
+        background: var(--bg-secondary);
+        border-top: 1px solid var(--border-color);
     }
 }

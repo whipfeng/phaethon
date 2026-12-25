@@ -21,6 +21,7 @@
 ## 修复
 
 - `config`：新增 `ClashDNS` 与 `ParseSubscriptionWithDNS`，保留 `ParseSubscription` 兼容；`Subscription.DNS` 随订阅持久化，重启和 DB 回退都能恢复。
+- **作用域按订阅隔离**：每个订阅持有自己的解析器，只有该订阅的节点使用它；不提供 `dns` 段的订阅（及其它节点）继续走系统解析。这样 A 订阅商的私有 DoH 无法解析/劫持 B 订阅商的节点域名。
 - `dialer/proxy_resolver.go`：
   - 支持 DoH（RFC 8484 GET，`?dns=base64url`）与普通 DNS（UDP:53）端点，按订阅顺序尝试；
   - DoH 端点主机名用 `default-nameserver` 引导解析，避免自依赖；

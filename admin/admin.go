@@ -875,15 +875,19 @@ func (s *AdminServer) Start() error {
 		ReadTimeout:  300 * time.Second,
 		WriteTimeout: 300 * time.Second,
 		IdleTimeout:  60 * time.Second,
+		// Release half-open peers early: a stalled client must not pin a read
+		// slot (and the page load) for the full 300s request budget.
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	// Same chain for the in-process (mesh direct) path, wrapped with a marker so
 	// authMiddleware cannot be bypassed even when AuthEnabled is false.
 	s.builtinServer = &http.Server{
-		Handler:      builtinDirectHandler{next: s.server.Handler},
-		ReadTimeout:  s.server.ReadTimeout,
-		WriteTimeout: s.server.WriteTimeout,
-		IdleTimeout:  s.server.IdleTimeout,
+		Handler:           builtinDirectHandler{next: s.server.Handler},
+		ReadTimeout:       s.server.ReadTimeout,
+		WriteTimeout:      s.server.WriteTimeout,
+		IdleTimeout:       s.server.IdleTimeout,
+		ReadHeaderTimeout: s.server.ReadHeaderTimeout,
 	}
 
 	util.Logger.Printf("[INFO] [admin] Start() reached TLS setup check")

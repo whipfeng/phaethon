@@ -903,6 +903,9 @@
             // ===== Common =====
             'common.confirm': '确认',
             'common.cancel': '取消',
+            'common.requestTimeout': '请求超时，请重试',
+            'common.networkError': '网络错误，请重试',
+            'common.requestFailed': '请求失败',
             'common.cancelled': '已取消，未保存',
             'common.save': '保存',
             'common.delete': '删除',
@@ -1878,6 +1881,9 @@
             // ===== Common (additional) =====
             'common.confirm': 'Confirm',
             'common.cancel': 'Cancel',
+            'common.requestTimeout': 'Request timed out, please retry',
+            'common.networkError': 'Network error, please retry',
+            'common.requestFailed': 'Request failed',
             'common.cancelled': 'Cancelled, not saved',
             'common.save': 'Save',
             'common.delete': 'Delete',

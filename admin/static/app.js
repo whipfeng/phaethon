@@ -114,6 +114,27 @@ document.addEventListener('DOMContentLoaded', () => {
     document.body.addEventListener('htmx:before-request', showLoadingIndicator);
     document.body.addEventListener('htmx:after-request', hideLoadingIndicator);
 
+    // A stalled proxy path can leave an htmx request pending forever, which
+    // looks like the console freezing ("Loading..." never ends). Bound every
+    // navigation/partial with a timeout and make the failure visible.
+    if (window.htmx && htmx.config) {
+        htmx.config.timeout = 20000;
+    }
+    function htmxFailure(msg) {
+        hideLoadingIndicator();
+        if (typeof showToast === 'function') showToast(msg, 'error');
+    }
+    document.body.addEventListener('htmx:timeout', function() {
+        htmxFailure((typeof i18n !== 'undefined' ? i18n.t('common.requestTimeout') : '') || 'Request timed out, please retry.');
+    });
+    document.body.addEventListener('htmx:sendError', function() {
+        htmxFailure((typeof i18n !== 'undefined' ? i18n.t('common.networkError') : '') || 'Network error, please retry.');
+    });
+    document.body.addEventListener('htmx:responseError', function(event) {
+        const st = event && event.detail && event.detail.xhr ? event.detail.xhr.status : 0;
+        htmxFailure('HTTP ' + st + ' — ' + ((typeof i18n !== 'undefined' ? i18n.t('common.requestFailed') : '') || 'request failed'));
+    });
+
     VersionNotificationService.start();
     registerDefaultVersionHandlers();
     _adoptSSRPageVersions();
@@ -3698,9 +3719,21 @@ function connLogUpdateChip() {
     chipEl.textContent = parts.join('  |  ') + '  ✕';
 }
 
+function updateConnLogStatus(state) {
+    const s = document.getElementById('log-status');
+    if (!s) return;
+    const now = new Date().toLocaleTimeString();
+    let text = 'lines: ' + connLogLines.length + ' · ' + now;
+    if (state) text += ' · ' + state;
+    s.textContent = text;
+    s.style.color = state === 'timeout' || state === 'error' ? 'var(--danger)' : 'var(--text-muted)';
+}
+
 async function fetchConnections(incremental) {
     const el = document.getElementById('conn-logs');
-    if (!el) return;
+    if (!el) return false;
+    const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 15000) : null;
     try {
         let url = './api/connections';
         const params = [];
@@ -3712,7 +3745,7 @@ async function fetchConnections(incremental) {
             params.push('fwdKey=' + encodeURIComponent(connLogPreset.value));
         }
         if (params.length) url += '?' + params.join('&');
-        const res = await fetch(url);
+        const res = await fetch(url, ctrl ? {signal: ctrl.signal} : undefined);
         if (!res.ok) throw new Error('status ' + res.status);
         const data = await res.json();
         if (data.boot !== connLogBoot) {
@@ -3743,8 +3776,15 @@ async function fetchConnections(incremental) {
         if (!autoScrollCheckbox || autoScrollCheckbox.checked) {
             el.scrollTop = el.scrollHeight;
         }
+        updateConnLogStatus('ok');
+        return true;
     } catch (err) {
-        if (!incremental) el.textContent = 'Failed to load: ' + err.message;
+        const aborted = err && err.name === 'AbortError';
+        if (!incremental) el.textContent = aborted ? 'Timed out loading logs (retrying…)' : ('Failed to load: ' + err.message);
+        updateConnLogStatus(aborted ? 'timeout' : 'error');
+        return false;
+    } finally {
+        if (timer) clearTimeout(timer);
     }
 }
 

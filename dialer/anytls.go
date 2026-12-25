@@ -45,33 +45,15 @@ func (d *AnyTLSDialer) DialContext(ctx context.Context, dstAddr string, dstPort 
 			return nil, fmt.Errorf("anytls: connect to server %s:%d fail: %w", d.Proxy.Server, d.Proxy.Port, err)
 		}
 		defer cleanup()
+		protos := anytlsALPN(d.Proxy.ALPN)
 		if fp := d.Proxy.Fingerprint; fp != "" {
-			if id := fingerprintToUTLS(fp); id != nil {
-				if spec, serr := utls.UTLSIdToSpec(*id); serr == nil && len(d.Proxy.ALPN) > 0 {
-					for i := range spec.Extensions {
-						if alpn, ok := spec.Extensions[i].(*utls.ALPNExtension); ok {
-							alpn.AlpnProtocols = d.Proxy.ALPN
-						}
-					}
-					uConn := utls.UClient(raw, &utls.Config{
-						ServerName:         sni,
-						InsecureSkipVerify: d.Proxy.SkipCertVerify,
-						NextProtos:         d.Proxy.ALPN,
-					}, utls.HelloCustom)
-					if err := uConn.ApplyPreset(&spec); err == nil {
-						if err := uConn.Handshake(); err != nil {
-							raw.Close()
-							return nil, fmt.Errorf("anytls: uTLS handshake fail: %w", err)
-						}
-						util.SetTCPNoDelay(uConn)
-						return uConn, nil
-					}
-				}
-			}
+			// Use the preset directly: rebuilding it via UTLSIdToSpec/ApplyPreset
+			// reorders extensions and changes JA3/JA4, which anti-censorship
+			// frontends reject even though the key share and SNI are correct.
 			uConn := utls.UClient(raw, &utls.Config{
 				ServerName:         sni,
 				InsecureSkipVerify: d.Proxy.SkipCertVerify,
-				NextProtos:         d.Proxy.ALPN,
+				NextProtos:         protos,
 			}, *fingerprintToUTLS(fp))
 			if err := uConn.Handshake(); err != nil {
 				raw.Close()
@@ -83,7 +65,7 @@ func (d *AnyTLSDialer) DialContext(ctx context.Context, dstAddr string, dstPort 
 		tlsConn := cryptotls.Client(raw, &cryptotls.Config{
 			ServerName:         sni,
 			InsecureSkipVerify: d.Proxy.SkipCertVerify,
-			NextProtos:         d.Proxy.ALPN,
+			NextProtos:         protos,
 		})
 		if err := tlsConn.HandshakeContext(dctx); err != nil {
 			raw.Close()
@@ -115,6 +97,30 @@ func (d *AnyTLSDialer) DialContext(ctx context.Context, dstAddr string, dstPort 
 	}
 	util.LogModuleDebug("anytls", "Connecting %s via %s:%d", dstAddr, d.Proxy.Server, d.Proxy.Port)
 	return stream, nil
+}
+
+// anytlsALPN mirrors Chrome's default offer. The subscription usually only
+// lists h2, but real Chrome (and Clash) also include http/1.1; servers behind a
+// JA3/JA4 allowlist can reject a hello that offers h2 alone.
+func anytlsALPN(given []string) []string {
+	out := make([]string, 0, len(given)+1)
+	hasHTTP1 := false
+	for _, p := range given {
+		if p == "" {
+			continue
+		}
+		out = append(out, p)
+		if p == "http/1.1" {
+			hasHTTP1 = true
+		}
+	}
+	if len(out) == 0 {
+		return []string{"h2", "http/1.1"}
+	}
+	if !hasHTTP1 {
+		out = append(out, "http/1.1")
+	}
+	return out
 }
 
 // writeAnyTLSAuth sends the AnyTLS session preamble expected by the server:

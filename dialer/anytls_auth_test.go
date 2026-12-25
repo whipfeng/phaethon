@@ -56,3 +56,15 @@ func readFull(c net.Conn, b []byte) (int, error) {
 	}
 	return total, nil
 }
+
+func TestAnyTLSALPN(t *testing.T) {
+	if got := anytlsALPN(nil); len(got) != 2 || got[0] != "h2" || got[1] != "http/1.1" {
+		t.Fatalf("default ALPN = %v", got)
+	}
+	if got := anytlsALPN([]string{"h2"}); len(got) != 2 || got[1] != "http/1.1" {
+		t.Fatalf("h2-only should gain http/1.1, got %v", got)
+	}
+	if got := anytlsALPN([]string{"h2", "http/1.1"}); len(got) != 2 {
+		t.Fatalf("explicit ALPN duplicated: %v", got)
+	}
+}

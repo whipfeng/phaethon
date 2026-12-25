@@ -134,11 +134,33 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Tear down SSE on full page unload (browser close/refresh).
     // HTMX navigation does NOT cause full page loads, so no teardown on nav clicks.
+    // Phones fire pagehide when the app goes to the background and restore the
+    // same document afterwards, so only real unloads may stop the stream;
+    // visibilitychange restarts it if the connection was dropped.
     function teardown() {
         VersionNotificationService.stop();
     }
     window.addEventListener('beforeunload', teardown);
-    window.addEventListener('pagehide', teardown);
+    window.addEventListener('pagehide', function(event) {
+        if (!event.persisted) teardown();
+    });
+    document.addEventListener('visibilitychange', function() {
+        if (document.visibilityState !== 'visible') return;
+        if (VersionNotificationService.isPolling()) return;
+        // Restart a stream that died while backgrounded (iOS/Android drop
+        // sockets and the pagehide/pageshow pair keeps the document alive).
+        startSSEUpdates();
+        if (document.getElementById('conn-logs') && typeof fetchConnections === 'function') {
+            fetchConnections(true);
+        }
+    });
+    window.addEventListener('pageshow', function(event) {
+        if (!event.persisted) return;
+        startSSEUpdates();
+        if (document.getElementById('conn-logs') && typeof fetchConnections === 'function') {
+            fetchConnections(false);
+        }
+    });
 
     // HTMX SPA: after content swap, re-execute inline scripts, apply i18n, update nav
     document.body.addEventListener('htmx:afterSettle', function(event) {
@@ -191,6 +213,19 @@ document.addEventListener('DOMContentLoaded', () => {
             delete ssrPageVersions[t];
             delete pendingPageRefresh[t];
         });
+    });
+
+    // htmx restores a cached snapshot on history navigation (e.g. the phone
+    // back gesture) without re-running the fragment's inline script, which
+    // left the logs page stuck on "Loading...". Re-hydrate live pages here.
+    document.body.addEventListener('htmx:historyRestore', function() {
+        if (document.getElementById('conn-logs')) {
+            connLogLastSeq = 0;
+            if (typeof fetchConnections === 'function') fetchConnections(false);
+            if (typeof fetchActiveConns === 'function') fetchActiveConns(false);
+            if (typeof fetchStats === 'function') fetchStats();
+        }
+        if (typeof _adoptSSRPageVersions === 'function') _adoptSSRPageVersions();
     });
 
     // Close any modal when clicking its overlay background. Delegated on

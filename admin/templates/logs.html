@@ -1,6 +1,6 @@
 {{template "layout" .}}
 {{define "content"}}
-<div class="page-content" style="display:flex; flex-direction:column; flex:1; min-height:0;">
+<div class="page-content" hx-history="false" style="display:flex; flex-direction:column; flex:1; min-height:0;">
     <div class="card" style="flex:1; display:flex; flex-direction:column; margin-bottom:0; min-height:0;">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1rem; flex-shrink:0; gap:1rem; flex-wrap:wrap;">
             <h3 style="margin:0;" data-i18n="logs.title">📋 Logs</h3>
@@ -40,7 +40,14 @@
         }
     } catch (e) { /* ignore malformed preset */ }
 
-    fetchConnections();
+    fetchConnections().then(function() {
+        var el = document.getElementById('conn-logs');
+        // Mobile links occasionally drop the first request; retry once instead
+        // of leaving the panel on "Loading..." forever.
+        if (el && (!el.textContent || el.textContent === 'Loading...')) {
+            setTimeout(function() { fetchConnections(false); }, 1200);
+        }
+    });
 
     // Log filter — rendering lives in app.js (connLogLines model + setConnLogFilter)
     const filterInput = document.getElementById('log-filter');
@@ -75,7 +82,9 @@
     }
     if (typeof connLogUpdateChip === 'function') connLogUpdateChip();
 
-    if (typeof startSSE === 'function') {
+    if (typeof startSSEUpdates === 'function') {
+        startSSEUpdates();
+    } else if (typeof startSSE === 'function') {
         startSSE();
     }
 })();

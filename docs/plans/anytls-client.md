@@ -28,3 +28,31 @@ TCP → TLS（普通 crypto/tls 或 uTLS 指纹）
   `www.qq.com:80` 返回 HTTP 响应；`fp=chrome` 的 uTLS 路径同样通过。
 - 现网 LittleLong 节点在本机网络下用 openssl 直连真实 IP + 正确 SNI 仍为
   `read 0 bytes`（TLS 阶段即被关闭），属于服务端/链路问题，与客户端实现无关。
+
+## llw 复验（2026-12-25）
+
+背景：llw 节点（Windows，v0.8.7-182）所在网络中的 Clash 可以正常使用该订阅，
+而 phaethon 在同一台机器、同一出口上失败。
+
+复验结果（均通过 llw admin 深检，目标同一节点/同一 IP）：
+
+| 变体 | 结果 |
+|---|---|
+| 订阅导入 + 深检 | `TLS handshake fail: forcibly closed` |
+| 纯 crypto/tls（无指纹） | 同上 |
+| 纯 TLS + ALPN h2 | 同上 |
+| uTLS chrome | 同上 |
+| uTLS chrome + ALPN h2 | 同上 |
+| SNI 改为服务器域名 / 空 SNI | 同上 |
+
+订阅拉取本身在 llw 成功（38 节点，多个 UA 结果一致），说明不是订阅 token/网络问题。
+TLS ClientHello 被服务端直接 RST，说明**服务端按 ClientHello 或会话策略放行**，
+与“Clash 可用的差异”只剩三类可能，需要 Clash 侧证据区分：
+
+1. Clash 实际使用的不是这份 anytls 节点（例如另一个 profile/中转）；
+2. 服务端限制会话/来源，Clash 已占用唯一会话，其他客户端新建连接被拒；
+3. Clash（Mihomo）的 uTLS 指纹/额外安全层（ShadowTLS/Restls/JLS/ECH）与订阅
+   YAML 中本客户端可见的字段不同。
+
+下一步：拿到 Clash 版本、实际选中节点、以及临时退出 Clash 后的复测结果。
+

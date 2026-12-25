@@ -3333,15 +3333,42 @@ func startSubscriptionRefresh(subscriptions []*config.Subscription) chan struct{
 	go func() {
 		// Initial refresh from network now that listeners are up. This replaces
 		// any stale cached nodes loaded during startup without blocking it.
+		// A startup fetch can lose the race against the data plane coming up
+		// (rules/TUN/proxy groups). The DB fallback keeps stale nodes, but it
+		// has no `dns:` section, so retry failed subscriptions quickly instead
+		// of leaving proxy-server resolution on OS DNS until the next interval.
 		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var failed []*config.Subscription
 		for _, sub := range allSubs {
 			wg.Add(1)
 			go func(sub *config.Subscription) {
 				defer wg.Done()
-				refreshSubscription(sub)
+				if err := refreshSubscription(sub); err != nil {
+					mu.Lock()
+					failed = append(failed, sub)
+					mu.Unlock()
+				}
 			}(sub)
 		}
 		wg.Wait()
+		for attempt := 1; attempt <= 5 && len(failed) > 0; attempt++ {
+			select {
+			case <-stop:
+				return
+			case <-time.After(30 * time.Second):
+			}
+			remaining := failed[:0]
+			for _, sub := range failed {
+				if err := refreshSubscription(sub); err != nil {
+					remaining = append(remaining, sub)
+				}
+			}
+			failed = remaining
+		}
+		if len(failed) > 0 {
+			util.LogModuleWarn("system", "%d subscription(s) still failing after startup retries", len(failed))
+		}
 
 		if len(refreshSubs) == 0 {
 			return

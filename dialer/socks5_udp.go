@@ -1,6 +1,7 @@
 package dialer
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -251,8 +252,7 @@ func Socks5UDPAssociate(proxy *config.Proxy) (*Socks5UDPConn, error) {
 	// 2. Connect to current SOCKS5 server through the proxy chain (TCP CONNECT tunnel).
 	// If proxy.Next != nil, nextDialer.Dial creates a CONNECT tunnel through the
 	// next-hop proxy to reach the current SOCKS5 server.
-	nextDialer := NewDialer(proxy.Next)
-	ctrlConn, err := nextDialer.Dial(proxy.Server, proxy.Port)
+	ctrlConn, err := dialProxyHop(context.Background(), proxy.Next, proxy.Server, proxy.Port)
 	if err != nil {
 		if nextConn != nil {
 			nextConn.Close()
@@ -366,9 +366,8 @@ func Socks5UDPAssociate(proxy *config.Proxy) (*Socks5UDPConn, error) {
 		// that cannot be resolved.
 		ip := net.ParseIP(proxy.Server)
 		if ip == nil {
-			addrs, err := net.LookupIP(proxy.Server)
-			if err == nil && len(addrs) > 0 {
-				ip = addrs[0]
+			if ips, err := ResolveProxyServer(context.Background(), proxy.Server); err == nil {
+				ip = firstIP(ips)
 			}
 		}
 		if ip == nil || ip.IsUnspecified() {

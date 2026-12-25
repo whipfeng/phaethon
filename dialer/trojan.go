@@ -109,9 +109,7 @@ func (d *TrojanDialer) DialReverse(dstAddr string) (net.Conn, error) {
 
 // DialPacket establishes a UDP tunnel through the Trojan proxy.
 func (d *TrojanDialer) DialPacket() (net.PacketConn, error) {
-	// Connect to the next hop
-	nextDialer := NewDialer(d.Proxy.Next)
-	conn, err := nextDialer.Dial(d.Proxy.Server, d.Proxy.Port)
+	conn, err := dialProxyHop(context.Background(), d.Proxy.Next, d.Proxy.Server, d.Proxy.Port)
 	if err != nil {
 		return nil, fmt.Errorf("trojan-udp: connect to server %s:%d fail: %w", d.Proxy.Server, d.Proxy.Port, err)
 	}

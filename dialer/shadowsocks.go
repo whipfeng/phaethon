@@ -37,8 +37,7 @@ func (d *ShadowsocksDialer) dial(ctx context.Context, dstAddr string, dstPort in
 		return nil, fmt.Errorf("ss: create cipher fail: %w", err)
 	}
 
-	addr := net.JoinHostPort(d.Proxy.Server, strconv.Itoa(d.Proxy.Port))
-	conn, err := DialRouteAwareContext(ctx, "tcp", addr)
+	conn, err := dialProxyServerContext(ctx, d.Proxy.Server, d.Proxy.Port)
 	if err != nil {
 		return nil, fmt.Errorf("ss: connect to server fail: %w", err)
 	}
@@ -243,7 +242,7 @@ func resolveSSServerIP(host string) (net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return ip, nil
 	}
-	ips, err := ResolveRouteAware(host)
+	ips, err := ResolveProxyServer(context.Background(), host)
 	if err != nil {
 		return nil, err
 	}

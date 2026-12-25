@@ -574,6 +574,8 @@ func run(prev *activeResources) (*activeResources, error) {
 		util.LogModuleWarn("system", "load subscriptions fail: %v", err)
 		subscriptions = nil
 	}
+	// Restore the provider nameservers before any proxy dial can happen.
+	applySubscriptionResolvers(subscriptions)
 
 	// Start health check for best groups
 	res.healthStop = startHealthChecks()
@@ -687,6 +689,9 @@ func loadSubscriptionCaches() {
 		}
 		// Load from database instead of file cache
 		proxiesMap, err := db.GetSubscriptionNodes(sub.Name)
+		if sub.DNS != nil {
+			applySubscriptionResolvers([]*config.Subscription{sub})
+		}
 		if err != nil {
 			util.LogModuleInfo("system", "subscription %s db load failed: %v", sub.Name, err)
 			continue
@@ -3359,6 +3364,19 @@ func startSubscriptionRefresh(subscriptions []*config.Subscription) chan struct{
 	return stop
 }
 
+// applySubscriptionResolvers installs the proxy-server nameservers declared by
+// persisted subscriptions so node domains resolve correctly from the first dial.
+func applySubscriptionResolvers(subs []*config.Subscription) {
+	for _, s := range subs {
+		if s == nil || s.DNS == nil {
+			continue
+		}
+		if ns := s.DNS.ProxyServerNameservers(); len(ns) > 0 {
+			dialer.ConfigureProxyResolver(ns, s.DNS.DefaultNameserver)
+		}
+	}
+}
+
 func refreshSubscription(sub *config.Subscription) error {
 	// Pick up consumer-side overrides edited since startup so the runtime pool
 	// keeps honoring them.
@@ -3403,10 +3421,20 @@ func refreshSubscription(sub *config.Subscription) error {
 		fromDB = true
 		util.LogModuleInfo("system", "subscription %s refresh: using %d nodes from database", sub.Name, len(proxies))
 	} else {
-		p, parseErr := config.ParseSubscription(content)
+		p, clashDNS, parseErr := config.ParseSubscriptionWithDNS(content)
 		if parseErr != nil {
 			util.LogModuleInfo("system", "subscription %s parse failed: %v", sub.Name, parseErr)
 			return fmt.Errorf("parse subscription fail: %w", parseErr)
+		}
+		if ns := clashDNS.ProxyServerNameservers(); len(ns) > 0 {
+			// Provider node domains are frequently sinkholed for public resolvers;
+			// honor the subscription's proxy-server nameservers (DoH/plain) so the
+			// real addresses are used. Bootstrap servers resolve the DoH hosts.
+			dialer.ConfigureProxyResolver(ns, clashDNS.DefaultNameserver)
+			sub.DNS = clashDNS
+			if perr := db.PutSubscription(sub); perr != nil {
+				util.LogModuleWarn("system", "persist subscription dns %s failed: %v", sub.Name, perr)
+			}
 		}
 		proxies = p
 	}

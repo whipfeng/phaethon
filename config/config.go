@@ -397,6 +397,10 @@ type Subscription struct {
 	// nil = follow the subscription; non-nil = force locally.
 	Overrides map[string]LinkOverride `yaml:"node-overrides,omitempty" json:"node-overrides,omitempty"`
 
+	// DNS caches the provider's `dns:` section so proxy-server hostnames keep
+	// resolving through its nameservers across restarts and DB fallbacks.
+	DNS *ClashDNS `yaml:"dns,omitempty" json:"dns,omitempty"`
+
 	// SubProxies is the parsed node pool. It is runtime-only and not persisted.
 	SubProxies map[string]*Proxy `yaml:"-" json:"-"`
 	SubMu      sync.RWMutex      `yaml:"-" json:"-"`

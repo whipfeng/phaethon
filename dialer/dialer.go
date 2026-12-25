@@ -192,12 +192,23 @@ func dialWithContext(ctx context.Context, d Dialer, dstAddr string, dstPort int)
 // cleanup that clears the ctx-derived deadline once the protocol handshake on
 // the returned conn has finished (success or failure). Callers must invoke it.
 func dialHandshakeConn(ctx context.Context, next *config.Proxy, addr string, port int) (net.Conn, func(), error) {
-	conn, err := dialWithContext(ctx, NewDialer(next), addr, port)
+	conn, err := dialProxyHop(ctx, next, addr, port)
 	if err != nil {
 		return nil, func() {}, err
 	}
 	conn, cleanup := withCtxDeadline(ctx, conn)
 	return conn, cleanup, nil
+}
+
+// dialProxyHop dials the next hop toward a proxy server. When the next hop is
+// direct, the server hostname is resolved through the subscription's
+// proxy-server nameservers: public DNS may answer with a sinkholed address.
+func dialProxyHop(ctx context.Context, next *config.Proxy, addr string, port int) (net.Conn, error) {
+	if (next == nil || strings.EqualFold(next.Type, config.ProxyDIRECT)) &&
+		HasProxyResolver() && net.ParseIP(addr) == nil {
+		return dialProxyServerContext(ctx, addr, port)
+	}
+	return dialWithContext(ctx, NewDialer(next), addr, port)
 }
 
 // openConnCtx runs open and returns its result, abandoning (and closing) the
@@ -585,9 +596,8 @@ func DialToProxyContext(ctx context.Context, p *config.Proxy) (net.Conn, error) 
 		util.LogModuleDebug("dialer", "%s: via dial success", p.Name)
 		return conn, nil
 	}
-	addr := net.JoinHostPort(server, strconv.Itoa(port))
-	util.LogModuleDebug("dialer", "%s: direct dial to %s", p.Name, addr)
-	conn, err := DialRouteAwareContext(ctx, "tcp", addr)
+	util.LogModuleDebug("dialer", "%s: direct dial to %s:%d", p.Name, server, port)
+	conn, err := dialProxyServerContext(ctx, server, port)
 	if err != nil {
 		util.LogModuleDebug("dialer", "%s: direct dial failed: %v", p.Name, err)
 		return nil, err

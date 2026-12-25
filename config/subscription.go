@@ -71,15 +71,46 @@ func FetchSubscriptionWithUA(subURL, userAgent string, dialFunc func(network, ad
 	return string(body), nil
 }
 
+// ClashDNS is the subset of Clash's `dns:` section that affects how proxy
+// server hostnames are resolved. Providers often point their node domains at
+// decoy/sinkholed addresses for public resolvers and expect clients to use
+// proxy-server-nameserver to find the real ones.
+type ClashDNS struct {
+	Enable                *bool    `yaml:"enable,omitempty"`
+	ProxyServerNameserver []string `yaml:"proxy-server-nameserver,omitempty"`
+	DefaultNameserver     []string `yaml:"default-nameserver,omitempty"`
+	Nameserver            []string `yaml:"nameserver,omitempty"`
+}
+
+// ProxyServerNameservers returns the nameservers that must be used for proxy
+// server hostnames, preferring proxy-server-nameserver and falling back to the
+// generic nameserver list.
+func (d *ClashDNS) ProxyServerNameservers() []string {
+	if d == nil {
+		return nil
+	}
+	if len(d.ProxyServerNameserver) > 0 {
+		return d.ProxyServerNameserver
+	}
+	return d.Nameserver
+}
+
 // ParseSubscription parses subscription content into Proxy list.
 // Supports:
 //   - Base64-encoded URI list (most common)
 //   - Plain URI list (one per line)
 //   - Clash YAML format
 func ParseSubscription(content string) ([]*Proxy, error) {
+	proxies, _, err := ParseSubscriptionWithDNS(content)
+	return proxies, err
+}
+
+// ParseSubscriptionWithDNS is ParseSubscription plus the Clash `dns:` section
+// when the content is Clash YAML (nil for URI subscriptions).
+func ParseSubscriptionWithDNS(content string) ([]*Proxy, *ClashDNS, error) {
 	content = strings.TrimSpace(content)
 	if content == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	// Try base64 decode first
@@ -89,20 +120,22 @@ func ParseSubscription(content string) ([]*Proxy, error) {
 	}
 
 	var proxies []*Proxy
+	var dns *ClashDNS
 	var err error
 
 	// Try Clash YAML format
 	if strings.Contains(decoded, "proxies:") {
-		proxies, err = parseClashSubscription(decoded)
+		proxies, dns, err = parseClashSubscriptionFull(decoded)
 		if err != nil {
 			// Fallback to URI list if YAML parse fails
 			proxies, err = parseURIList(decoded)
+			dns = nil
 		}
 	} else {
 		proxies, err = parseURIList(decoded)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Post-process: normalize VLESS UUIDs and fill missing SNI/skipVerify
@@ -110,7 +143,7 @@ func ParseSubscription(content string) ([]*Proxy, error) {
 	fillVLESSMissingSNI(proxies)
 	normalizeVLESSWS(proxies)
 	proxies = filterPseudoProxies(proxies)
-	return proxies, nil
+	return proxies, dns, nil
 }
 
 // normalizeVLESSUUIDs converts non-standard UUIDs (like subscription tokens)
@@ -549,12 +582,19 @@ func normalizeVLESSWS(proxies []*Proxy) {
 
 // parseClashSubscription parses Clash YAML subscription format
 func parseClashSubscription(content string) ([]*Proxy, error) {
+	proxies, _, err := parseClashSubscriptionFull(content)
+	return proxies, err
+}
+
+// parseClashSubscriptionFull parses Clash YAML including the `dns:` section.
+func parseClashSubscriptionFull(content string) ([]*Proxy, *ClashDNS, error) {
 	type clashSub struct {
-		Proxies []*Proxy `yaml:"proxies"`
+		Proxies []*Proxy  `yaml:"proxies"`
+		DNS     *ClashDNS `yaml:"dns"`
 	}
 	var sub clashSub
 	if err := yaml.Unmarshal([]byte(content), &sub); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return sub.Proxies, nil
+	return sub.Proxies, sub.DNS, nil
 }

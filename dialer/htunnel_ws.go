@@ -86,7 +86,7 @@ func dialWSConn(ctx context.Context, proxy *config.Proxy, u *url.URL) (net.Conn,
 	if proxy.Next != nil && !strings.EqualFold(proxy.Next.Type, config.ProxyDIRECT) {
 		return dialWithContext(ctx, NewDialer(proxy.Next), host, port)
 	}
-	return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	return dialProxyServerContext(ctx, host, port)
 }
 
 // htWSCarrierState records the last observed WebSocket outcome per proxy so

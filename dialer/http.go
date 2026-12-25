@@ -30,8 +30,7 @@ func (d *HTTPDialer) DialContext(ctx context.Context, dstAddr string, dstPort in
 }
 
 func (d *HTTPDialer) dial(ctx context.Context, dstAddr string, dstPort int) (net.Conn, error) {
-	addr := net.JoinHostPort(d.Proxy.Server, strconv.Itoa(d.Proxy.Port))
-	rawConn, err := DialRouteAwareContext(ctx, "tcp", addr)
+	rawConn, err := dialProxyServerContext(ctx, d.Proxy.Server, d.Proxy.Port)
 	if err != nil {
 		return nil, fmt.Errorf("http: connect to proxy fail: %w", err)
 	}

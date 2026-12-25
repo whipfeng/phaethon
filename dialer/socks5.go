@@ -52,13 +52,12 @@ func (d *Socks5Dialer) DialContext(ctx context.Context, dstAddr string, dstPort 
 	}
 
 	// First, connect to the next hop in the chain
-	nextDialer := NewDialer(d.Proxy.Next)
 	nextType := "nil"
 	if d.Proxy.Next != nil {
 		nextType = d.Proxy.Next.Type
 	}
 	util.LogModuleDebug("socks5", "next=%s, dialing %s:%d", d.Proxy.Name, nextType, d.Proxy.Server, d.Proxy.Port)
-	conn, err := dialWithContext(ctx, nextDialer, d.Proxy.Server, d.Proxy.Port)
+	conn, err := dialProxyHop(ctx, d.Proxy.Next, d.Proxy.Server, d.Proxy.Port)
 	if err != nil {
 		return nil, fmt.Errorf("socks5: connect to server %s:%d fail: %w", d.Proxy.Server, d.Proxy.Port, err)
 	}

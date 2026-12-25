@@ -52,12 +52,15 @@ func (p *hysteria2Pool) getClient(name string, proxy *config.Proxy) (client.Clie
 	}
 
 	hyConfig := &client.Config{}
-	hostPort := net.JoinHostPort(proxy.Server, strconv.Itoa(proxy.Port))
-	addr, err := net.ResolveUDPAddr("udp", hostPort)
+	ips, err := ResolveProxyServer(context.Background(), proxy.Server)
 	if err != nil {
 		return nil, err
 	}
-	hyConfig.ServerAddr = addr
+	ip := firstIP(ips)
+	if ip == nil {
+		return nil, fmt.Errorf("hysteria2: no address for server %s", proxy.Server)
+	}
+	hyConfig.ServerAddr = &net.UDPAddr{IP: ip, Port: proxy.Port}
 	sni := proxy.Sni
 	if sni == "" {
 		sni = proxy.Servername

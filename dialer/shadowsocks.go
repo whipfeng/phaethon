@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 
+	"phaethon/config"
 	"phaethon/util"
 
 	"github.com/shadowsocks/go-shadowsocks2/core"
@@ -37,7 +38,7 @@ func (d *ShadowsocksDialer) dial(ctx context.Context, dstAddr string, dstPort in
 		return nil, fmt.Errorf("ss: create cipher fail: %w", err)
 	}
 
-	conn, err := dialProxyServerContext(ctx, d.Proxy.Server, d.Proxy.Port)
+	conn, err := dialProxyServerContext(ctx, d.Proxy.ServerResolver, d.Proxy.Server, d.Proxy.Port)
 	if err != nil {
 		return nil, fmt.Errorf("ss: connect to server fail: %w", err)
 	}
@@ -67,7 +68,7 @@ func (d *ShadowsocksDialer) DialPacket() (net.PacketConn, error) {
 	}
 
 	host := d.Proxy.Server
-	serverIP, err := resolveSSServerIP(host)
+	serverIP, err := resolveSSServerIP(d.Proxy.ServerResolver, host)
 	if err != nil {
 		return nil, fmt.Errorf("ss: resolve server %s fail: %w", host, err)
 	}
@@ -238,11 +239,11 @@ func buildSSAddr(dstAddr string, dstPort int) []byte {
 // resolveSSServerIP resolves the Shadowsocks server address, preferring IPv4.
 // When the host is a domain, it uses ResolveRouteAware to bypass the TUN DNS
 // hijacker and avoid routing loops.
-func resolveSSServerIP(host string) (net.IP, error) {
+func resolveSSServerIP(resolver config.ProxyResolver, host string) (net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return ip, nil
 	}
-	ips, err := ResolveProxyServer(context.Background(), host)
+	ips, err := ResolveProxyServer(context.Background(), resolver, host)
 	if err != nil {
 		return nil, err
 	}

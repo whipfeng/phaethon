@@ -50,7 +50,7 @@ func (d *TrojanDialer) dial(ctx context.Context, dstAddr string, dstPort int) (n
 		nextType = d.Proxy.Next.Type
 	}
 	util.LogModuleDebug("trojan", "next=%s, dialing %s:%d", d.Proxy.Name, nextType, d.Proxy.Server, d.Proxy.Port)
-	conn, cleanup, err := dialHandshakeConn(ctx, d.Proxy.Next, d.Proxy.Server, d.Proxy.Port)
+	conn, cleanup, err := dialHandshakeConn(ctx, d.Proxy)
 	if err != nil {
 		return nil, fmt.Errorf("trojan: connect to server %s:%d fail: %w", d.Proxy.Server, d.Proxy.Port, err)
 	}
@@ -109,7 +109,7 @@ func (d *TrojanDialer) DialReverse(dstAddr string) (net.Conn, error) {
 
 // DialPacket establishes a UDP tunnel through the Trojan proxy.
 func (d *TrojanDialer) DialPacket() (net.PacketConn, error) {
-	conn, err := dialProxyHop(context.Background(), d.Proxy.Next, d.Proxy.Server, d.Proxy.Port)
+	conn, err := dialProxyHop(context.Background(), d.Proxy, d.Proxy.Server, d.Proxy.Port)
 	if err != nil {
 		return nil, fmt.Errorf("trojan-udp: connect to server %s:%d fail: %w", d.Proxy.Server, d.Proxy.Port, err)
 	}

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"reflect"
@@ -115,10 +116,19 @@ type Proxy struct {
 	// ALPN lists TLS ALPN protocols required by the server (Clash "alpn").
 	ALPN []string `yaml:"alpn,omitempty" json:"alpn,omitempty"`
 
-	SourceGroup     string       `yaml:"-" json:"-"` // 来源订阅组名，手动配置为空
-	Next            *Proxy       `yaml:"-" json:"-"`
-	UpRateLimiter   *RateLimiter `yaml:"-" json:"-"`
-	DownRateLimiter *RateLimiter `yaml:"-" json:"-"`
+	SourceGroup string `yaml:"-" json:"-"` // 来源订阅组名，手动配置为空
+	Next        *Proxy `yaml:"-" json:"-"`
+	// ServerResolver resolves this node's server hostname. It is scoped to the
+	// owning subscription so one provider's nameservers can never answer for
+	// another provider's nodes. Nil keeps OS resolution.
+	ServerResolver  ProxyResolver `yaml:"-" json:"-"`
+	UpRateLimiter   *RateLimiter  `yaml:"-" json:"-"`
+	DownRateLimiter *RateLimiter  `yaml:"-" json:"-"`
+}
+
+// ProxyResolver resolves a proxy-server hostname for one subscription scope.
+type ProxyResolver interface {
+	LookupHost(ctx context.Context, host string) ([]string, error)
 }
 
 // IsEnabled reports whether the proxy is enabled. Omitted or nil means enabled.
@@ -401,6 +411,10 @@ type Subscription struct {
 	// resolving through its nameservers across restarts and DB fallbacks.
 	DNS *ClashDNS `yaml:"dns,omitempty" json:"dns,omitempty"`
 
+	// Resolver is the provider-scoped nameserver built from DNS. It is
+	// runtime-only and shared by every node of this subscription.
+	Resolver ProxyResolver `yaml:"-" json:"-"`
+
 	// SubProxies is the parsed node pool. It is runtime-only and not persisted.
 	SubProxies map[string]*Proxy `yaml:"-" json:"-"`
 	SubMu      sync.RWMutex      `yaml:"-" json:"-"`
@@ -425,6 +439,7 @@ func (s *Subscription) SetNodes(nodes []*Proxy) {
 			q.Name = fmt.Sprintf("%s:%d", q.Server, q.Port)
 		}
 		q.SourceGroup = s.Name
+		q.ServerResolver = s.Resolver
 		if ov, ok := s.Overrides[q.Name]; ok {
 			applyLinkOverride(q, ov)
 		}

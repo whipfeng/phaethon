@@ -40,7 +40,7 @@ func (d *AnyTLSDialer) DialContext(ctx context.Context, dstAddr string, dstPort 
 	}
 
 	dialOut := func(dctx context.Context) (net.Conn, error) {
-		raw, cleanup, err := dialHandshakeConn(dctx, d.Proxy.Next, d.Proxy.Server, d.Proxy.Port)
+		raw, cleanup, err := dialHandshakeConn(dctx, d.Proxy)
 		if err != nil {
 			return nil, fmt.Errorf("anytls: connect to server %s:%d fail: %w", d.Proxy.Server, d.Proxy.Port, err)
 		}

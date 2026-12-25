@@ -191,8 +191,11 @@ func dialWithContext(ctx context.Context, d Dialer, dstAddr string, dstPort int)
 // dialHandshakeConn dials the next hop with ctx propagation and returns a
 // cleanup that clears the ctx-derived deadline once the protocol handshake on
 // the returned conn has finished (success or failure). Callers must invoke it.
-func dialHandshakeConn(ctx context.Context, next *config.Proxy, addr string, port int) (net.Conn, func(), error) {
-	conn, err := dialProxyHop(ctx, next, addr, port)
+func dialHandshakeConn(ctx context.Context, owner *config.Proxy) (net.Conn, func(), error) {
+	if owner == nil {
+		return nil, func() {}, fmt.Errorf("dial handshake: nil proxy")
+	}
+	conn, err := dialProxyHop(ctx, owner, owner.Server, owner.Port)
 	if err != nil {
 		return nil, func() {}, err
 	}
@@ -200,15 +203,21 @@ func dialHandshakeConn(ctx context.Context, next *config.Proxy, addr string, por
 	return conn, cleanup, nil
 }
 
-// dialProxyHop dials the next hop toward a proxy server. When the next hop is
-// direct, the server hostname is resolved through the subscription's
-// proxy-server nameservers: public DNS may answer with a sinkholed address.
-func dialProxyHop(ctx context.Context, next *config.Proxy, addr string, port int) (net.Conn, error) {
-	if (next == nil || strings.EqualFold(next.Type, config.ProxyDIRECT)) &&
-		HasProxyResolver() && net.ParseIP(addr) == nil {
-		return dialProxyServerContext(ctx, addr, port)
+// dialProxyHop dials owner's server through its via chain. When the next hop is
+// direct, the hostname is resolved through the owning subscription's
+// nameservers: public DNS may answer with a sinkholed address.
+func dialProxyHop(ctx context.Context, owner *config.Proxy, addr string, port int) (net.Conn, error) {
+	var via *config.Proxy
+	var resolver config.ProxyResolver
+	if owner != nil {
+		via = owner.Next
+		resolver = owner.ServerResolver
 	}
-	return dialWithContext(ctx, NewDialer(next), addr, port)
+	if (via == nil || strings.EqualFold(via.Type, config.ProxyDIRECT)) &&
+		resolver != nil && net.ParseIP(addr) == nil {
+		return dialProxyServerContext(ctx, resolver, addr, port)
+	}
+	return dialWithContext(ctx, NewDialer(via), addr, port)
 }
 
 // openConnCtx runs open and returns its result, abandoning (and closing) the
@@ -597,7 +606,7 @@ func DialToProxyContext(ctx context.Context, p *config.Proxy) (net.Conn, error) 
 		return conn, nil
 	}
 	util.LogModuleDebug("dialer", "%s: direct dial to %s:%d", p.Name, server, port)
-	conn, err := dialProxyServerContext(ctx, server, port)
+	conn, err := dialProxyServerContext(ctx, p.ServerResolver, server, port)
 	if err != nil {
 		util.LogModuleDebug("dialer", "%s: direct dial failed: %v", p.Name, err)
 		return nil, err

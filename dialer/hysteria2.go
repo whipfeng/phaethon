@@ -52,7 +52,7 @@ func (p *hysteria2Pool) getClient(name string, proxy *config.Proxy) (client.Clie
 	}
 
 	hyConfig := &client.Config{}
-	ips, err := ResolveProxyServer(context.Background(), proxy.Server)
+	ips, err := ResolveProxyServer(context.Background(), proxy.ServerResolver, proxy.Server)
 	if err != nil {
 		return nil, err
 	}

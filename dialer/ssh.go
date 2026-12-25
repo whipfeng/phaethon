@@ -270,7 +270,7 @@ func (d *SSHDialer) cleanupSSHCacheLocked() {
 
 func (d *SSHDialer) createSSHClient() (*ssh.Client, error) {
 	// 1. Connect to the SSH server through the proxy chain (or directly)
-	conn, err := dialProxyHop(context.Background(), d.Proxy.Next, d.Proxy.Server, d.Proxy.Port)
+	conn, err := dialProxyHop(context.Background(), d.Proxy, d.Proxy.Server, d.Proxy.Port)
 	if err != nil {
 		return nil, fmt.Errorf("connect to ssh server %s:%d fail: %w", d.Proxy.Server, d.Proxy.Port, err)
 	}

@@ -140,7 +140,7 @@ func (d *VLESSDialer) dialTransport(ctx context.Context) (net.Conn, error) {
 	var err error
 	if sec == "none" {
 		var cleanup func()
-		conn, cleanup, err = dialHandshakeConn(ctx, d.Proxy.Next, d.Proxy.Server, d.Proxy.Port)
+		conn, cleanup, err = dialHandshakeConn(ctx, d.Proxy)
 		if err != nil {
 			return nil, fmt.Errorf("vless: connect to server %s:%d fail: %w", d.Proxy.Server, d.Proxy.Port, err)
 		}
@@ -168,7 +168,7 @@ func (d *VLESSDialer) dialTransport(ctx context.Context) (net.Conn, error) {
 }
 
 func (d *VLESSDialer) dialTLS(ctx context.Context) (net.Conn, error) {
-	rawConn, cleanup, err := dialHandshakeConn(ctx, d.Proxy.Next, d.Proxy.Server, d.Proxy.Port)
+	rawConn, cleanup, err := dialHandshakeConn(ctx, d.Proxy)
 	if err != nil {
 		return nil, fmt.Errorf("vless: connect to server %s:%d fail: %w", d.Proxy.Server, d.Proxy.Port, err)
 	}

@@ -11,11 +11,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
 
+	"phaethon/config"
 	"phaethon/util"
 )
 
@@ -37,44 +37,22 @@ type dnsCacheEntry struct {
 	expires time.Time
 }
 
-var globalProxyResolver atomic.Pointer[ProxyResolver]
-
 const (
 	dnsMinTTL = 60 * time.Second
 	dnsMaxTTL = 10 * time.Minute
 	dnsNegTTL = 15 * time.Second
 )
 
-// SetProxyResolver installs the resolver used for proxy-server hostnames.
-// Passing nil restores OS/system resolution.
-func SetProxyResolver(r *ProxyResolver) {
-	globalProxyResolver.Store(r)
-}
-
-// HasProxyResolver reports whether a subscription-provided resolver is active.
-func HasProxyResolver() bool {
-	return globalProxyResolver.Load() != nil
-}
-
-// ConfigureProxyResolver merges endpoints and bootstrap servers into the active
-// resolver. Empty input leaves the current resolver untouched; when every
-// endpoint is empty the resolver is cleared (system resolution).
-func ConfigureProxyResolver(endpoints, bootstrap []string) {
+// NewProxyResolver builds the provider-scoped resolver for one subscription.
+// Endpoints are DoH URLs (https://) or plain DNS servers (ip[:port]); bootstrap
+// servers resolve DoH endpoint hosts. It returns nil when nothing is configured.
+func NewProxyResolver(endpoints, bootstrap []string) *ProxyResolver {
 	endpoints = dedupeStrings(endpoints)
-	bootstrap = dedupeStrings(bootstrap)
 	if len(endpoints) == 0 {
-		return
+		return nil
 	}
-	cur := globalProxyResolver.Load()
-	if cur != nil {
-		endpoints = dedupeStrings(append(append([]string{}, cur.endpoints...), endpoints...))
-		bootstrap = dedupeStrings(append(append([]string{}, cur.bootstrap...), bootstrap...))
-	}
-	SetProxyResolver(newProxyResolver(endpoints, bootstrap))
+	bootstrap = dedupeStrings(bootstrap)
 	util.LogModuleInfo("resolver", "proxy-server nameservers: %s", strings.Join(endpoints, ","))
-}
-
-func newProxyResolver(endpoints, bootstrap []string) *ProxyResolver {
 	return &ProxyResolver{
 		endpoints: endpoints,
 		bootstrap: bootstrap,
@@ -100,14 +78,14 @@ func dedupeStrings(in []string) []string {
 }
 
 // ResolveProxyServer returns the addresses to dial for a proxy-server host.
-// IP literals pass through, a configured resolver is preferred, and OS
-// resolution is used as a last resort so behavior never regresses.
-func ResolveProxyServer(ctx context.Context, host string) ([]string, error) {
+// IP literals pass through, the owning subscription's resolver is preferred,
+// and OS resolution is used as a last resort so behavior never regresses.
+func ResolveProxyServer(ctx context.Context, resolver config.ProxyResolver, host string) ([]string, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return []string{host}, nil
 	}
-	if r := globalProxyResolver.Load(); r != nil {
-		ips, err := r.LookupHost(ctx, host)
+	if resolver != nil {
+		ips, err := resolver.LookupHost(ctx, host)
 		if err == nil && len(ips) > 0 {
 			return ips, nil
 		}
@@ -380,10 +358,10 @@ func firstIP(ips []string) net.IP {
 	return nil
 }
 
-// dialProxyServerContext dials a proxy server through the subscription resolver
+// dialProxyServerContext dials a proxy server through its subscription resolver
 // (when configured) and returns the first reachable address.
-func dialProxyServerContext(ctx context.Context, host string, port int) (net.Conn, error) {
-	ips, err := ResolveProxyServer(ctx, host)
+func dialProxyServerContext(ctx context.Context, resolver config.ProxyResolver, host string, port int) (net.Conn, error) {
+	ips, err := ResolveProxyServer(ctx, resolver, host)
 	if err != nil {
 		return nil, err
 	}

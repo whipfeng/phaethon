@@ -57,7 +57,7 @@ func (d *Socks5Dialer) DialContext(ctx context.Context, dstAddr string, dstPort 
 		nextType = d.Proxy.Next.Type
 	}
 	util.LogModuleDebug("socks5", "next=%s, dialing %s:%d", d.Proxy.Name, nextType, d.Proxy.Server, d.Proxy.Port)
-	conn, err := dialProxyHop(ctx, d.Proxy.Next, d.Proxy.Server, d.Proxy.Port)
+	conn, err := dialProxyHop(ctx, d.Proxy, d.Proxy.Server, d.Proxy.Port)
 	if err != nil {
 		return nil, fmt.Errorf("socks5: connect to server %s:%d fail: %w", d.Proxy.Server, d.Proxy.Port, err)
 	}

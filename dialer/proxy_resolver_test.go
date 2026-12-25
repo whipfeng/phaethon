@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+
+	"phaethon/config"
 )
 
 func dnsAnswer(query []byte, ips ...string) ([]byte, error) {
@@ -77,7 +79,7 @@ func TestProxyResolverLookupViaDoHAndCache(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	r := newProxyResolver([]string{srv.URL + "/dns-query"}, nil)
+	r := NewProxyResolver([]string{srv.URL + "/dns-query"}, nil)
 	ips, err := r.LookupHost(context.Background(), "node.example.test")
 	if err != nil {
 		t.Fatalf("lookup: %v", err)
@@ -114,7 +116,7 @@ func TestProxyResolverLookupViaPlainUDP(t *testing.T) {
 		}
 	}()
 
-	r := newProxyResolver([]string{pc.LocalAddr().String()}, nil)
+	r := NewProxyResolver([]string{pc.LocalAddr().String()}, nil)
 	ips, err := r.LookupHost(context.Background(), "node2.example.test")
 	if err != nil {
 		t.Fatalf("lookup via udp: %v", err)
@@ -155,14 +157,13 @@ func TestDialProxyServerContextUsesResolver(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	SetProxyResolver(newProxyResolver([]string{srv.URL + "/dns-query"}, nil))
-	defer SetProxyResolver(nil)
+	owner := &config.Proxy{ServerResolver: NewProxyResolver([]string{srv.URL + "/dns-query"}, nil)}
 
 	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
 	port, _ := strconv.Atoi(portStr)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := dialProxyServerContext(ctx, "only-in-doh.example.test", port)
+	conn, err := dialProxyServerContext(ctx, owner.ServerResolver, "only-in-doh.example.test", port)
 	if err != nil {
 		t.Fatalf("dial via resolver: %v", err)
 	}
@@ -174,8 +175,55 @@ func TestDialProxyServerContextUsesResolver(t *testing.T) {
 	}
 }
 
+func TestDialHandshakeConnUsesOwnerResolver(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, aerr := ln.Accept()
+		if aerr == nil {
+			conn.Close()
+		}
+	}()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, derr := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+		if derr != nil {
+			http.Error(w, "bad dns", http.StatusBadRequest)
+			return
+		}
+		answer, aerr := dnsAnswer(raw, "127.0.0.1")
+		if aerr != nil {
+			http.Error(w, aerr.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(answer)
+	}))
+	defer srv.Close()
+
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	owner := &config.Proxy{
+		Type:           config.ProxyANYTLS,
+		Server:         "scoped-only.example.test",
+		Port:           port,
+		ServerResolver: NewProxyResolver([]string{srv.URL + "/dns-query"}, nil),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, cleanup, err := dialHandshakeConn(ctx, owner)
+	if err != nil {
+		t.Fatalf("handshake dial: %v", err)
+	}
+	cleanup()
+	conn.Close()
+}
+
 func TestResolveProxyServerPassesIPLiteral(t *testing.T) {
-	ips, err := ResolveProxyServer(context.Background(), "192.0.2.1")
+	ips, err := ResolveProxyServer(context.Background(), nil, "192.0.2.1")
 	if err != nil {
 		t.Fatalf("resolve ip: %v", err)
 	}

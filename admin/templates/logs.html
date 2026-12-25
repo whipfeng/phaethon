@@ -18,7 +18,9 @@
             </div>
         </div>
         <div id="log-status" style="font-size:0.8rem; color:var(--text-muted); margin-bottom:0.5rem; flex-shrink:0;"></div>
-        <pre class="tun-log" id="conn-logs" style="flex:1; max-height:none; margin-bottom:0; overflow-y:auto;" data-i18n="common.loading">Loading...</pre>
+        <!-- No data-i18n here: the panel holds live content, and a later
+             i18n.applyTranslations() would overwrite it with "Loading...". -->
+        <pre class="tun-log" id="conn-logs" style="flex:1; max-height:none; margin-bottom:0; overflow-y:auto;">Loading...</pre>
     </div>
 </div>
 
@@ -44,6 +46,10 @@
     // Stalled proxy paths can blackhole the first request. Retry a few times
     // with backoff instead of leaving the panel on "Loading..." forever; the
     // status line shows which attempt state we are in.
+    var logPanel = document.getElementById('conn-logs');
+    if (logPanel && typeof i18n !== 'undefined' && i18n.t) {
+        logPanel.textContent = i18n.t('common.loading') || 'Loading...';
+    }
     var logTries = 0;
     function loadLogsOnce() {
         fetchConnections(false).then(function(ok) {

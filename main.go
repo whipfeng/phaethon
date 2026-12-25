@@ -925,6 +925,11 @@ func main() {
 		return dialer.NewProxyResolver(d.ProxyServerNameservers(), d.DefaultNameserver)
 	})
 
+	// Keep the node reachable: no-op outside Windows, suppresses idle sleep
+	// (Modern Standby) on Windows while the process runs.
+	releaseAwake := keepAwake()
+	defer releaseAwake()
+
 	// Adaptive cwnd BDP gain: the gVisor fork defaults to the conservative 4x
 	// (lossy / reordering carriers regress at 16x). Nodes whose mesh carrier is
 	// clean and low-reorder (e.g. the direct UDP leg) opt in explicitly.

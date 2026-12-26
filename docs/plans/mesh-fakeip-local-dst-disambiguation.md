@@ -43,7 +43,8 @@ TUN 模式下，任何被 mesh DNS 分配 fake-IP 的域名，从本机发起的
 把本地 mesh 服务兜底收敛为一个分类函数，并明确语义：
 
 - **fake-IP 还原成功（domain 非空）→ 永远不是本地 mesh 服务**，继续规则匹配/代理；
-- 仅地址形态（domain 为空）的 VIP、控制台 LIP（subnet+9）、节点 subnet 才本地服务。
+- 仅地址形态（domain 为空）的 VIP、控制台 LIP（subnet+9）、**本节点自己的 subnet**
+  才本地服务（见 §6：不得把“任一节点 subnet”都算本地）。
 
 实现：`ConnectionHandler.localMeshServiceKind(dstAddr, domain)` 返回
 `vip|console|subnet|""`，`domain != ""` 时直接返回空；`HandleConn` 统一调用，
@@ -85,4 +86,28 @@ TUN 模式下，任何被 mesh DNS 分配 fake-IP 的域名，从本机发起的
   （qg 视角同样缺失，与本修复无关）。
 
 单测：`handler` 包 `TestLocalMeshServiceKind` 通过；全仓 `go test ./...` 通过。
+
+## 6. 2026-12-27 收紧：nodeID.phn 误串到其它节点控制台
+
+现象：目标节点离线时，打开 `https://<node>.phn` 显示的是另一台在线节点（如 ylaio）
+的控制台。`.phn` 本身由本机按 LSDB 直接解析为目标 LIP（subnet+9，不走 fake-IP、
+不向目标查询），因此解析没问题，问题在“本地服务”判定过宽：
+
+- `IsMeshSubnetAddress` 对“属于任一已分配节点 subnet”的地址返回 true；
+- 当时本地服务兜底直接用它，于是**任何节点的 mesh 地址落到哪台机器，就由哪台
+  机器的控制台受理**；
+- 目标离线时路由被撤回，报文落到了可达节点，就出现了串控制台。
+
+修复（三层）：
+
+1. 归属判定只认**本节点自己的 subnet**（`IsLocalSubnetIP`）——保留整段自有地址
+   是为了 VIP/GIP/hostIP/EIP 本地终结、避免 mesh 环路；peer 地址不再本地受理
+   （`63b73d4`）。
+2. 内建服务（22 SSH / 443 控制台 / E2E 控制口）**只在控制台 LIP 上暴露**；本机
+   其它自有地址只走本地 OS 监听，不再冒充控制台（`296d35b`）。
+3. mesh 网段内**无 owner 路由**的地址（对端离线/未知）直接拒绝并告警，不进入
+   代理规则、不再尝试向外拨号（`d5153a7`）。
+
+验证：`https://<node>.phn` 控制台全部 200；未路由 mesh 地址 `100.99.99.9:443`
+0.22s 内失败（无挂起、无串台）；订阅代理健康检查 37/38 正常。
 

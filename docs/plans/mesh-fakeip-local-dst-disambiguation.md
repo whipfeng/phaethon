@@ -44,7 +44,7 @@ TUN 模式下，任何被 mesh DNS 分配 fake-IP 的域名，从本机发起的
 
 - **fake-IP 还原成功（domain 非空）→ 永远不是本地 mesh 服务**，继续规则匹配/代理；
 - 仅地址形态（domain 为空）的 VIP、控制台 LIP（subnet+9）、**本节点自己的 subnet**
-  才本地服务（见 §6：不得把“任一节点 subnet”都算本地）。
+  才本地服务（见 §7：不得把“任一节点 subnet”都算本地）。
 
 实现：`ConnectionHandler.localMeshServiceKind(dstAddr, domain)` 返回
 `vip|console|subnet|""`，`domain != ""` 时直接返回空；`HandleConn` 统一调用，
@@ -87,7 +87,7 @@ TUN 模式下，任何被 mesh DNS 分配 fake-IP 的域名，从本机发起的
 
 单测：`handler` 包 `TestLocalMeshServiceKind` 通过；全仓 `go test ./...` 通过。
 
-## 6. 2026-12-27 收紧：nodeID.phn 误串到其它节点控制台
+## 7. 2026-12-27 收紧：nodeID.phn 误串到其它节点控制台
 
 现象：目标节点离线时，打开 `https://<node>.phn` 显示的是另一台在线节点（如 ylaio）
 的控制台。`.phn` 本身由本机按 LSDB 直接解析为目标 LIP（subnet+9，不走 fake-IP、

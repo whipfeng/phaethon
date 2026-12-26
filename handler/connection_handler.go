@@ -64,6 +64,10 @@ type ConnectionHandler struct {
 	// TUN config for DNS resolution
 	tunConfig *config.TUNConfig
 
+	// meshNetwork is the configured fabric CIDR. An address inside it without a
+	// route means the owner is offline/unknown and must not be proxied outward.
+	meshNetwork *net.IPNet
+
 	// Callback functions
 	isMeshIP         func(ip net.IP) bool
 	// isLocalSubnetIP reports whether ip belongs to a subnet owned by THIS
@@ -83,6 +87,7 @@ type ConnectionHandlerConfig struct {
 	AdminHandler     AdminHandler
 	ModeBTable       *mesh.ModeBTable
 	TUNConfig        *config.TUNConfig
+	MeshNetwork      *net.IPNet
 	IsMeshIP         func(ip net.IP) bool
 	IsLocalSubnetIP  func(ip net.IP) bool
 	ResolveForDirect func(domain string) ([]net.IP, error)
@@ -98,6 +103,7 @@ func NewConnectionHandler(cfg ConnectionHandlerConfig) *ConnectionHandler {
 		adminHandler:     cfg.AdminHandler,
 		modeBTable:       cfg.ModeBTable,
 		tunConfig:        cfg.TUNConfig,
+		meshNetwork:      cfg.MeshNetwork,
 		isMeshIP:         cfg.IsMeshIP,
 		isLocalSubnetIP:  cfg.IsLocalSubnetIP,
 		resolveForDirect: cfg.ResolveForDirect,
@@ -269,6 +275,14 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 		return
 	}
 
+	// A fabric address with no owner route means the peer is offline or not yet
+	// learned. Reject it here: pushing it through proxy rules would try to dial
+	// a mesh address outward and hang or fail confusingly.
+	if h.isUnroutableMeshDst(dstAddr, domain) {
+		util.LogModuleWarn("handler", "[%s] [%s] mesh dst %s has no route (peer offline/unknown); rejecting", inbound, connID, dstAddr)
+		return
+	}
+
 	// Use domain for rule matching (so domain-based rules work).
 	matchAddr := dstAddr
 	if domain != "" {
@@ -427,6 +441,28 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 // here made any peer's address terminate on whichever node received the
 // packet, so an offline node's console URL silently showed another node's
 // console.
+// isUnroutableMeshDst reports dst is inside the fabric CIDR but has no owner
+// route (offline/unknown peer). Such destinations must be rejected rather than
+// treated as ordinary targets and pushed into proxy rules.
+func (h *ConnectionHandler) isUnroutableMeshDst(dstAddr, domain string) bool {
+	if domain != "" || h.meshNetwork == nil {
+		return false
+	}
+	ip := net.ParseIP(dstAddr)
+	if ip == nil || !h.meshNetwork.Contains(ip) {
+		return false
+	}
+	if h.isMeshIP != nil && h.isMeshIP(ip) {
+		return false
+	}
+	// Addresses in the fake-IP allocation range are handled by the stale
+	// fake-IP check that runs before this guard.
+	if h.fakeIP != nil && h.fakeIP.InAllocRange(ip) {
+		return false
+	}
+	return true
+}
+
 // servesBuiltinService reports whether dst is the console LIP, the only address
 // that exposes the built-in SSH/console/E2E services.
 func (h *ConnectionHandler) servesBuiltinService(dstAddr string) bool {

@@ -55,6 +55,31 @@ func TestLocalMeshServiceKind(t *testing.T) {
 	}
 }
 
+// mesh 网段内但没有 owner 路由（对端离线/未知）必须直接拒绝，不能落到代理规则。
+func TestUnroutableMeshDst(t *testing.T) {
+	_, netCIDR, err := net.ParseCIDR("100.64.0.0/10")
+	if err != nil {
+		t.Fatalf("parse mesh network: %v", err)
+	}
+	routed := map[string]bool{"100.64.1.9": true}
+	h := NewConnectionHandler(ConnectionHandlerConfig{
+		MeshNetwork: netCIDR,
+		IsMeshIP:    func(ip net.IP) bool { return routed[ip.String()] },
+	})
+	if !h.isUnroutableMeshDst("100.64.2.9", "") {
+		t.Fatal("offline peer LIP must be rejected")
+	}
+	if h.isUnroutableMeshDst("100.64.1.9", "") {
+		t.Fatal("routed peer address must not be rejected")
+	}
+	if h.isUnroutableMeshDst("203.0.113.10", "") {
+		t.Fatal("non-mesh address must not be rejected")
+	}
+	if h.isUnroutableMeshDst("100.64.2.9", "example.com") {
+		t.Fatal("domain target must not be rejected")
+	}
+}
+
 // 内建 SSH/控制台/E2E 只在控制台 LIP 上暴露；本机其它地址（VIP/GIP/hostIP）
 // 即使归属本地，也不能冒充内建服务。
 func TestBuiltinServiceOnlyOnConsoleLIP(t *testing.T) {

@@ -189,6 +189,7 @@ func startEngine(meshMgr *mesh.MeshManager, meshConfig *config.MeshConfig, admin
 			localMeshVIPsMap[vip.String()] = true
 		}
 
+		nodeSubnet := meshMgr.GetNodeSubnet()
 		connHandler = handler.NewConnectionHandler(handler.ConnectionHandlerConfig{
 			FakeIP:           meshMgr.GetFakeIPPool(),
 			LocalMeshNodeID:  meshMgr.GetNodeID(),
@@ -197,6 +198,8 @@ func startEngine(meshMgr *mesh.MeshManager, meshConfig *config.MeshConfig, admin
 			ModeBTable:       modeBTable,
 			TUNConfig:        tunConfig,
 			IsMeshIP:         ns.IsMeshIP,
+			// Local console/SSH services accept only this node's own subnet.
+			IsLocalSubnetIP:  func(ip net.IP) bool { return nodeSubnet != nil && nodeSubnet.Contains(ip) },
 			ResolveForDirect: engine.ResolveForDirect,
 			LocalConsoleAddr: mesh.ConsoleAddrForSubnet(meshMgr.GetNodeSubnet()),
 		})

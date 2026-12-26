@@ -66,6 +66,11 @@ type ConnectionHandler struct {
 
 	// Callback functions
 	isMeshIP         func(ip net.IP) bool
+	// isLocalSubnetIP reports whether ip belongs to a subnet owned by THIS
+	// node. Only these addresses may be served locally: a mesh address owned by
+	// another node must never be terminated by our console just because the
+	// packet reached us (e.g. the owner is offline and a peer received it).
+	isLocalSubnetIP  func(ip net.IP) bool
 	resolveForDirect func(domain string) ([]net.IP, error)
 	localConsoleAddr string
 }
@@ -79,6 +84,7 @@ type ConnectionHandlerConfig struct {
 	ModeBTable       *mesh.ModeBTable
 	TUNConfig        *config.TUNConfig
 	IsMeshIP         func(ip net.IP) bool
+	IsLocalSubnetIP  func(ip net.IP) bool
 	ResolveForDirect func(domain string) ([]net.IP, error)
 	LocalConsoleAddr string
 }
@@ -93,6 +99,7 @@ func NewConnectionHandler(cfg ConnectionHandlerConfig) *ConnectionHandler {
 		modeBTable:       cfg.ModeBTable,
 		tunConfig:        cfg.TUNConfig,
 		isMeshIP:         cfg.IsMeshIP,
+		isLocalSubnetIP:  cfg.IsLocalSubnetIP,
 		resolveForDirect: cfg.ResolveForDirect,
 		localConsoleAddr: cfg.LocalConsoleAddr,
 	}
@@ -409,9 +416,14 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 }
 
 // localMeshServiceKind classifies dstAddr as a local mesh service address:
-// "vip" (any local VIP), "console" (subnet+9 LIP) or "subnet" (any assigned
-// node subnet). domain is the fake-IP restoration result: a non-empty domain
+// "vip" (any local VIP), "console" (subnet+9 LIP) or "subnet" (a subnet owned
+// by this node). domain is the fake-IP restoration result: a non-empty domain
 // always means a proxied domain target, never a local mesh service.
+//
+// Only addresses this node actually owns qualify. Using the whole mesh CIDR
+// here made any peer's address terminate on whichever node received the
+// packet, so an offline node's console URL silently showed another node's
+// console.
 func (h *ConnectionHandler) localMeshServiceKind(dstAddr, domain string) string {
 	if domain != "" {
 		return ""
@@ -422,8 +434,8 @@ func (h *ConnectionHandler) localMeshServiceKind(dstAddr, domain string) string 
 	if h.localConsoleAddr != "" && dstAddr == h.localConsoleAddr {
 		return "console"
 	}
-	if h.isMeshIP != nil {
-		if ip := net.ParseIP(dstAddr); ip != nil && h.isMeshIP(ip) {
+	if h.isLocalSubnetIP != nil {
+		if ip := net.ParseIP(dstAddr); ip != nil && h.isLocalSubnetIP(ip) {
 			return "subnet"
 		}
 	}

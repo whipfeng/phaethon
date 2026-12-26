@@ -208,15 +208,18 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 	if localNodeDomain {
 		util.LogModuleInfo("handler", "[HANDLECONN-LOCAL] [%s] ENTER localNodeDomain branch (early return)", connID)
 
-		// Built-in service dispatch by port (mesh domain <nodeid>.phn only):
+		// Built-in service dispatch (console LIP only):
 		//   22  → built-in SSH
 		//   443 → built-in console
+		// Only the node's console LIP exposes them; other addresses in our own
+		// subnet are terminated locally but must not impersonate the console.
 		// Every other port (including the admin listener's configured port, by
 		// default 39999) is dialed through the node's own OS network stack, so
 		// the OS-level listeners keep behaving as before. The admin port is
 		// configurable, so it is intentionally not hard-coded here.
-		switch dstPort {
-		case e2e.ControlPort:
+		builtin := h.servesBuiltinService(dstAddr)
+		switch {
+		case builtin && dstPort == e2e.ControlPort:
 			if h.e2eHandler != nil {
 				util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-E2E] [%s] serving E2E handshake (dstPort=%d)", connID, dstPort)
 				h.e2eHandler.ServeE2EConn(conn, srcAddr, srcPort, dstAddr, dstPort)
@@ -224,7 +227,7 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 				util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-E2E] [%s] E2E not enabled on this node, closing", connID)
 			}
 			return
-		case builtinSSHPort:
+		case builtin && dstPort == builtinSSHPort:
 			if h.sshHandler != nil {
 				util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-SSH] [%s] serving via ssh handler (dstPort=22)", connID)
 				rec := connlog.Start(inbound, "TCP", srcAddr, domain).WithConn(connID, srcPort).
@@ -234,7 +237,7 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 				rec.Close()
 				return
 			}
-		case builtinConsolePort:
+		case builtin && dstPort == builtinConsolePort:
 			if h.adminHandler != nil {
 				util.LogModuleInfo("handler", "[TCP-DEBUG] [%s] [%s] localNodeDomain=true, serving via admin handler directly (bypassing OS network stack)", corrID, connID)
 				util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-ADMIN] [%s] serving via admin handler", connID)
@@ -424,6 +427,12 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 // here made any peer's address terminate on whichever node received the
 // packet, so an offline node's console URL silently showed another node's
 // console.
+// servesBuiltinService reports whether dst is the console LIP, the only address
+// that exposes the built-in SSH/console/E2E services.
+func (h *ConnectionHandler) servesBuiltinService(dstAddr string) bool {
+	return h.localConsoleAddr != "" && dstAddr == h.localConsoleAddr
+}
+
 func (h *ConnectionHandler) localMeshServiceKind(dstAddr, domain string) string {
 	if domain != "" {
 		return ""

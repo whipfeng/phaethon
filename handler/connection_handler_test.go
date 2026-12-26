@@ -55,6 +55,24 @@ func TestLocalMeshServiceKind(t *testing.T) {
 	}
 }
 
+// 内建 SSH/控制台/E2E 只在控制台 LIP 上暴露；本机其它地址（VIP/GIP/hostIP）
+// 即使归属本地，也不能冒充内建服务。
+func TestBuiltinServiceOnlyOnConsoleLIP(t *testing.T) {
+	h := NewConnectionHandler(ConnectionHandlerConfig{LocalConsoleAddr: "198.51.100.9"})
+	if !h.servesBuiltinService("198.51.100.9") {
+		t.Fatal("console LIP must expose built-in services")
+	}
+	for _, addr := range []string{"198.51.100.1", "198.51.100.2", "198.51.100.3", "198.51.100.10", "203.0.113.9"} {
+		if h.servesBuiltinService(addr) {
+			t.Fatalf("%s must not expose built-in services", addr)
+		}
+	}
+	empty := NewConnectionHandler(ConnectionHandlerConfig{})
+	if empty.servesBuiltinService("198.51.100.9") {
+		t.Fatal("handler without console LIP must not serve built-ins")
+	}
+}
+
 type relayTestAddr string
 
 func (a relayTestAddr) Network() string { return "test" }

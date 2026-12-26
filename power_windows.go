@@ -3,6 +3,8 @@
 package main
 
 import (
+	"os"
+	"strings"
 	"syscall"
 
 	"phaethon/util"
@@ -20,6 +22,12 @@ const (
 var procSetThreadExecutionState = syscall.NewLazyDLL("kernel32.dll").NewProc("SetThreadExecutionState")
 
 func keepAwake() func() {
+	// Operator escape hatch: PHAETHON_KEEP_AWAKE=0 disables the power request
+	// (e.g. to prove whether it interacts badly with a laptop's standby).
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("PHAETHON_KEEP_AWAKE"))); v == "0" || v == "off" || v == "false" {
+		util.LogModuleWarn("system", "power: idle sleep suppression disabled by PHAETHON_KEEP_AWAKE")
+		return func() {}
+	}
 	r, _, err := procSetThreadExecutionState.Call(uintptr(esContinuous | esSystemRequired))
 	if r == 0 {
 		util.LogModuleWarn("system", "power: SetThreadExecutionState failed: %v", err)

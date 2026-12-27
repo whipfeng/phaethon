@@ -113,3 +113,6 @@ ops.json
 # Python bytecode cache
 __pycache__/
 *.pyc
+
+# Local scratch/debug tools (never commit)
+tools/scratch/

@@ -315,6 +315,14 @@ func TestRepairRemovesStaleUpdaterCopy(t *testing.T) {
 	}
 }
 
+func TestUpdaterPathIsFixedName(t *testing.T) {
+	got := updaterPathFor(filepath.Join("C:", "app", "phaethon.exe"))
+	want := filepath.Join("C:", "app", "phaethon-updater.exe")
+	if got != want {
+		t.Fatalf("updaterPathFor = %q, want fixed %q", got, want)
+	}
+}
+
 func TestParseUpdaterParamsRequiresCoreFields(t *testing.T) {
 	get := func(m map[string]string) func(string) string {
 		return func(k string) string { return m[k] }

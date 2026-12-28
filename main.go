@@ -918,6 +918,13 @@ func main() {
 		return
 	}
 
+	// Dedicated swap helper launched by the previous watchdog on platforms
+	// where the stable executable is mapped (Windows). It is a short-lived
+	// file-swap + handoff process, not a service.
+	if os.Getenv(updaterEnvFlag) == "1" {
+		os.Exit(runUpgradeUpdaterMain())
+	}
+
 	// The matcher rebuilds subscription pools from the DB (bypassing
 	// config.SetNodes), so the resolver factory must be wired before any
 	// subscription is materialized.
@@ -1574,6 +1581,12 @@ func runWatchdogMode() {
 	// Close the crash window left by an interrupted self-replacement before
 	// the first spawn (missing stable path, stale staging file, marker).
 	repairInterruptedUpgrade(exe)
+	// Remove the updater copy of a just-completed upgrade once it has exited
+	// and released its image.
+	go func() {
+		time.Sleep(30 * time.Second)
+		cleanupUpdaterResidue(exe)
+	}()
 	util.LogModuleInfo("main", "watchdog: using worker binary: %s", exe)
 
 	lastRestart := time.Time{}
@@ -1796,6 +1809,14 @@ func runWatchdogMode() {
 			spawnTime = time.Now()
 			continue
 		case <-monitorTicker.C:
+			// Runtime self-heal: if the stable executable disappeared while this
+			// watchdog is still alive (interrupted swap, AV quarantine), restore
+			// it from the marker/backup chain instead of failing every restart.
+			if !fileExists(exe) {
+				util.LogModuleWarn("main", "watchdog: stable executable missing at runtime; attempting recovery")
+				upgradeLog("runtime: stable executable missing; attempting recovery")
+				repairInterruptedUpgrade(exe)
+			}
 			if cp.ready.Load() {
 				notReadyStreak = 0
 				fallbackUsed = false
@@ -1991,7 +2012,8 @@ func buildWorkerEnv() []string {
 	for _, kv := range src {
 		if strings.HasPrefix(kv, "PHAETHON_WORKER=") ||
 			strings.HasPrefix(kv, handoffEnvToken+"=") ||
-			strings.HasPrefix(kv, handoffEnvTarget+"=") {
+			strings.HasPrefix(kv, handoffEnvTarget+"=") ||
+			isUpdaterEnv(kv) {
 			continue
 		}
 		env = append(env, kv)

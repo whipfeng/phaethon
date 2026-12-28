@@ -288,6 +288,7 @@ func tryRestoreCandidate(exe, label, candidate string) (string, bool) {
 // missing.
 func repairInterruptedUpgrade(exe string) {
 	cleanupAssetResidue(filepath.Dir(exe))
+	cleanupUpdaterResidue(exe)
 	marker := upgrade.ReadMarker()
 	_, exeErr := os.Stat(exe)
 	newPath := stagedPath(exe, ".new")
@@ -637,6 +638,24 @@ func tryApplyUpgrade(exe string, cp *childProcess, pid int, stopping *atomic.Boo
 	// The worker no longer maps winpty.dll, so the assets can be replaced.
 	// Failure here is a warning only: the executable upgrade must still run.
 	installAssets(assetMarkers)
+
+	// On Windows the running watchdog itself maps the stable executable, so an
+	// in-process ReplaceFileW cannot replace it; the only alternative was a
+	// non-atomic rename-away with a window where the stable path is absent.
+	// Hand the swap to a detached updater process, which runs from its own
+	// image, waits for this watchdog to exit, and then replaces the stable
+	// path atomically.
+	if externalUpgradeSwap {
+		if err := spawnUpgradeUpdater(exe, newPath, backupPath, req.Version, Version, pid); err != nil {
+			upgradeLog("updater spawn failed: %v", err)
+			newCp, newPid := rollbackUpgrade(exe, cp, current, req, backupPath,
+				&installError{err: fmt.Errorf("spawn updater: %w", err), stableUnchanged: true})
+			return newCp, newPid, true, false
+		}
+		upgradeLog("updater launched; watchdog %d exiting", os.Getpid())
+		util.LogModuleInfo("system", "[HANDOFF] updater launched for target=%s", req.Version)
+		return nil, 0, true, true
+	}
 
 	if err := swapBinary(exe, newPath, backupPath); err != nil {
 		upgradeLog("swap failed: %v", err)

@@ -118,3 +118,42 @@ upgrade-request {vX}
 3. QG（Linux）：同上，验证路径不变、OpenRC 服务仍可管理。
 4. 故障注入：坏包 / ready 失败 → 自动回滚；升级中杀 watchdog → 启动修复。
 5. 两项通过后再扩散到 jf/gg/mb/qgw/desk-b/ms。
+
+## 9. Windows 外部 updater 替换（2026-12-28）
+
+### 问题
+
+Windows 上 watchdog 自己就是从稳定路径 `phaethon.exe` 运行的，`ReplaceFileW` 无法
+替换正在被映射的镜像，重试 5s 后必然降级为「先 `phaethon.exe → .old`，再
+`.new → phaethon.exe`」。这两步之间稳定路径不存在：此时若 watchdog 被终止（关闭
+终端、被杀软卡住、断电），目录里只剩 `phaethon.exe.new` 而没有 `phaethon.exe`。
+同时 `repairInterruptedUpgrade` 只在 watchdog 启动时运行，没有 exe 就没有进程可
+启动，无法自愈。
+
+### 方案：外部 updater 进程
+
+Windows（`externalUpgradeSwap=true`）的升级流程：
+
+1. 旧 watchdog 仍负责停 worker、安装资产、写 marker；
+2. 它把**自己**复制成同目录的 `phaethon-updater-<pid>.exe`，以
+   `PHAETHON_UPGRADER=1` 启动（`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`，
+   不继承 worker/handoff/updater 环境变量），随后立即退出；
+3. updater 从自己的镜像运行，**不映射 `phaethon.exe`**。它先等待旧 watchdog 与
+   旧 worker 的 PID 退出、实例锁释放，再用 `ReplaceFileW` 原子替换稳定路径
+   （稳定路径任一刻都是旧的或新的，永不缺失）；
+4. 替换成功后复用 watchdog handoff 协议启动新 watchdog：新 worker ready 且版本
+   等于目标版本 → 写成功状态、清请求/marker；失败 → 恢复备份、清请求、重启旧
+   watchdog 并记录 `failed-rolled-back`；
+5. 进程任意时刻被杀：稳定路径只会是旧版或新版；残留的 upgrade-request/marker 由
+   下一个 watchdog 启动时幂等完成或回滚；残留 `*-updater-*.exe` 在启动 30s 后
+   及下次打包替换前清理。
+
+### 纵深防御
+
+- `repairInterruptedUpgrade` 启动时仍按 marker/.old/.old2/.new 修复缺失 exe；
+- watchdog 运行期 monitor tick 发现稳定路径缺失时也会调用该修复，不再只能等重启；
+- handoff / worker 环境统一剔除 updater 变量，避免新 watchdog 误入 updater 模式。
+
+首版修复发布时，正在运行的旧 watchdog 仍执行旧替换逻辑，因此**这次升级**
+不能关闭终端/不要杀进程；升级到带 updater 的版本之后的所有 Windows 升级均走原子路径。
+

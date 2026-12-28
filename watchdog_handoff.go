@@ -155,7 +155,8 @@ func handoffEnv(token, target string) []string {
 	for _, kv := range src {
 		if strings.HasPrefix(kv, "PHAETHON_WORKER=") ||
 			strings.HasPrefix(kv, handoffEnvToken+"=") ||
-			strings.HasPrefix(kv, handoffEnvTarget+"=") {
+			strings.HasPrefix(kv, handoffEnvTarget+"=") ||
+			isUpdaterEnv(kv) {
 			continue
 		}
 		out = append(out, kv)
@@ -190,6 +191,7 @@ func handoffToNewWatchdog(exe, targetVersion string, stopping *atomic.Bool) erro
 	proc, err := os.StartProcess(exe, append([]string{exe}, os.Args[1:]...), &os.ProcAttr{
 		Env:   handoffEnv(token, targetVersion),
 		Files: []*os.File{devnull, devnull, devnull},
+		Sys:   detachedProcSys(),
 	})
 	if err != nil {
 		clearHandoffFiles()

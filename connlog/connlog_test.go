@@ -120,32 +120,84 @@ func TestRecordDialAddr(t *testing.T) {
 	}
 }
 
+// A Record emits its log line when the rule match is known (active) and
+// updates that same entry in place at the terminal state; the update must be
+// delivered to incremental clients through the revision cursor.
+func TestRecordLifecycleUpdatesInPlace(t *testing.T) {
+	resetForTest()
+	mr := &config.MatchResult{ProxyName: "DIRECT", Rule: "MATCH"}
+	rec := Start("TUN", "TCP", "10.99.0.5", "example.com").WithConn("c-9", 40009)
+	rec.Resolve("example.com", 443, mr)
+
+	logs := GetLogs()
+	if len(logs) != 1 || logs[0].Status != StatusActive {
+		t.Fatalf("Resolve must emit one active entry, got %+v", logs)
+	}
+	seq, startTime, firstRev := logs[0].Seq, logs[0].Time, logs[0].Rev
+	if startTime.IsZero() || firstRev == 0 {
+		t.Fatalf("active entry must carry start time and revision: %+v", logs[0])
+	}
+
+	// Cursor at the start revision: nothing pending yet.
+	if delta, _, stale := GetLogsSince(firstRev); stale || len(delta) != 0 {
+		t.Fatalf("no update expected yet, got %d stale=%v", len(delta), stale)
+	}
+
+	rec.SetDialAddr("203.0.113.9").Establish("c-9", nil, true)
+
+	logs = GetLogs()
+	if len(logs) != 1 {
+		t.Fatalf("terminal state must update in place, got %d entries", len(logs))
+	}
+	if logs[0].Seq != seq || !logs[0].Time.Equal(startTime) {
+		t.Fatalf("entry identity/start time changed: %+v", logs[0])
+	}
+	if logs[0].Status != "ok" || logs[0].Proxy != "DIRECT" || logs[0].DialAddr != "203.0.113.9" {
+		t.Fatalf("terminal fields not applied: %+v", logs[0])
+	}
+	if logs[0].Rev <= firstRev {
+		t.Fatalf("update must bump rev: %d <= %d", logs[0].Rev, firstRev)
+	}
+	delta, _, stale := GetLogsSince(firstRev)
+	if stale || len(delta) != 1 || delta[0].Seq != seq || delta[0].Status != "ok" {
+		t.Fatalf("incremental cursor must deliver the in-place update, got %+v stale=%v", delta, stale)
+	}
+}
+
 func TestFwdKeyFormat(t *testing.T) {
 	if got := FwdKey("1.2.3.4", 1234, "5.6.7.8", 443); got != "1.2.3.4:1234>5.6.7.8:443" {
 		t.Fatalf("FwdKey format mismatch: %q", got)
 	}
 }
 
-func TestGetLogsAfterSeqNormal(t *testing.T) {
+func TestGetLogsSinceNormal(t *testing.T) {
 	resetForTest()
 	Log("in", "TCP", "s", "", "d", 80, nil, "ok", nil)
 	Log("in", "TCP", "s", "", "d", 81, nil, "ok", nil)
 
-	events, stale := GetLogsAfterSeq(0)
+	events, version, stale := GetLogsSince(0)
 	if stale {
 		t.Fatal("fresh cursor should not be stale")
 	}
 	if len(events) != 2 {
 		t.Fatalf("want 2 events, got %d", len(events))
 	}
+	if version < events[1].Rev {
+		t.Fatalf("current version %d must cover last event rev %d", version, events[1].Rev)
+	}
 
-	events, stale = GetLogsAfterSeq(uint64(events[0].Seq))
-	if stale || len(events) != 1 {
-		t.Fatalf("incremental want [1 ev] stale=false, got %d stale=%v", len(events), stale)
+	if delta, _, stale := GetLogsSince(version); stale || len(delta) != 0 {
+		t.Fatalf("cursor at head must be empty, got %d stale=%v", len(delta), stale)
+	}
+
+	Log("in", "TCP", "s", "", "d", 82, nil, "ok", nil)
+	events, _, stale = GetLogsSince(version)
+	if stale || len(events) != 1 || events[0].DstPort != 82 {
+		t.Fatalf("incremental want [1 ev] stale=false, got %+v stale=%v", events, stale)
 	}
 }
 
-func TestGetLogsAfterSeqCounterReset(t *testing.T) {
+func TestGetLogsSinceCounterReset(t *testing.T) {
 	resetForTest()
 	Log("in", "TCP", "s", "", "d", 80, nil, "ok", nil)
 	Log("in", "TCP", "s", "", "d", 81, nil, "ok", nil)
@@ -154,7 +206,7 @@ func TestGetLogsAfterSeqCounterReset(t *testing.T) {
 	resetForTest() // process restart
 	Log("in", "TCP", "s", "", "e", 443, nil, "ok", nil)
 
-	events, stale := GetLogsAfterSeq(oldCursor)
+	events, _, stale := GetLogsSince(oldCursor)
 	if !stale {
 		t.Fatal("cursor from before restart must be flagged stale")
 	}

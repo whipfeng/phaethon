@@ -2969,6 +2969,9 @@ td[data-label="P2P"] .p2p-cfg-line {
 .conn-log-err {
     color: #e5534b;
 }
+.conn-log-active {
+    color: #d29922;
+}
 .conn-src-dim {
     opacity: 0.55;
 }

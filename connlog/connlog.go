@@ -10,11 +10,17 @@ import (
 	"phaethon/db"
 )
 
-const maxLogs = 100
+const maxLogs = 500
 const notifyDebounce = 3 * time.Second
 
+// StatusActive marks an in-flight connection event: emitted as soon as the
+// destination and rule match are known, updated in place at the terminal
+// state (ok/fail/reject).
+const StatusActive = "active"
+
 type Event struct {
-	Seq             uint64    `json:"seq"`
+	Seq             uint64    `json:"seq"` // stable identity and creation order
+	Rev             uint64    `json:"rev"` // global mutation revision; changes on create and every in-place update
 	Time            time.Time `json:"time"`
 	Inbound         string    `json:"inbound"`
 	Protocol        string    `json:"protocol"`
@@ -114,18 +120,47 @@ func Log(inbound, protocol, srcAddr, originalDstAddr, dstAddr string, dstPort in
 		e.FwdKey = FwdKey(srcAddr, e.SrcPort, dstAddr, dstPort)
 	}
 
+	appendEvent(e)
+}
+
+// appendEvent stores a new event in the ring, assigns its identity (Seq) and
+// the current mutation revision (Rev), and schedules a UI notification.
+func appendEvent(e Event) uint64 {
 	mu.Lock()
 	e.Seq = nextSeq
 	nextSeq++
+	e.Rev = version.Add(1)
 	logs = append(logs, e)
 	if len(logs) > maxLogs {
 		logs = logs[len(logs)-maxLogs:]
 	}
-	version.Add(1)
 	totalConnections++
 	mu.Unlock()
 
 	scheduleNotify()
+	return e.Seq
+}
+
+// UpdateEvent mutates the stored event with the given Seq in place, keeping
+// its identity and start time and bumping Rev so incremental clients receive
+// the new version. Returns false when the event has already been evicted.
+func UpdateEvent(seq uint64, mutate func(*Event)) bool {
+	mu.Lock()
+	found := false
+	for i := len(logs) - 1; i >= 0; i-- {
+		if logs[i].Seq == seq {
+			mutate(&logs[i])
+			logs[i].Seq = seq
+			logs[i].Rev = version.Add(1)
+			found = true
+			break
+		}
+	}
+	mu.Unlock()
+	if found {
+		scheduleNotify()
+	}
+	return found
 }
 
 func GetTotalConnections() uint64 {
@@ -159,23 +194,26 @@ func GetLogs() []Event {
 	return result
 }
 
-func GetLogsAfterSeq(seq uint64) (result []Event, stale bool) {
+// GetLogsSince returns every event created or updated after the given global
+// revision, in ascending Seq order, together with the current revision (the
+// cursor the caller should use next). A revision newer than the live counter
+// means the caller's cursor predates a process restart: a full snapshot is
+// returned with stale=true so the client can resync.
+func GetLogsSince(rev uint64) (result []Event, current uint64, stale bool) {
 	mu.RLock()
 	defer mu.RUnlock()
-	if seq > version.Load() {
-		// Cursor from before a process restart (version counter reset):
-		// seqs no longer reach it, so return a full snapshot and let the
-		// client resync instead of freezing on an empty incremental.
+	current = version.Load()
+	if rev > current {
 		out := make([]Event, len(logs))
 		copy(out, logs)
-		return out, true
+		return out, current, true
 	}
 	for _, e := range logs {
-		if e.Seq > seq {
+		if e.Rev > rev {
 			result = append(result, e)
 		}
 	}
-	return result, false
+	return result, current, false
 }
 
 func GetVersion() uint64 {

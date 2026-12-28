@@ -169,6 +169,7 @@
             'logs.filterProtocol': '协议',
             'logs.filterSearch': '搜索...',
             'logs.filterAll': '全部',
+            'logs.filterActive': '进行中',
             'logs.noLogs': '暂无日志',
 
             // ===== TUN =====
@@ -1148,6 +1149,7 @@
             'logs.filterProtocol': 'Protocol',
             'logs.filterSearch': 'Search...',
             'logs.filterAll': 'All',
+            'logs.filterActive': 'Active',
             'logs.noLogs': 'No logs yet',
 
             // ===== TUN =====

@@ -241,7 +241,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // left the logs page stuck on "Loading...". Re-hydrate live pages here.
     document.body.addEventListener('htmx:historyRestore', function() {
         if (document.getElementById('conn-logs')) {
-            connLogLastSeq = 0;
+            connLogCursor = 0;
             if (typeof fetchConnections === 'function') fetchConnections(false);
             if (typeof fetchActiveConns === 'function') fetchActiveConns(false);
             if (typeof fetchStats === 'function') fetchStats();
@@ -3079,7 +3079,7 @@ async function triggerMeshGossip() {
     });
 }
 
-let connLogLastSeq = 0;
+let connLogCursor = 0;
 let connLogBoot = null;         // server process identity; change => restart, cursor invalid
 
 // ===== Generic block collapse =====
@@ -3577,7 +3577,7 @@ async function openConnsPopup() {
 }
 
 const MAX_CONN_LOG_LINES = 500;
-var connLogLines = [];       // model: {text, err, connId, fwdKey}, oldest first
+var connLogLines = [];       // model: {seq, text, err, active, connId, fwdKey}, ascending seq
 var connLogFilterQuery = ''; // active filter (lowercased), '' = show all
 var connLogErrorsOnly = false;
 // Cross-page preset set by the connections page: {kind:'id'|'fwdKey', value}.
@@ -3622,7 +3622,7 @@ function connLogFormatEntry(e) {
     const time = (date.toDateString() !== now.toDateString())
         ? `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${ms}`
         : `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${ms}`;
-    const icon = e.status === 'ok' ? '✓' : '✗';
+    const icon = e.status === 'active' ? '…' : (e.status === 'ok' ? '✓' : '✗');
     const inbound = e.inbound || '';
     const src = e.srcAddr || '';
     const target = egressLabel(e);
@@ -3631,8 +3631,10 @@ function connLogFormatEntry(e) {
     line += ` ${e.protocol} ${src} → ${connDstText(e)} → ${target}`;
     if (e.error) line += ` (${e.error})`;
     return {
+        seq: e.seq,
         text: `[${time}] ${line}`,
-        err: e.status !== 'ok',
+        err: e.status !== 'ok' && e.status !== 'active',
+        active: e.status === 'active',
         connId: e.connId || '',
         fwdKey: e.fwdKey || '',
     };
@@ -3642,6 +3644,14 @@ function connLogLineVisible(l) {
     if (connLogErrorsOnly && !l.err) return false;
     if (connLogFilterQuery && !l.text.toLowerCase().includes(connLogFilterQuery)) return false;
     return true;
+}
+
+function connLogDomNode(l) {
+    const div = document.createElement('div');
+    div.textContent = l.text;
+    if (l.err) div.className = 'conn-log-err';
+    else if (l.active) div.className = 'conn-log-active';
+    return div;
 }
 
 // Full rebuild of the <pre> from the model. Used on first load, filter
@@ -3654,40 +3664,65 @@ function connLogRenderAll(el) {
         return;
     }
     const frag = document.createDocumentFragment();
-    visible.forEach(l => {
-        const div = document.createElement('div');
-        div.textContent = l.text;
-        if (l.err) div.className = 'conn-log-err';
-        frag.appendChild(div);
-    });
+    visible.forEach(l => frag.appendChild(connLogDomNode(l)));
     el.appendChild(frag);
 }
 
-// Append new lines to the model and patch the DOM incrementally: remove
-// trimmed head nodes, append one div per new line. Falls back to a full
-// rebuild when a filter is active or the element has no line nodes yet.
-function connLogAppend(el, lines) {
-    connLogLines.push(...lines);
-    let trimmed = 0;
-    if (connLogLines.length > MAX_CONN_LOG_LINES) {
-        trimmed = connLogLines.length - MAX_CONN_LOG_LINES;
-        connLogLines.splice(0, trimmed);
+// Upsert fetched entries into the model and patch the DOM incrementally:
+// events with a known seq (in-flight -> terminal updates) replace their line
+// in place, new seqs append, and the oldest head lines are trimmed. Falls
+// back to a full rebuild when a filter is active, the element has no line
+// nodes yet, or an entry would land out of seq order.
+function connLogApply(el, entries) {
+    const lastSeq = connLogLines.length ? connLogLines[connLogLines.length - 1].seq : 0;
+    let needFull = connLogFilterQuery || connLogErrorsOnly || el.firstElementChild === null;
+    for (const l of entries) {
+        if (connLogLines.findIndex(x => x.seq === l.seq) < 0 && l.seq < lastSeq) {
+            needFull = true;
+            break;
+        }
     }
-    if (connLogFilterQuery || connLogErrorsOnly || el.firstElementChild === null) {
+    if (needFull) {
+        entries.forEach(l => {
+            const i = connLogLines.findIndex(x => x.seq === l.seq);
+            if (i >= 0) connLogLines[i] = l;
+            else connLogLines.push(l);
+        });
+        connLogLines.sort((a, b) => a.seq - b.seq);
+        if (connLogLines.length > MAX_CONN_LOG_LINES) {
+            connLogLines.splice(0, connLogLines.length - MAX_CONN_LOG_LINES);
+        }
         connLogRenderAll(el);
         return;
     }
-    for (let i = 0; i < trimmed && el.firstChild; i++) {
-        el.removeChild(el.firstChild);
-    }
-    const frag = document.createDocumentFragment();
-    lines.forEach(l => {
-        const div = document.createElement('div');
-        div.textContent = l.text;
-        if (l.err) div.className = 'conn-log-err';
-        frag.appendChild(div);
+    const added = [];
+    entries.forEach(l => {
+        const i = connLogLines.findIndex(x => x.seq === l.seq);
+        if (i >= 0) {
+            connLogLines[i] = l;
+            const node = el.children[i];
+            if (node) {
+                node.textContent = l.text;
+                node.className = l.err ? 'conn-log-err' : (l.active ? 'conn-log-active' : '');
+            }
+        } else {
+            connLogLines.push(l);
+            added.push(l);
+        }
     });
-    el.appendChild(frag);
+    if (connLogLines.length > MAX_CONN_LOG_LINES) {
+        const trimmed = connLogLines.length - MAX_CONN_LOG_LINES;
+        connLogLines.splice(0, trimmed);
+        for (let i = 0; i < trimmed && el.firstChild; i++) {
+            el.removeChild(el.firstChild);
+        }
+    }
+    if (added.length) {
+        added.sort((a, b) => a.seq - b.seq);
+        const frag = document.createDocumentFragment();
+        added.forEach(l => frag.appendChild(connLogDomNode(l)));
+        el.appendChild(frag);
+    }
 }
 
 // Filter entry point for the logs page.
@@ -3744,8 +3779,8 @@ async function fetchConnections(incremental) {
     try {
         let url = './api/connections';
         const params = [];
-        if (incremental && connLogLastSeq > 0 && !(connLogPreset && connLogPreset.kind === 'fwdKey')) {
-            params.push('after=' + connLogLastSeq);
+        if (incremental && connLogCursor > 0 && !(connLogPreset && connLogPreset.kind === 'fwdKey')) {
+            params.push('after=' + connLogCursor);
         }
         if (connLogPreset && connLogPreset.kind === 'fwdKey') {
             // Server-side chain filter: full snapshot each time, no seq cursor.
@@ -3757,9 +3792,9 @@ async function fetchConnections(incremental) {
         const data = await res.json();
         if (data.boot !== connLogBoot) {
             // Server restarted: seq cursor belongs to the old process.
-            const hadCursor = connLogLastSeq > 0;
+            const hadCursor = connLogCursor > 0;
             connLogBoot = data.boot;
-            connLogLastSeq = 0;
+            connLogCursor = 0;
             if (hadCursor) {
                 fetchConnections(false);
                 return;
@@ -3772,12 +3807,12 @@ async function fetchConnections(incremental) {
             connLogLines = [];
             el.textContent = '';
         }
+        if (data.version) connLogCursor = data.version;
         if (!data.logs || data.logs.length === 0) {
             if (data.stale) connLogRenderAll(el);
             return;
         }
-        connLogAppend(el, data.logs.map(connLogFormatEntry));
-        connLogLastSeq = data.logs[data.logs.length - 1].seq;
+        connLogApply(el, data.logs.map(connLogFormatEntry));
         // Only auto-scroll if checkbox is checked
         const autoScrollCheckbox = document.getElementById('log-auto-scroll');
         if (!autoScrollCheckbox || autoScrollCheckbox.checked) {
@@ -3858,6 +3893,7 @@ async function openLogsPopup() {
                     min-height: 0;
                 }
                 .log-line { padding: 2px 0; }
+                .log-line.active { color: #d29922; }
                 .log-line.ok { color: #3fb950; }
                 .log-line.fail, .log-line.reject { color: #f85149; }
                 .log-time { color: #8b949e; margin-right: 8px; }
@@ -3921,6 +3957,7 @@ async function openLogsPopup() {
                     <label data-i18n="logs.filterStatus">状态</label>
                     <select id="pip-filter-status">
                         <option value="" data-i18n="logs.filterAll">全部</option>
+                        <option value="active" data-i18n="logs.filterActive">进行中</option>
                         <option value="ok">OK</option>
                         <option value="fail">Fail</option>
                         <option value="reject">Reject</option>
@@ -3961,18 +3998,19 @@ async function openLogsPopup() {
             const countEl = pipWindow.document.getElementById('pip-count');
             const autoScrollEl = pipWindow.document.getElementById('pip-autoscroll');
             const baseUrl = new URL('./', document.baseURI).href.replace(/\/$/, '');
-            let lastSeq = 0;
+            let pipLogCursor = 0;
             let pipLogBoot = null;
             let logCount = 0;
+            const pipLogNodes = new Map(); // seq -> line div, for in-place updates
 
-            function appendLog(e) {
+            function renderLogLine(div, e) {
                 const date = new Date(e.time);
                 const hours = String(date.getHours()).padStart(2, '0');
                 const minutes = String(date.getMinutes()).padStart(2, '0');
                 const seconds = String(date.getSeconds()).padStart(2, '0');
                 const ms = String(date.getMilliseconds()).padStart(3, '0');
                 const time = `${hours}:${minutes}:${seconds}.${ms}`;
-                const icon = e.status === 'ok' ? '✓' : '✗';
+                const icon = e.status === 'active' ? '…' : (e.status === 'ok' ? '✓' : '✗');
                 const inbound = e.inbound || '';
                 const dstDisplay = connDstText(e);
                 let target = e.rule || e.proxy || 'DIRECT';
@@ -3984,24 +4022,35 @@ async function openLogsPopup() {
 
                 const searchFields = [e.dstAddr, e.originalDstAddr, e.dialAddr, e.rule, e.proxy, e.actualProxy, e.inbound, e.protocol, e.error, target].filter(Boolean).join(' ');
 
-                const div = pipWindow.document.createElement('div');
                 div.className = `log-line ${e.status}`;
+                div.setAttribute('data-seq', String(e.seq));
                 div.setAttribute('data-status', e.status);
                 div.setAttribute('data-protocol', e.protocol || '');
                 div.setAttribute('data-search', searchFields.toLowerCase());
                 div.innerHTML = `<span class="log-time">[${time}]</span><span class="log-icon">${text.charAt(0)}</span>${text.substring(2)}`;
+            }
+
+            // Upsert by seq: an in-flight line is rewritten in place when its
+            // terminal state arrives; unknown seqs append a new line.
+            function upsertLog(e) {
+                let div = pipLogNodes.get(e.seq);
+                if (div) {
+                    renderLogLine(div, e);
+                    return;
+                }
+                div = pipWindow.document.createElement('div');
+                renderLogLine(div, e);
                 logsEl.appendChild(div);
+                pipLogNodes.set(e.seq, div);
                 logCount++;
                 // Trim oldest logs to prevent unbounded DOM growth
                 const MAX_PIP_LOGS = 1000;
                 while (logsEl.children.length > MAX_PIP_LOGS) {
-                    logsEl.removeChild(logsEl.firstChild);
+                    const first = logsEl.firstChild;
+                    const seq = first.getAttribute ? first.getAttribute('data-seq') : null;
+                    if (seq) pipLogNodes.delete(Number(seq));
+                    logsEl.removeChild(first);
                 }
-                countEl.textContent = i18n.t('pip.logCount').replace('{}', logCount);
-                // Apply current filters to new entry
-                applyFilters();
-                // Scroll to bottom after each log for real-time updates
-                scrollToBottom();
             }
 
             function applyFilters() {
@@ -4026,14 +4075,14 @@ async function openLogsPopup() {
             async function fetchLogs(full) {
                 try {
                     let url = baseUrl + '/api/connections';
-                    if (!full && lastSeq > 0) url += '?after=' + lastSeq;
+                    if (!full && pipLogCursor > 0) url += '?after=' + pipLogCursor;
                     const res = await fetch(url);
                     if (!res.ok) throw new Error('status ' + res.status);
                     const data = await res.json();
                     if (data.boot !== pipLogBoot) {
-                        // Server restarted: our seq cursor is invalid.
+                        // Server restarted: our cursor is invalid.
                         pipLogBoot = data.boot;
-                        lastSeq = 0;
+                        pipLogCursor = 0;
                         fetchLogs(true);
                         return;
                     }
@@ -4043,9 +4092,11 @@ async function openLogsPopup() {
                         // as a full load to avoid duplicating lines.
                         full = true;
                     }
+                    if (data.version) pipLogCursor = data.version;
                     if (!data.logs || data.logs.length === 0) {
                         if (full) {
                             logsEl.textContent = i18n.t('pip.noLogs');
+                            pipLogNodes.clear();
                             logCount = 0;
                             countEl.textContent = i18n.t('pip.logCount').replace('{}', 0);
                         }
@@ -4053,13 +4104,12 @@ async function openLogsPopup() {
                     }
                     if (full) {
                         logsEl.textContent = '';
+                        pipLogNodes.clear();
                         logCount = 0;
                     }
-                    data.logs.forEach(e => {
-                        appendLog(e);
-                        lastSeq = e.seq;
-                    });
-                    // Use setTimeout to ensure DOM is fully updated before scrolling
+                    data.logs.forEach(e => upsertLog(e));
+                    countEl.textContent = i18n.t('pip.logCount').replace('{}', logCount);
+                    applyFilters();
                     setTimeout(() => scrollToBottom(), 50);
                 } catch (err) {
                     console.error('PiP fetch error:', err);
@@ -4070,8 +4120,8 @@ async function openLogsPopup() {
             pipWindow.document.getElementById('pip-refresh').onclick = () => fetchLogs(true);
             pipWindow.document.getElementById('pip-clear').onclick = () => {
                 logsEl.textContent = i18n.t('pip.noLogs');
+                pipLogNodes.clear();
                 logCount = 0;
-                lastSeq = 0;
                 countEl.textContent = i18n.t('pip.logCount').replace('{}', 0);
             };
 

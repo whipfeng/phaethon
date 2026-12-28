@@ -2171,12 +2171,11 @@ func (s *AdminServer) NotifyGroupHealth(groupName string, snap map[string]config
 }
 
 func (s *AdminServer) apiConnections(w http.ResponseWriter, r *http.Request) {
-	version := connlog.GetVersion()
 	fwdKey := r.URL.Query().Get("fwdKey")
 	afterStr := r.URL.Query().Get("after")
 	if afterStr != "" {
 		if after, err := strconv.ParseUint(afterStr, 10, 64); err == nil {
-			logs, stale := connlog.GetLogsAfterSeq(after)
+			logs, version, stale := connlog.GetLogsSince(after)
 			jsonResponse(w, map[string]interface{}{
 				"version": version,
 				"boot":    db.BootVersion(),
@@ -2186,11 +2185,12 @@ func (s *AdminServer) apiConnections(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	logs, version, _ := connlog.GetLogsSince(0)
 	jsonResponse(w, map[string]interface{}{
 		"version": version,
 		"boot":    db.BootVersion(),
 		"stale":   true,
-		"logs":    filterLogsByFwdKey(connlog.GetLogs(), fwdKey),
+		"logs":    filterLogsByFwdKey(logs, fwdKey),
 	})
 }
 

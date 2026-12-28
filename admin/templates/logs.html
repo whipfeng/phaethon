@@ -86,7 +86,7 @@
                 connLogLines = [];
                 const el = document.getElementById('conn-logs');
                 if (el) el.textContent = '';
-                connLogLastSeq = 0;
+                connLogCursor = 0;
                 fetchConnections(false);
             }
             setConnLogFilter('');

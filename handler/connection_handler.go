@@ -358,6 +358,7 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 			return
 		}
 		util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-SUCCESS] [%s] local dial SUCCESS", connID)
+		rec.SetDialAddr(dialAddr)
 	} else if proxy != nil && strings.ToUpper(proxy.Type) != config.ProxyDIRECT {
 		util.LogModuleInfo("handler", "[HANDLECONN-PROXY-DIAL] [%s] ENTER proxy dial branch: proxy=%s type=%s dst=%s:%d v2=%v", connID, proxy.Name, proxy.Type, resolvedAddr, resolvedPort, proxy.V2)
 		targetConn, err = dialer.ChainDialWithID(proxy, resolvedAddr, resolvedPort, connID)
@@ -398,6 +399,7 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 			}
 			util.LogModuleDebug("handler", "[TCP-DEBUG] [%s] resolved %s -> %s", connID, resolvedAddr, dialAddr)
 		}
+		rec.SetDialAddr(dialAddr)
 		// Phaethon patch #13: Mesh IP destinations use mesh routing (MeshDial)
 		// instead of OS network stack direct dial. Mesh destinations (the
 		// configured mesh network, 100.0.0.0/8 by default) are not routable via
@@ -409,17 +411,17 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 			targetConn, fwdKey, err = dialer.MeshDial(dialAddr, resolvedPort, srcAddr, inbound, modeBMapping)
 			if err != nil {
 				util.LogModuleWarn("handler", "[%s] [%s] mesh dial %s:%d fail: %v", inbound, connID, dialAddr, resolvedPort, err)
-				rec.SetDialAddr(dialAddr).Fail(err)
+				rec.Fail(err)
 				return
 			}
-			rec.SetDialAddr(dialAddr).SetVia(meshEgressNode(net.ParseIP(srcAddr), ip)).SetFwdKey(fwdKey)
+			rec.SetVia(meshEgressNode(net.ParseIP(srcAddr), ip)).SetFwdKey(fwdKey)
 			util.LogModuleDebug("handler", "[TCP-DEBUG] [%s] mesh dial success, starting relay", connID)
 		} else {
 			util.LogModuleDebug("handler", "[TCP-DEBUG] [%s] dialing tcp %s:%d", connID, dialAddr, resolvedPort)
 			targetConn, err = dialer.DialRouteAware("tcp", net.JoinHostPort(dialAddr, fmt.Sprintf("%d", resolvedPort)))
 			if err != nil {
 				util.LogModuleWarn("handler", "[%s] [%s] direct dial %s:%d fail: %v", inbound, connID, dialAddr, resolvedPort, err)
-				rec.SetDialAddr(dialAddr).Fail(err)
+				rec.Fail(err)
 				return
 			}
 			util.LogModuleDebug("handler", "[TCP-DEBUG] [%s] direct dial success, starting relay", connID)
@@ -615,15 +617,13 @@ func (h *ConnectionHandler) HandleUDPConn(netstackConn net.Conn, srcAddr string,
 			rec.SetDialAddr(dialIP.String()).Fail(err)
 			return
 		}
+		rec.SetDialAddr(dialIP.String())
 	}
 	defer targetConn.Close()
 
 	// Use the resolved IP for the destination address.
 	dstUDPAddr := &net.UDPAddr{IP: dialIP, Port: resolvedPort}
 	util.LogModuleDebug("handler", "[%s] [%s] udp %s:%d -> %s", inbound, connID, resolvedAddr, resolvedPort, proxyDesc(proxy))
-	if localNodeDomain {
-		rec.SetDialAddr("127.0.0.1")
-	}
 	rec.Establish(connID, proxy, proxy.IsDirect())
 
 	relayUDP(netstackConn, targetConn, dstUDPAddr)

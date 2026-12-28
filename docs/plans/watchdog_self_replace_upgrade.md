@@ -144,10 +144,10 @@ Windows（`externalUpgradeSwap=true`）的升级流程：
    `PHAETHON_UPGRADER=1` 启动（`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`，
    不继承 worker/handoff/updater 环境变量），随后立即退出；
 3. updater 从自己的镜像运行，**不映射 `phaethon.exe`**。它先等待旧 watchdog 与
-   旧 worker 的 PID 退出、实例锁释放；替换时先把当前 exe 复制为备份，再用
-   rename（`MoveFileEx(REPLACE_EXISTING)`）把 `.new` 直接覆盖到稳定路径——不在
-   替换前移走 exe，因此 `.new` 被锁/失败时旧 exe 原地不动，稳定路径任一刻都是
-   旧版或新版、永不缺失；
+   旧 worker 的 PID 退出、实例锁释放；替换时先把 `phaethon.exe` 改名为备份，再把
+   `.new` 改名为 `phaethon.exe`——Windows 允许重命名正在运行/仍被引用的镜像并
+   在原路径创建新文件，但不允许 `ReplaceFileW`/直接覆盖（会 `Access denied`，
+   旧进程对象被父进程持有句柄时尤甚）。第二步失败立即把备份改回，稳定路径不缺失；
 4. 替换成功后复用 watchdog handoff 协议启动新 watchdog：新 worker ready 且版本
    等于目标版本 → 写成功状态、清请求/marker；失败 → 恢复备份、清请求、重启旧
    watchdog 并记录 `failed-rolled-back`；
@@ -167,10 +167,12 @@ Windows（`externalUpgradeSwap=true`）的升级流程：
 
 ### 2026-12-28 win 现场补充
 
-win 节点反复在替换阶段失败（`Access is denied` / 稳定路径缺失），最终定位为
-该机仍在运行 360 安全卫士：过滤驱动 `360AntiSteal`/`360Box64`/`360FsFlt` 与
-`ZhuDongFangYu.exe` 主动防御在替换可执行文件时拦截/造成半失败；vm 与 qgw 无
-该过滤驱动，相同版本升级正常。若目标机装有此类安全软件，应先把部署目录加入
-信任/白名单，或升级期间关闭主动防御；代码侧的非破坏式替换与恢复逻辑保证即使
-被拦截也不会再出现“旧 exe 被移走、节点无法启动”的状态。
+win 节点反复在替换阶段失败（`Access is denied`）。最终实测定位：Windows 对
+正在运行/仍被引用的可执行文件拒绝原地覆盖（`ReplaceFileW` 与
+`MoveFileEx(REPLACE_EXISTING)` 均 `Access denied`；旧 watchdog 进程退出后，
+若其父进程仍持有进程句柄，镜像仍被引用），但允许“先改名旧 exe 到备份、再把
+`.new` 改名到稳定路径”。vm 与 qgw 的 watchdog 由 handoff 接管、无残留父句柄，
+所以旧路径未触发该条件。修复后的 Windows 替换统一采用两步 rename + 失败立即
+恢复备份；不再调用 `ReplaceFileW`，也不再对已存在 exe 做直接覆盖。360 安全
+卫士虽在 win 上运行，但实测不影响该 rename 流程，不是根因。
 

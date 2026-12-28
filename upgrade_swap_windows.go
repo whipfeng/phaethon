@@ -4,7 +4,6 @@ package main
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"time"
 
@@ -20,79 +19,60 @@ const (
 
 // installBinary replaces exe with newPath on Windows.
 //
-// The stable path is never renamed away. The current executable is preserved
-// as a copy at backupPath first, then the staged binary is renamed directly
-// over the stable path via MoveFileEx(REPLACE_EXISTING). Unlike ReplaceFileW —
-// whose failure can leave the replaced file moved aside and the stable path
-// missing — a failed replace leaves the old executable in place, so a locked
-// staged binary (AV scan, sharing violation) fails the upgrade safely and
-// rollback simply restarts the existing binary.
+// Windows allows renaming a running/mapped executable aside and creating a new
+// file at the freed name, but refuses to replace the existing executable in
+// place while its image is still referenced (MoveFileEx REPLACE_EXISTING and
+// ReplaceFileW both return Access denied; the old process object can linger
+// while a parent still holds its handle). The safe sequence is therefore:
 //
-// This runs from the detached updater process, where neither the old watchdog
-// nor its worker maps the stable executable; if they did, the replace would
-// fail safely without touching the file.
+//  1. rename exe -> backupPath (the old executable is preserved by the move);
+//  2. rename newPath -> exe.
+//
+// If step 2 fails, the backup is restored so the stable path is never left
+// absent. This runs from the detached updater process, after the old watchdog
+// and worker have exited, so no live process depends on the stable path during
+// the short window between the two renames.
 func installBinary(exe, newPath, backupPath string) error {
 	if !fileExists(exe) {
 		return recoverMissingStable(exe, newPath, backupPath)
 	}
-	if backupPath != "" && backupPath != exe {
-		if err := copyBackupFile(exe, backupPath); err != nil {
-			return &installError{err: fmt.Errorf("backup current binary: %w", err), stableUnchanged: true}
-		}
-	}
-	var lastErr error
+	var moveErr error
+	moved := false
 	for attempt := 0; attempt < swapAttempts; attempt++ {
-		if err := os.Rename(newPath, exe); err == nil {
-			return nil
+		if err := os.Rename(exe, backupPath); err == nil {
+			moved = true
+			break
 		} else {
-			lastErr = err
+			moveErr = err
 		}
 		if !fileExists(exe) {
 			return recoverMissingStable(exe, newPath, backupPath)
 		}
+		// A leftover backup at the target path (e.g. .old.last) can block the
+		// rename on some systems; clear it and retry.
+		if fileExists(backupPath) {
+			_ = os.Remove(backupPath)
+		}
 		time.Sleep(swapRetryDelay)
 	}
-	util.LogModuleWarn("main", "watchdog: replace stable binary failed after %d attempts: %v", swapAttempts, lastErr)
-	if !fileExists(exe) {
-		return recoverMissingStable(exe, newPath, backupPath)
+	if !moved {
+		return &installError{err: fmt.Errorf("move current binary aside: %w", moveErr), stableUnchanged: true}
 	}
-	return &installError{err: fmt.Errorf("replace stable binary: %w", lastErr), stableUnchanged: true}
-}
 
-// copyBackupFile writes a durable copy of the current executable at dst so the
-// old version survives an interrupted replace. The existing backup path is
-// overwritten atomically via a sibling temp file when possible.
-func copyBackupFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
+	var putErr error
+	for attempt := 0; attempt < swapAttempts; attempt++ {
+		if err := os.Rename(newPath, exe); err == nil {
+			return nil
+		} else {
+			putErr = err
+		}
+		time.Sleep(swapRetryDelay)
 	}
-	defer in.Close()
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
-	if err != nil {
-		return err
+	// The stable path is currently absent; put the backup back.
+	if restoreErr := restoreStableFromBackup(exe, backupPath); restoreErr != nil {
+		return &installError{err: fmt.Errorf("install staged binary: %w (restore failed: %v)", putErr, restoreErr), stableUnchanged: false}
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := out.Sync(); err != nil {
-		out.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	_ = os.Chmod(tmp, 0755)
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return &installError{err: fmt.Errorf("install staged binary: %w", putErr), stableUnchanged: true}
 }
 
 // recoverMissingStable puts a usable executable back at the stable path when it
@@ -142,6 +122,6 @@ func restoreStableFromBackup(exe, backupPath string) error {
 	return fmt.Errorf("no backup candidate to restore")
 }
 
-// syncParentDir is a no-op on Windows; the rename itself is the durable
-// metadata operation and directory handles are not fsync-able portably.
+// syncParentDir is a no-op on Windows; the renames are the durable metadata
+// operations and directory handles are not fsync-able portably.
 func syncParentDir(path string) {}

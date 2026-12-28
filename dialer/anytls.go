@@ -12,6 +12,8 @@ import (
 	"anytls/proxy/padding"
 	"anytls/proxy/session"
 	utls "github.com/refraction-networking/utls"
+	M "github.com/sagernet/sing/common/metadata"
+	uot "github.com/sagernet/sing/common/uot"
 
 	"phaethon/util"
 )
@@ -31,6 +33,48 @@ func (d *AnyTLSDialer) DialContext(ctx context.Context, dstAddr string, dstPort 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	client := d.newSession(ctx)
+	stream, err := client.CreateStream(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("anytls: create stream fail: %w", err)
+	}
+	if err := writeSocksAddr(stream, dstAddr, dstPort); err != nil {
+		stream.Close()
+		return nil, fmt.Errorf("anytls: write destination fail: %w", err)
+	}
+	util.LogModuleDebug("anytls", "Connecting %s via %s:%d", dstAddr, d.Proxy.Server, d.Proxy.Port)
+	return stream, nil
+}
+
+// DialPacket opens one session stream addressed to the UoT magic destination and
+// speaks sing-box UoT on it. The AnyTLS reference server maps that destination
+// to UDP-over-TCP, so this is the protocol's standard UDP path.
+func (d *AnyTLSDialer) DialPacket() (net.PacketConn, error) {
+	sessionCtx := context.Background()
+	client := d.newSession(sessionCtx)
+	dialCtx, cancel := context.WithTimeout(sessionCtx, 30*time.Second)
+	defer cancel()
+	stream, err := client.CreateStream(dialCtx)
+	if err != nil {
+		return nil, fmt.Errorf("anytls-udp: create stream fail: %w", err)
+	}
+	if err := writeSocksAddr(stream, uot.MagicAddress, 0); err != nil {
+		stream.Close()
+		return nil, fmt.Errorf("anytls-udp: write magic destination fail: %w", err)
+	}
+	// Destination is ignored by the server when IsConnect is false (every packet
+	// carries its own address); it only has to be a encodable placeholder.
+	req := uot.Request{IsConnect: false, Destination: M.Socksaddr{Fqdn: "uot.invalid"}}
+	if err := uot.WriteRequest(stream, req); err != nil {
+		stream.Close()
+		return nil, fmt.Errorf("anytls-udp: write uot request fail: %w", err)
+	}
+	util.LogModuleDebug("anytls", "UDP (UoT) via %s:%d", d.Proxy.Server, d.Proxy.Port)
+	return uot.NewConn(stream, req), nil
+}
+
+// newSession builds the outer TLS session client. The session dies with ctx.
+func (d *AnyTLSDialer) newSession(ctx context.Context) *session.Client {
 	sni := d.Proxy.Sni
 	if sni == "" {
 		sni = d.Proxy.Servername
@@ -75,7 +119,7 @@ func (d *AnyTLSDialer) DialContext(ctx context.Context, dstAddr string, dstPort 
 		return tlsConn, nil
 	}
 
-	client := session.NewClient(ctx, func(dctx context.Context) (net.Conn, error) {
+	return session.NewClient(ctx, func(dctx context.Context) (net.Conn, error) {
 		conn, err := dialOut(dctx)
 		if err != nil {
 			return nil, err
@@ -87,16 +131,6 @@ func (d *AnyTLSDialer) DialContext(ctx context.Context, dstAddr string, dstPort 
 		return conn, nil
 	}, &padding.DefaultPaddingFactory,
 		30*time.Second, 30*time.Second, 0, true)
-	stream, err := client.CreateStream(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("anytls: create stream fail: %w", err)
-	}
-	if err := writeSocksAddr(stream, dstAddr, dstPort); err != nil {
-		stream.Close()
-		return nil, fmt.Errorf("anytls: write destination fail: %w", err)
-	}
-	util.LogModuleDebug("anytls", "Connecting %s via %s:%d", dstAddr, d.Proxy.Server, d.Proxy.Port)
-	return stream, nil
 }
 
 // anytlsALPN mirrors Chrome's default offer. The subscription usually only

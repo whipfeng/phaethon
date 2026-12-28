@@ -687,6 +687,8 @@ func NewUDPDialer(proxy *config.Proxy) UDPDialer {
 		return &TrojanDialer{BaseDialer: BaseDialer{Proxy: proxy}}
 	case config.ProxyHYSTERIA2:
 		return &Hysteria2Dialer{BaseDialer: BaseDialer{Proxy: proxy}}
+	case config.ProxyANYTLS:
+		return &AnyTLSDialer{BaseDialer: BaseDialer{Proxy: proxy}}
 	default:
 		return &stubUDPDialer{name: proxy.Type}
 	}

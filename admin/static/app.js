@@ -4106,6 +4106,10 @@ async function openLogsPopup() {
                         logsEl.textContent = '';
                         pipLogNodes.clear();
                         logCount = 0;
+                    } else if (!logsEl.querySelector('.log-line')) {
+                        // Placeholder text (e.g. after Clear) must not stay
+                        // ahead of newly arriving lines.
+                        logsEl.textContent = '';
                     }
                     data.logs.forEach(e => upsertLog(e));
                     countEl.textContent = i18n.t('pip.logCount').replace('{}', logCount);

@@ -247,6 +247,8 @@ func TestCleanupUpdaterResidue(t *testing.T) {
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "phaethon.exe")
 	for _, name := range []string{
+		"phaethon-updater.exe",
+		"phaethon-updater.exe.tmp",
 		"phaethon-updater-111.exe",
 		"phaethon-updater-222.exe",
 		"phaethon.exe",
@@ -256,16 +258,43 @@ func TestCleanupUpdaterResidue(t *testing.T) {
 		writeFile(t, filepath.Join(dir, name), "x")
 	}
 	cleanupUpdaterResidue(exe)
-	if _, err := os.Stat(filepath.Join(dir, "phaethon-updater-111.exe")); !os.IsNotExist(err) {
-		t.Fatal("stale updater copy not removed")
-	}
-	if _, err := os.Stat(filepath.Join(dir, "phaethon-updater-222.exe")); !os.IsNotExist(err) {
-		t.Fatal("stale updater copy not removed")
+	for _, gone := range []string{
+		"phaethon-updater.exe",
+		"phaethon-updater.exe.tmp",
+		"phaethon-updater-111.exe",
+		"phaethon-updater-222.exe",
+	} {
+		if _, err := os.Stat(filepath.Join(dir, gone)); !os.IsNotExist(err) {
+			t.Fatalf("%s not removed: %v", gone, err)
+		}
 	}
 	for _, keep := range []string{"phaethon.exe", "phaethon.exe.old", "other-updater-333.exe"} {
 		if _, err := os.Stat(filepath.Join(dir, keep)); err != nil {
 			t.Fatalf("%s should be kept: %v", keep, err)
 		}
+	}
+}
+
+func TestStageUpdaterUsesFixedNameAndReplacesExisting(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "phaethon.exe")
+	writeFile(t, exe, "watchdog-binary")
+	fixed := filepath.Join(dir, "phaethon-updater.exe")
+	writeFile(t, fixed, "stale-updater")
+	writeFile(t, fixed+".tmp", "stale-tmp")
+
+	got, err := stageUpdaterBinary(exe)
+	if err != nil {
+		t.Fatalf("stageUpdaterBinary: %v", err)
+	}
+	if got != fixed {
+		t.Fatalf("updater path = %q, want fixed %q", got, fixed)
+	}
+	if body := readFile(t, fixed); body != "watchdog-binary" {
+		t.Fatalf("updater content = %q, want watchdog-binary", body)
+	}
+	if _, err := os.Stat(fixed + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("temp updater file survived: %v", err)
 	}
 }
 

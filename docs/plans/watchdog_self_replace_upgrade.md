@@ -139,7 +139,8 @@ Windows 上 watchdog 自己就是从稳定路径 `phaethon.exe` 运行的，`Rep
 Windows（`externalUpgradeSwap=true`）的升级流程：
 
 1. 旧 watchdog 仍负责停 worker、安装资产、写 marker；
-2. 它把**自己**复制成同目录的 `phaethon-updater-<pid>.exe`，以
+2. 它把**自己**复制成同目录固定名 `phaethon-updater.exe`（先写 `.tmp` 再
+   rename 覆盖，停 worker 之前完成；失败即中止升级、不打断服务），以
    `PHAETHON_UPGRADER=1` 启动（`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`，
    不继承 worker/handoff/updater 环境变量），随后立即退出；
 3. updater 从自己的镜像运行，**不映射 `phaethon.exe`**。它先等待旧 watchdog 与
@@ -151,8 +152,9 @@ Windows（`externalUpgradeSwap=true`）的升级流程：
    等于目标版本 → 写成功状态、清请求/marker；失败 → 恢复备份、清请求、重启旧
    watchdog 并记录 `failed-rolled-back`；
 5. 进程任意时刻被杀：稳定路径只会是旧版或新版；残留的 upgrade-request/marker 由
-   下一个 watchdog 启动时幂等完成或回滚；残留 `*-updater-*.exe` 在启动 30s 后
-   及下次打包替换前清理。
+   下一个 watchdog 启动时幂等完成或回滚；固定名 `phaethon-updater.exe` 及其
+   `.tmp`（以及历史 `*-updater-<pid>.exe`）在启动 30s 后及下次替换前清理。
+   固定名便于把 helper 一次性加入防火墙/AV 白名单；升级串行执行，无需按 PID 区分。
 
 ### 纵深防御
 

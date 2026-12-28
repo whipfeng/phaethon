@@ -147,23 +147,29 @@ func buildUpdaterEnv(src []string, p updaterParams) []string {
 	)
 }
 
+// updaterPathFor returns the fixed helper binary path next to the stable
+// executable (phaethon-updater.exe). A fixed name keeps security-software
+// allowlists stable across upgrades; the helper is staged via a temp file and
+// renamed into place before it is started.
 func updaterPathFor(exe string) string {
 	dir := filepath.Dir(exe)
 	base := filepath.Base(exe)
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
-	return filepath.Join(dir, fmt.Sprintf("%s-updater-%d%s", stem, os.Getpid(), ext))
+	return filepath.Join(dir, stem+"-updater"+ext)
 }
 
-// cleanupUpdaterResidue removes updater copies left behind by finished or
-// interrupted upgrades. A still-running updater is locked on Windows, so the
-// remove simply fails and is retried on a later start.
+// cleanupUpdaterResidue removes the staged updater copy and temp file left
+// behind by finished or interrupted upgrades, plus legacy per-PID updater
+// copies. A still-running updater is locked on Windows, so the remove simply
+// fails and is retried on a later start.
 func cleanupUpdaterResidue(exe string) {
 	dir := filepath.Dir(exe)
 	base := filepath.Base(exe)
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
-	prefix := stem + "-updater-"
+	fixed := stem + "-updater" + ext
+	legacyPrefix := stem + "-updater-"
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -173,7 +179,8 @@ func cleanupUpdaterResidue(exe string) {
 			continue
 		}
 		name := ent.Name()
-		if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ext) {
+		if name == fixed || name == fixed+".tmp" ||
+			(strings.HasPrefix(name, legacyPrefix) && strings.HasSuffix(name, ext)) {
 			_ = os.Remove(filepath.Join(dir, name))
 		}
 	}
@@ -182,41 +189,43 @@ func cleanupUpdaterResidue(exe string) {
 func stageUpdaterBinary(exe string) (string, error) {
 	cleanupUpdaterResidue(exe)
 	dst := updaterPathFor(exe)
+	tmp := dst + ".tmp"
+	_ = os.Remove(tmp)
 	src, err := os.Open(exe)
 	if err != nil {
 		return "", fmt.Errorf("open watchdog binary: %w", err)
 	}
 	defer src.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
 	if err != nil {
 		return "", fmt.Errorf("create updater binary: %w", err)
 	}
 	if _, err := io.Copy(out, src); err != nil {
 		out.Close()
-		_ = os.Remove(dst)
+		_ = os.Remove(tmp)
 		return "", fmt.Errorf("copy updater binary: %w", err)
 	}
 	if err := out.Sync(); err != nil {
 		out.Close()
-		_ = os.Remove(dst)
+		_ = os.Remove(tmp)
 		return "", fmt.Errorf("sync updater binary: %w", err)
 	}
 	if err := out.Close(); err != nil {
-		_ = os.Remove(dst)
+		_ = os.Remove(tmp)
 		return "", fmt.Errorf("close updater binary: %w", err)
 	}
-	_ = os.Chmod(dst, 0755)
+	_ = os.Chmod(tmp, 0755)
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("rename updater binary: %w", err)
+	}
 	return dst, nil
 }
 
-// spawnUpgradeUpdater starts the detached updater copy and returns immediately.
-// The caller (old watchdog) must exit right after so it releases the stable
-// executable mapping.
-func spawnUpgradeUpdater(exe, newPath, backupPath, target, oldVersion string, workerPID int) error {
-	updaterPath, err := stageUpdaterBinary(exe)
-	if err != nil {
-		return err
-	}
+// spawnUpgradeUpdater starts the already-staged detached updater copy and
+// returns immediately. The caller (old watchdog) must exit right after so it
+// releases the stable executable mapping.
+func spawnUpgradeUpdater(updaterPath, exe, newPath, backupPath, target, oldVersion string, workerPID int) error {
 	p := updaterParams{
 		Exe:        exe,
 		New:        newPath,
@@ -229,7 +238,6 @@ func spawnUpgradeUpdater(exe, newPath, backupPath, target, oldVersion string, wo
 	env := buildUpdaterEnv(os.Environ(), p)
 	devnull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
-		_ = os.Remove(updaterPath)
 		return fmt.Errorf("open %s: %w", os.DevNull, err)
 	}
 	defer devnull.Close()
@@ -239,7 +247,6 @@ func spawnUpgradeUpdater(exe, newPath, backupPath, target, oldVersion string, wo
 		Sys:   detachedProcSys(),
 	})
 	if err != nil {
-		_ = os.Remove(updaterPath)
 		return fmt.Errorf("start updater: %w", err)
 	}
 	upgradeLog("updater spawned: pid=%d path=%s target=%s", proc.Pid, updaterPath, target)
@@ -260,7 +267,7 @@ func runUpgradeUpdaterWith(p updaterParams, h updaterHooks) int {
 	upgradeLog("updater start: pid=%d target=%s old=%s exe=%s", os.Getpid(), p.Target, p.OldVersion, p.Exe)
 
 	// The old watchdog and its worker both map the stable executable until
-	// they exit; wait for them so ReplaceFileW can replace it in one call.
+	// they exit; wait for them so the direct replace lands on an unmapped file.
 	if h.waitGone != nil && p.ParentPID > 0 {
 		if !h.waitGone(p.ParentPID, updaterWaitParentTimeout) {
 			upgradeLog("updater: parent watchdog %d still alive after %v; aborting without touching %s",

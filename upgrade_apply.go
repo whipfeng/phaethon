@@ -607,6 +607,20 @@ func tryApplyUpgrade(exe string, cp *childProcess, pid int, stopping *atomic.Boo
 		upgradeLog("staged assets: target=%s count=%d", req.Version, len(assetMarkers))
 	}
 
+	// Stage the Windows updater helper before interrupting service: a locked
+	// or unwritable updater path must abort here, not after the worker stops.
+	updaterPath := ""
+	if externalUpgradeSwap {
+		updaterPath, err = stageUpdaterBinary(exe)
+		if err != nil {
+			_ = os.Remove(newPath)
+			removeStagedAssets(assetMarkers)
+			failUpgradeBeforeSwap(current, req, fmt.Errorf("stage updater: %w", err))
+			return nil, 0, true, false
+		}
+		upgradeLog("staged updater: path=%s", updaterPath)
+	}
+
 	// Choose the backup path before writing the marker: repair-on-startup
 	// must know where the previous executable went.
 	backupPath := prepareBackup(exe)
@@ -622,6 +636,9 @@ func tryApplyUpgrade(exe string, cp *childProcess, pid int, stopping *atomic.Boo
 		upgradeLog("aborted before stop: shutdown requested")
 		_ = os.Remove(newPath)
 		removeStagedAssets(assetMarkers)
+		if updaterPath != "" {
+			_ = os.Remove(updaterPath)
+		}
 		_ = upgrade.ClearMarker()
 		_ = upgrade.WriteStatus(upgrade.Status{
 			Status:    upgrade.StatusIdle,
@@ -639,14 +656,12 @@ func tryApplyUpgrade(exe string, cp *childProcess, pid int, stopping *atomic.Boo
 	// Failure here is a warning only: the executable upgrade must still run.
 	installAssets(assetMarkers)
 
-	// On Windows the running watchdog itself maps the stable executable, so an
-	// in-process ReplaceFileW cannot replace it; the only alternative was a
-	// non-atomic rename-away with a window where the stable path is absent.
-	// Hand the swap to a detached updater process, which runs from its own
-	// image, waits for this watchdog to exit, and then replaces the stable
-	// path atomically.
+	// On Windows the running watchdog itself maps the stable executable, so
+	// swapping it in-process is not atomic. Hand the replacement to the
+	// pre-staged detached updater, which runs from its own image, waits for
+	// this watchdog to exit, then replaces the stable path directly.
 	if externalUpgradeSwap {
-		if err := spawnUpgradeUpdater(exe, newPath, backupPath, req.Version, Version, pid); err != nil {
+		if err := spawnUpgradeUpdater(updaterPath, exe, newPath, backupPath, req.Version, Version, pid); err != nil {
 			upgradeLog("updater spawn failed: %v", err)
 			newCp, newPid := rollbackUpgrade(exe, cp, current, req, backupPath,
 				&installError{err: fmt.Errorf("spawn updater: %w", err), stableUnchanged: true})

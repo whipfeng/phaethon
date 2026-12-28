@@ -118,9 +118,62 @@ func TestDomainSelectionStaticExclusive(t *testing.T) {
 	}
 
 	for i := 0; i < 64; i++ {
-		domain := fmt.Sprintf("host%d.example.com", i)
-		if got := m.selectEgressNodeIDForDomain(nil, domain, entries); got != "ms9" {
-			t.Fatalf("domain %s selected dynamic owner %q despite static entry", domain, got)
+		suffix := fmt.Sprintf("site%d.example.com", i)
+		if got := m.selectEgressNodeIDForDomain(nil, suffix, entries); got != "ms9" {
+			t.Fatalf("suffix %s selected dynamic owner %q despite static entry", suffix, got)
+		}
+	}
+}
+
+// TestDomainSelectionKeysByMatchedSuffix: one client's different subdomains
+// under the same advertised suffix resolve to the same owner (route identity =
+// matched suffix, not full qname).
+func TestDomainSelectionKeysByMatchedSuffix(t *testing.T) {
+	m := newTestMeshManagerWithDomains(t, "self", "100.64.1.0/24", nil)
+	ms9 := newMockPeerSender("ms9")
+	ms10 := newMockPeerSender("ms10")
+	m.topology.RegisterPeer(ms9)
+	m.topology.RegisterPeer(ms10)
+	m.topology.UpdateGossip(ms9, GossipInfo{
+		DomainSuffixes: []GossipDomainSuffix{{Suffix: "googlevideo.com", NodeID: "ms9"}},
+		ClaimedSubnets: []GossipClaimedSubnet{{Subnet: "100.64.9.0/24", NodeID: "ms9", Hop: 0}},
+	})
+	m.topology.UpdateGossip(ms10, GossipInfo{
+		DomainSuffixes: []GossipDomainSuffix{{Suffix: "googlevideo.com", NodeID: "ms10"}},
+		ClaimedSubnets: []GossipClaimedSubnet{{Subnet: "100.64.10.0/24", NodeID: "ms10", Hop: 0}},
+	})
+	m.recomputeRoutes()
+
+	src := net.ParseIP("203.0.113.88")
+	sub1, _ := m.ResolveDomainSubnet(src, "rr1---sn.googlevideo.com")
+	sub2, _ := m.ResolveDomainSubnet(src, "rr2---sn.googlevideo.com")
+	if sub1 == nil || sub2 == nil {
+		t.Fatalf("suffix not resolved: %v / %v", sub1, sub2)
+	}
+	if sub1.String() != sub2.String() {
+		t.Fatalf("subdomains of one suffix split across owners: %s vs %s", sub1, sub2)
+	}
+	// Case and trailing dot normalisation must not change the route identity.
+	sub3, _ := m.ResolveDomainSubnet(src, "RR3---SN.GoOgLeVideo.COM.")
+	if sub3 == nil || sub3.String() != sub1.String() {
+		t.Fatalf("normalised qname resolved differently: %v vs %v", sub3, sub1)
+	}
+}
+
+func TestMatchedDomainSuffix(t *testing.T) {
+	suffix := "googlevideo.com"
+	cases := []struct {
+		domain string
+		want   string
+	}{
+		{"rr1---sn.googlevideo.com", suffix},
+		{"RR1---SN.GoOgLeVideo.COM.", suffix},
+		{"googlevideo.com", suffix},
+	}
+	for _, tc := range cases {
+		got := matchedDomainSuffix(tc.domain, len(suffix))
+		if got != tc.want {
+			t.Fatalf("matchedDomainSuffix(%q, %d) = %q, want %q", tc.domain, len(suffix), got, tc.want)
 		}
 	}
 }

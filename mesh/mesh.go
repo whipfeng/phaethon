@@ -283,24 +283,26 @@ func makeSelectionKey(src net.IP, target string) selectionKey {
 }
 
 // selectEgressNodeID selects the best egress nodeID from a list of route entries.
-// Algorithm:
+// Algorithm (shared with domain routes via decideOwner):
 //  1. Static entries win outright; dynamic entries only participate when no
 //     static entry is usable.
-//  2. Sticky: a cached selection is reused while its owner is still available.
-//     Selections made under an older topology generation are dropped only after
-//     the target has been idle for stickyRebalanceGrace, so active targets stay
-//     pinned while idle ones re-hash onto newly added owners.
-//  3. Weighted hash: stable selection biased toward the cheapest path
-//     (weight = 1/cost); equal or unknown costs spread uniformly.
+//  2. Sticky: a cached selection for (src, routeKey) is reused while its owner
+//     stays available and its cost is within ownerStickyKeepRatio of the best
+//     candidate. Selections made under an older topology generation are only
+//     dropped after the target has been idle for stickyRebalanceGrace.
+//  3. Cost tier: dynamic owners more than ownerCostTierRatio worse than the
+//     best path are standby; within the tier a weighted rendezvous (capacity/
+//     cost, with a conservative prior for unknown capacity) spreads owners.
 //
-// src is the client source for the IPIP branch; nil for mesh/display lookups,
-// which keeps the dst-only selection unchanged.
+// routeKey is the route identity (canonical CIDR prefix), so every destination
+// IP under an advertised prefix from the same client sticks to one owner.
+// src is the pre-SNAT client source; nil only for display lookups.
 //
 // No online filter here: entries come from the unified route table which is
 // recomputed on topology changes, so an owner present in Entries is reachable
 // via topology (possibly multi-hop). isNodeOnline only knows direct peers and
 // would wrongly drop topology-advertised owners.
-func (m *MeshManager) selectEgressNodeID(src net.IP, targetIP net.IP, entries []RouteEntry) string {
+func (m *MeshManager) selectEgressNodeID(src net.IP, routeKey string, entries []RouteEntry) string {
 	if len(entries) == 0 {
 		return ""
 	}
@@ -328,67 +330,84 @@ func (m *MeshManager) selectEgressNodeID(src net.IP, targetIP net.IP, entries []
 		return ""
 	}
 
-	// Deterministic order: the hash→index below must not depend on gossip
-	// arrival / peer registration order, otherwise the same target can hash to
-	// a different owner after a reconnect even though both owners are present.
-	sort.Slice(available, func(i, j int) bool {
-		return available[i].NodeID < available[j].NodeID
-	})
+	return m.decideOwner(src, routeKey, available, "IP route")
+}
 
-	// Sticky: check if we have a cached selection for this (src, target).
-	key := makeSelectionKey(src, targetIP.String())
+// decideOwner runs the shared owner election for both prefix and domain
+// routes: sticky (with hysteresis) → cost tier → weighted rendezvous.
+// available is the usable entry set (static exclusivity already applied).
+// target is the route identity: canonical CIDR for prefix routes, matched
+// suffix for domain routes — never a single destination IP or full qname.
+func (m *MeshManager) decideOwner(src net.IP, target string, available []RouteEntry, kind string) string {
+	if len(available) == 0 {
+		return ""
+	}
+	cands := m.ownerCandidates(available)
+	bestCost := bestOwnerCost(cands)
+
+	key := makeSelectionKey(src, target)
 	gen := m.routeGen.Load()
 	if cachedNodeID, ok := m.sticky.Get(key, gen, stickyRebalanceGrace); ok {
-		// Verify cached node is still in available list
-		for _, e := range available {
-			if e.NodeID == cachedNodeID {
-				util.LogModuleDebug("mesh", "[MESH] sticky IP route: %s src=%v → %s (cached)", targetIP, src, cachedNodeID)
+		found := false
+		for _, c := range cands {
+			if c.nodeID != cachedNodeID {
+				continue
+			}
+			found = true
+			// Hysteresis: keep the active owner while it stays inside the keep
+			// band so cost jitter around the add threshold cannot flap a live
+			// flow between owners.
+			if c.cost <= bestCost*ownerStickyKeepRatio {
+				util.LogModuleDebug("mesh", "[MESH] sticky %s: %s src=%v → %s (cached)", kind, target, src, cachedNodeID)
 				return cachedNodeID
 			}
+			util.LogModuleDebug("mesh", "[MESH] sticky %s: %s src=%v → %s outside keep band, re-selecting", kind, target, src, cachedNodeID)
+			break
 		}
-		// Cached node no longer available, will re-select below
-		util.LogModuleDebug("mesh", "[MESH] sticky IP route: %s src=%v → %s no longer available, re-selecting", targetIP, src, cachedNodeID)
+		if !found {
+			util.LogModuleDebug("mesh", "[MESH] sticky %s: %s src=%v → %s no longer available, re-selecting", kind, target, src, cachedNodeID)
+		}
 	}
 
-	// Weighted rendezvous: deterministic per (src, target, owner), biased 1/cost.
-	selectedNodeID := m.pickWeightedOwner(key, available)
-
-	// Cache the selection
+	tier := ownerCostTier(cands, bestCost)
+	selectedNodeID := m.pickWeightedCandidates(key, tier)
 	m.sticky.Put(key, selectedNodeID, gen)
-
-	util.LogModuleDebug("mesh", "[MESH] sticky IP route: %s src=%v → %s (new selection)", targetIP, src, selectedNodeID)
+	util.LogModuleDebug("mesh", "[MESH] sticky %s: %s src=%v → %s (new selection)", kind, target, src, selectedNodeID)
 	return selectedNodeID
 }
 
-// pickWeightedOwner picks an owner by weighted rendezvous hashing: each
-// candidate gets score (pathCost·bestCapacity/capacity)·ln(u), where u is a
-// deterministic hash of (key, owner). Lower path cost wins more often
-// (P ∝ 1/cost); higher measured path capacity wins proportionally more
-// (P ∝ capacity/cost).
-//
-// Capacity only rescales the weight. It never excludes a candidate: a passive
-// delivered-rate sample is a floor observed under whatever offer the traffic
-// produced, not a verdict on the link, so a hard tier turns measurement noise
-// into a sustained misroute. Owners with unknown capacity keep the plain
-// 1/cost weight (exploration).
-//
-// Capacity is deliberately selection-only: SPF cost remains latency/loss, so
-// measuring throughput can never feed load back into route computation.
-func (m *MeshManager) pickWeightedOwner(key selectionKey, available []RouteEntry) string {
-	if len(available) == 1 {
-		return available[0].NodeID
-	}
-	rt := m.getRouteTable()
+// Owner-election tuning (2026-12-28).
+const (
+	// ownerCostTierRatio limits primary owners to paths within 25% of the
+	// cheapest candidate's cost. A 2x slower path is failover-only instead of
+	// keeping a permanent linear share.
+	ownerCostTierRatio = 1.25
+	// ownerStickyKeepRatio is the hysteresis band for an already-selected
+	// owner: keep it while its cost stays within 50% of the current best, so
+	// jitter around the add threshold does not flap live flows.
+	ownerStickyKeepRatio = 1.5
+	// ownerUnknownCapacityPrior weights an unmeasured owner as if it had 25%
+	// of the best measured capacity when at least one candidate is measured:
+	// bounded exploration instead of a full 1/cost share with zero evidence.
+	ownerUnknownCapacityPrior = 0.25
+)
 
-	type candidate struct {
-		nodeID string
-		cost   float64
-		capBps uint64
-	}
-	cands := make([]candidate, 0, len(available))
-	var bestCap uint64
+// ownerCandidate is a usable owner with the path metrics that drive the
+// election.
+type ownerCandidate struct {
+	nodeID string
+	cost   float64
+	capBps uint64
+}
+
+// ownerCandidates resolves each entry's path cost and bottleneck capacity
+// from the current route table, deterministically sorted by NodeID so the
+// hash→choice mapping never depends on gossip arrival or entry order.
+func (m *MeshManager) ownerCandidates(available []RouteEntry) []ownerCandidate {
+	rt := m.getRouteTable()
+	cands := make([]ownerCandidate, 0, len(available))
 	for _, e := range available {
-		c := candidate{nodeID: e.NodeID, cost: 1.0}
+		c := ownerCandidate{nodeID: e.NodeID, cost: 1.0}
 		if rt != nil {
 			if p, ok := rt.bestPaths[e.NodeID]; ok {
 				if p.Cost > 0 {
@@ -397,29 +416,92 @@ func (m *MeshManager) pickWeightedOwner(key selectionKey, available []RouteEntry
 				c.capBps = p.CapacityBps
 			}
 		}
+		cands = append(cands, c)
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].nodeID < cands[j].nodeID })
+	return cands
+}
+
+func bestOwnerCost(cands []ownerCandidate) float64 {
+	best := cands[0].cost
+	for _, c := range cands[1:] {
+		if c.cost < best {
+			best = c.cost
+		}
+	}
+	return best
+}
+
+// ownerCostTier keeps owners whose path cost is within ownerCostTierRatio of
+// the cheapest candidate. Cost (latency/loss) decides primary eligibility;
+// capacity only redistributes traffic inside this tier, so a much slower path
+// stays a standby instead of receiving a permanent linear share.
+func ownerCostTier(cands []ownerCandidate, bestCost float64) []ownerCandidate {
+	limit := bestCost * ownerCostTierRatio
+	tier := make([]ownerCandidate, 0, len(cands))
+	for _, c := range cands {
+		if c.cost <= limit {
+			tier = append(tier, c)
+		}
+	}
+	if len(tier) == 0 {
+		tier = cands
+	}
+	return tier
+}
+
+// pickWeightedOwner selects among available owners via cost tiering followed
+// by weighted rendezvous hashing. Kept as the entry point for tests and the
+// display path; production selection goes through decideOwner (sticky +
+// hysteresis).
+func (m *MeshManager) pickWeightedOwner(key selectionKey, available []RouteEntry) string {
+	if len(available) == 1 {
+		return available[0].NodeID
+	}
+	cands := m.ownerCandidates(available)
+	return m.pickWeightedCandidates(key, ownerCostTier(cands, bestOwnerCost(cands)))
+}
+
+// pickWeightedCandidates picks an owner from the already cost-tiered
+// candidates by weighted rendezvous hashing: each candidate gets score
+// effCost·ln(u), u = hash(src, target, owner), where
+// effCost = cost · bestCapacity / capacity (P ∝ capacity/cost).
+//
+// Capacity only redistributes weight inside the cost tier; it never promotes
+// an owner out of tier and never enters SPF link cost. An owner with unknown
+// capacity is weighted with ownerUnknownCapacityPrior of the best measured
+// capacity when any candidate is measured, otherwise plain 1/cost.
+func (m *MeshManager) pickWeightedCandidates(key selectionKey, cands []ownerCandidate) string {
+	if len(cands) == 0 {
+		return ""
+	}
+	if len(cands) == 1 {
+		return cands[0].nodeID
+	}
+	var bestCap uint64
+	for _, c := range cands {
 		if c.capBps > bestCap {
 			bestCap = c.capBps
 		}
-		cands = append(cands, c)
 	}
-
 	bestScore := math.Inf(-1)
-	bestIdx := 0
-	for i, c := range cands {
-		// Effective cost shrinks with capacity, making the rendezvous weight
-		// ∝ capacity/cost while keeping the 1/cost bias when capacity is
-		// unknown (0).
+	bestNodeID := cands[0].nodeID
+	for _, c := range cands {
 		effCost := c.cost
-		if bestCap > 0 && c.capBps > 0 {
-			effCost = c.cost * float64(bestCap) / float64(c.capBps)
+		if bestCap > 0 {
+			capEff := float64(c.capBps)
+			if capEff == 0 {
+				capEff = float64(bestCap) * ownerUnknownCapacityPrior
+			}
+			effCost = c.cost * float64(bestCap) / capEff
 		}
 		score := effCost * math.Log(unitHash(key.Src, key.Target, c.nodeID))
 		if score > bestScore {
 			bestScore = score
-			bestIdx = i
+			bestNodeID = c.nodeID
 		}
 	}
-	return cands[bestIdx].nodeID
+	return bestNodeID
 }
 
 // unitHash maps its parts deterministically into (0, 1].
@@ -1012,8 +1094,8 @@ type RouteTableSnapshot struct {
 // client source; pass nil only when the source is genuinely unknown (locally
 // generated traffic / display lookups). Mesh prefixes must not call this —
 // they have a single owner by construction, see SelectMeshOwner.
-func (m *MeshManager) SelectEgressNodeID(src net.IP, targetIP net.IP, entries []RouteEntry) string {
-	return m.selectEgressNodeID(src, targetIP, entries)
+func (m *MeshManager) SelectEgressNodeID(src net.IP, routeKey string, entries []RouteEntry) string {
+	return m.selectEgressNodeID(src, routeKey, entries)
 }
 
 // SelectMeshOwner returns the owner of a mesh prefix. Mesh prefixes (each
@@ -1130,7 +1212,7 @@ func (m *MeshManager) ResolveNodeIDForIP(ip net.IP) string {
 	if best == nil {
 		return ""
 	}
-	return m.SelectEgressNodeID(nil, ip, best.Entries)
+	return m.SelectEgressNodeID(nil, best.Prefix.String(), best.Entries)
 }
 
 // SetOnRouteChange sets a callback to be invoked when the route table changes.
@@ -1299,8 +1381,12 @@ func (m *MeshManager) Stop() {
 func (m *MeshManager) ResolveDomainSubnet(src net.IP, domain string) (*net.IPNet, bool) {
 	rt := m.getRouteTable()
 
-	// Lookup in unified domain trie (contains both static and dynamic entries)
-	entries, matchLen := rt.domainTrie.Lookup(domain)
+	// Lookup in unified domain trie (contains both static and dynamic entries).
+	// Normalise the query the same way NodeTrie does so suffix extraction and
+	// the trie walk agree on case/trailing-dot handling.
+	lookupDomain := strings.ToLower(strings.TrimSuffix(domain, "."))
+	lookupDomain = strings.TrimPrefix(lookupDomain, ".")
+	entries, matchLen := rt.domainTrie.Lookup(lookupDomain)
 	if matchLen == 0 || len(entries) == 0 {
 		// No match → use local pool
 		return nil, false
@@ -1311,8 +1397,10 @@ func (m *MeshManager) ResolveDomainSubnet(src net.IP, domain string) (*net.IPNet
 		util.LogModuleDebug("mesh", "[MESH] ResolveDomainSubnet(%s): entry[%d] nodeID=%s source=%v", domain, i, e.NodeID, e.Source)
 	}
 
-	// Select target node (static priority + source-aware hash stability)
-	selectedNodeID := m.selectEgressNodeIDForDomain(src, domain, entries)
+	// Select target node (static priority + source-aware hash stability) using
+	// the matched suffix as the route identity.
+	suffix := matchedDomainSuffix(domain, matchLen)
+	selectedNodeID := m.selectEgressNodeIDForDomain(src, suffix, entries)
 	util.LogModuleDebug("mesh", "[MESH] ResolveDomainSubnet(%s): src=%v selectedNodeID=%s", domain, src, selectedNodeID)
 	if selectedNodeID == "" {
 		// All entries were for self → this is a local domain
@@ -1341,11 +1429,13 @@ func (m *MeshManager) ResolveDomainSubnet(src net.IP, domain string) (*net.IPNet
 }
 
 // selectEgressNodeIDForDomain selects the best egress nodeID for domain routing.
-// Uses the same algorithm as IP routing: static exclusivity, sticky with
-// generation-bounded re-hash, then weighted hash stability. src is the DNS
-// query source, so owner selection is source-aware and matches the prefix path.
-// Domain trie entries are generated from topology, so if an entry exists, the node is reachable.
-func (m *MeshManager) selectEgressNodeIDForDomain(src net.IP, domain string, entries []RouteEntry) string {
+// Uses the same algorithm as IP routing (decideOwner): static exclusivity,
+// sticky with hysteresis and generation-bounded re-hash, cost tier, then
+// weighted rendezvous. src is the DNS query source; suffix is the matched
+// route identity (not the full qname), so subdomains of one advertised suffix
+// from the same client stick to one owner. Domain trie entries are generated
+// from topology, so if an entry exists, the node is reachable.
+func (m *MeshManager) selectEgressNodeIDForDomain(src net.IP, suffix string, entries []RouteEntry) string {
 	if len(entries) == 0 {
 		return ""
 	}
@@ -1374,35 +1464,22 @@ func (m *MeshManager) selectEgressNodeIDForDomain(src net.IP, domain string, ent
 		return ""
 	}
 
-	// Deterministic order so the hash→index choice is reproducible regardless
-	// of trie insertion and gossip arrival order.
-	sort.Slice(available, func(i, j int) bool {
-		return available[i].NodeID < available[j].NodeID
-	})
+	// Selection key uses the matched suffix (route identity), so every host
+	// under an advertised suffix from the same client sticks to one owner.
+	return m.decideOwner(src, suffix, available, "domain route")
+}
 
-	// Sticky: check if we have a cached selection for this (src, domain).
-	key := makeSelectionKey(src, domain)
-	gen := m.routeGen.Load()
-	if cachedNodeID, ok := m.sticky.Get(key, gen, stickyRebalanceGrace); ok {
-		// Verify cached node is still in available list
-		for _, e := range available {
-			if e.NodeID == cachedNodeID {
-				util.LogModuleDebug("mesh", "[MESH] sticky domain route: %s src=%v → %s (cached)", domain, src, cachedNodeID)
-				return cachedNodeID
-			}
-		}
-		// Cached node no longer available, will re-select below
-		util.LogModuleDebug("mesh", "[MESH] sticky domain route: %s src=%v → %s no longer available, re-selecting", domain, src, cachedNodeID)
+// matchedDomainSuffix extracts the longest advertised suffix matched by the
+// domain trie (matchLen from NodeTrie.Lookup). Domain routes are keyed by this
+// suffix rather than the full qname so subdomains of one advertised suffix do
+// not scatter across owners.
+func matchedDomainSuffix(domain string, matchLen int) string {
+	d := strings.ToLower(strings.TrimSuffix(domain, "."))
+	d = strings.TrimPrefix(d, ".")
+	if matchLen <= 0 || matchLen > len(d) {
+		return d
 	}
-
-	// Weighted rendezvous: deterministic per (src, domain, owner), biased 1/cost.
-	selectedNodeID := m.pickWeightedOwner(key, available)
-
-	// Cache the selection
-	m.sticky.Put(key, selectedNodeID, gen)
-
-	util.LogModuleDebug("mesh", "[MESH] sticky domain route: %s src=%v → %s (new selection)", domain, src, selectedNodeID)
-	return selectedNodeID
+	return d[len(d)-matchLen:]
 }
 
 // RegisterPeer is called when a P2P peer with mesh capability connects.
@@ -4068,9 +4145,10 @@ func (m *MeshManager) updateACKStats() {
 		}
 		// Directional delivered throughput, measured from ACKed bytes in p2p.
 		// This is an owner-selection input, never part of the SPF cost.
-		if bps, ok := m.p2p.GetLinkCapacityByNodeSeq(nodeID, localSeq); ok {
-			m.qualityTracker.Get(nodeID, localSeq).UpdateCapacityStats(bps)
-		}
+		// Written unconditionally: 0 means the estimator expired (idle past
+		// its TTL) and must clear the stale estimate.
+		bps, _ := m.p2p.GetLinkCapacityByNodeSeq(nodeID, localSeq)
+		m.qualityTracker.Get(nodeID, localSeq).UpdateCapacityStats(bps)
 		// Carrier TCP retransmission rate (Linux TCP_INFO), sampled by delta.
 		// This is the real link signal; the ping loss above is usually 0
 		// because TCP retransmission hides it.

@@ -47,15 +47,23 @@ primary carrier、全部 stripe lane、UDP leg 的计数器求和后交给
 | 参数 | 值 | 说明 |
 |---|---|---|
 | bucket | 5 s | 差分窗口 |
-| 容量窗口 | 120 buckets（10 min） | 取窗口内最大值 |
+| 容量窗口 | 24 buckets（120 s，2026-12-28 由 10 min 缩短） | 取窗口内最近峰值（相邻 bucket 均值平滑，抗 ACK 聚合尖峰） |
+| 空闲过期 | 3 min（2026-12-28 新增） | 超过 3 min 无有效样本 → 容量归 0（未知）并随 LSA 撤回 |
 | 容量下限 | 8 KB/s | 低于它不算一次"瓶颈采样" |
 | 供给侧门槛 | 平均帧长 ≥ 512 B | 只发 ACK 量级帧的方向记为未测量 |
 | 应用受限门槛 | 空闲 tick > 10% | 发送端无积压（队列空、credit 开且在途为 0）的区间不采样 |
 | 前向丢包窗口 | 12 slots（60 s） | (sent−delivered)/sent |
 | 前向丢包最小流量 | 32 KB | 不足则回退 ping 丢包 |
 
-- **容量 = 10 分钟窗口内最大投递速率**（BBR `btlBw` 风格）。本端 pacing 和
-  交叉流量只会让某一段采样变低，不会变高，所以 max filter 不会自我衰减。
+- **容量 = 最近 120 s 窗口内最大投递速率**（BBR `btlBw` 风格；2026-12-28 由
+  10 min 缩短，避免历史峰值钉死 10 分钟、链路劣化/空闲后长期不退）。本端 pacing
+  和交叉流量只会让某一段采样变低，不会变高，所以 max filter 不会自我衰减。
+- **ACK 聚合尖峰抑制（2026-12-28）**：单个 5 s bucket 可能因对端聚合确认（把两个
+  区间的数据在一个 bucket 里确认）被抬高接近 2×；取相邻 bucket 速率均值再取最大
+  （时间间隔 >10 s 的孤立样本不配对），真实持续峰值不变，单 bucket 尖峰被削弱。
+- **空闲过期（2026-12-28）**：`lastSample` 超过 3 min 未更新时 `capacity()` 返回 0
+  （未测量）；mesh 质量拉取改为无条件写入（含 0），LSA 随之撤回该边容量。窗口内
+  短暂空闲（<3 min）仍保留最后峰值，不会抖掉估计。
 - **供给侧门槛**：投递速率只有在发送方向真的承载了数据面大帧时才有意义。
   下载时回程方向只承载内层 TCP ACK（约 60 B/帧），它的"速率"是反向流的回声，
   不是带宽采样；此类方向记 0（未测量），而不是记一个低值。
@@ -123,14 +131,17 @@ primary carrier、全部 stripe lane、UDP leg 的计数器求和后交给
 
 ## 4. owner 选择
 
-`pickWeightedOwner` 仍是确定性加权 rendezvous（`max cost·ln(u)`），但：
+`pickWeightedOwner` 是确定性加权 rendezvous（`max effCost·ln(u)`），2026-12-28
+补充成本分层与未知容量先验：
 
-1. 每个候选的 cost 换成 `pathCost · bestCapacity / capacity`（容量未知即 0
-   时保持原 cost），使选择概率 ∝ capacity/cost；
-2. **容量只缩放权重，不做硬性淘汰**。被动投递速率是"当时的供给条件下观测到
-   的下限"，不是链路判决；按 50% 直接出局会把测量噪声固化成持续误路由
-   （曾把抖动 0.3 ms 的干净链路剔除，留下抖动 11.5 ms 的 owner）；
-3. 容量未知（0）的 owner 保留在候选集里（探索），保持 1/cost 权重。
+1. **成本分层（先于容量）**：只保留 `cost ≤ bestCost × 1.25` 的 dynamic 候选进入
+   主候选层；更差的只作 standby。2× 延迟差不再靠 1/cost 线性权重仍拿 1/3 份额。
+2. 层内 `effCost = pathCost · bestCapacity / capacity`，选择概率 ∝ capacity/cost；
+   容量只缩放层内权重，不做硬性淘汰（避免测量噪声固化误路由）。
+3. **容量未知（0）当前有已测候选时按 `bestCap × 0.25` 保守计权**（有限探索），
+   不再给满 1/cost 权重；全部候选都未知时仍退化为 1/cost。
+4. sticky hysteresis：已选 owner 在 `cost ≤ bestCost × 1.5` 内保持，减少阈值边界
+   抖动。
 
 容量只影响 owner 选择，不写回 `linkCost`、不影响 Dijkstra 的松弛与 tie-break，
 因此不存在负载反馈引发拓扑振荡的路径。
@@ -145,19 +156,22 @@ primary carrier、全部 stripe lane、UDP leg 的计数器求和后交给
 
 - **不把容量写进 link cost**：见背景，重建 load→cost 反馈。
 - **不用容量回写 transport pacing**：测量只读，pacing 继续由既有拥塞控制决定。
-- **不持久化容量到 DB**：容量是 10 分钟滚动测量，重启后数秒内即可重新测到；
-  持久化一个 24 h TTL 的旧峰值反而会让重启后的节点按故障前的条件选路，且与
-  10 分钟窗口语义矛盾。测量状态属于活链路，不属于控制面数据库。
+- **不持久化容量到 DB**：容量是 120 s 滚动测量 + 3 min 空闲过期（2026-12-28），
+  重启后数秒内即可重新测到；持久化一个 24 h TTL 的旧峰值反而会让重启后的节点
+  按故障前的条件选路，且与滚动窗口/空闲过期语义矛盾。测量状态属于活链路，
+  不属于控制面数据库。
 - **不新增专用探测流量**：容量只在真实业务流量上被动测量；无流量时 owner
   按"未知"参与探索，与既有 sticky/质量加权行为一致。
 
 ## 7. 验证
 
-- 单测：`p2p/capacity_test.go`（init/窗口最大/计数器回退/前向丢包钳制/
-  ACK 方向不产生容量采样/应用受限区间不采样/10% 空闲 tick 容差/
-  在途字节算积压）、
+- 单测：`p2p/capacity_test.go`（init/窗口最大/120s 窗口淘汰/3min 空闲过期/
+  ACK 聚合尖峰平滑/计数器回退/前向丢包钳制/ACK 方向不产生容量采样/应用受限
+  区间不采样/10% 空闲 tick 容差/在途字节算积压）、
   `mesh/capacity_routing_test.go`（v3 投影与 v4 覆盖、v4 篡改/剥离拒绝、
-  无向合并只取可信测量、Dijkstra 瓶颈、owner 比例权重/探索/不硬淘汰）、
+  无向合并只取可信测量、Dijkstra 瓶颈、成本分层排除更慢 owner/未知容量限额
+  探索/层内比例权重/过期清零）、`mesh/multi_owner_domain_test.go`（按命中
+  后缀选主、子域名同 owner）、`mesh/sticky_lru_test.go`（sticky 1.5 迟滞）、
   `p2p/link_quality_test.go`（seed 样本数）。
 - `go test ./...` 全绿。
 - 现场：`GET /api/mesh` 的 `bandwidthBps` 随流量出现；卡顿 URL 的

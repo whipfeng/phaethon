@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"sort"
 	"sync"
 	"time"
 )
@@ -13,11 +14,15 @@ import (
 // (laneFlow.acked). Sampling both on the lane tick turns them into the two
 // routing signals the topology needs:
 //
-//	capacityBps — delivered bytes/s, windowed max over 10 minutes (BBR btlBw
-//	              style). A max filter is the queue-free estimate: our own
-//	              pacing and cross traffic can only make a sample lower, never
-//	              higher, so the estimate does not ratchet itself down. Only a
-//	              direction that actually sent data-sized frames is sampled;
+//	capacityBps — delivered bytes/s, windowed peak over the last 2 minutes
+//	              (BBR btlBw style; shortened from 10 minutes 2026-12-28 so a
+//	              historical peak cannot pin a degraded/idle link). A max-like
+//	              filter is the queue-free estimate: our own pacing and cross
+//	              traffic can only make a sample lower, never higher, so the
+//	              estimate does not ratchet itself down. Peak is taken over
+//	              adjacent-bucket means to damp one-bucket ACK-aggregation
+//	              spikes. A direction silent for 3 minutes expires to 0. Only
+//	              a direction that actually sent data-sized frames is sampled;
 //	              an ACK-only direction is unknown, not slow.
 //	forwardLoss — (sent − delivered)/sent over the last 60s. This is the
 //	              forward direction's own loss, unlike ping loss, which
@@ -29,7 +34,11 @@ import (
 
 const (
 	capacityBucketDur     = 5 * time.Second
-	capacityWindowBuckets = 120 // 10 minutes
+	capacityWindowBuckets = 24 // 120 s recent-peak window
+	// capacityIdleTTL is how long a value survives without any new sample.
+	// Idle links expire to 0 (unknown) so owner selection stops trusting a
+	// stale peak; 3 minutes leaves a short lull covered by the window.
+	capacityIdleTTL = 3 * time.Minute
 	// capacityMinBps floors a bucket: an idle link or an ack-report gap is not
 	// a sample of the bottleneck.
 	capacityMinBps = 8 << 10 // 8 KB/s
@@ -85,6 +94,9 @@ type capacityState struct {
 	lastAcked  uint64
 	lastFrames uint64
 	primed     bool
+	// lastSample is when the newest accepted bucket was emitted; capacity()
+	// anchors its window at it and expires after capacityIdleTTL.
+	lastSample time.Time
 
 	// intervalTicks/idleTicks classify the current bucket interval. idleTicks
 	// counts ticks on which the sender had nothing queued and its credit gate
@@ -143,6 +155,7 @@ func (c *capacityState) observe(now time.Time, tx, acked, frames uint64, busy bo
 			if c.n < capacityWindowBuckets {
 				c.n++
 			}
+			c.lastSample = now
 		}
 	}
 	if sent > 0 {
@@ -154,20 +167,53 @@ func (c *capacityState) observe(now time.Time, tx, acked, frames uint64, busy bo
 	}
 }
 
-// capacity returns the highest delivered rate in the 10-minute window
-// (0 = never measured).
+// capacity returns the recent delivered-rate peak (0 = unmeasured/expired).
+// The window is anchored at the newest accepted sample, so a short lull keeps
+// the last value until capacityIdleTTL passes; after that it expires to 0.
 func (c *capacityState) capacity(now time.Time) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	cutoff := now.Add(-capacityWindowBuckets * capacityBucketDur)
-	var best uint64
+	if c.n == 0 || c.lastSample.IsZero() {
+		return 0
+	}
+	if now.Sub(c.lastSample) > capacityIdleTTL {
+		return 0
+	}
+	cutoff := c.lastSample.Add(-capacityWindowBuckets * capacityBucketDur)
+	samples := make([]capacityBucket, 0, c.n)
 	for i := 0; i < c.n; i++ {
 		b := c.buckets[i]
 		if b.at.Before(cutoff) {
 			continue
 		}
-		if b.bps > best {
-			best = b.bps
+		samples = append(samples, b)
+	}
+	if len(samples) == 0 {
+		return 0
+	}
+	sort.Slice(samples, func(i, j int) bool { return samples[i].at.Before(samples[j].at) })
+	return smoothedPeak(samples)
+}
+
+// smoothedPeak damps one-bucket ACK-aggregation spikes: peer acks can arrive
+// batched and make a single 5s bucket carry nearly two intervals of delivered
+// bytes. Averaging adjacent buckets keeps a sustained peak intact while
+// roughly halving an isolated spike. Samples more than two bucket intervals
+// apart are not paired (there was an unsampled/app-limited gap).
+func smoothedPeak(samples []capacityBucket) uint64 {
+	if len(samples) == 1 {
+		return samples[0].bps
+	}
+	var best uint64
+	for i, b := range samples {
+		v := b.bps
+		if i+1 < len(samples) && samples[i+1].at.Sub(b.at) <= 2*capacityBucketDur {
+			v = (b.bps + samples[i+1].bps) / 2
+		} else if i > 0 && b.at.Sub(samples[i-1].at) <= 2*capacityBucketDur {
+			v = (b.bps + samples[i-1].bps) / 2
+		}
+		if v > best {
+			best = v
 		}
 	}
 	return best

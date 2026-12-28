@@ -67,14 +67,14 @@ func TestStickyLRUCapacityEviction(t *testing.T) {
 // an active selection survives a rebuild, an idle one is re-selected under the
 // new generation.
 func TestSelectEgressNodeIDStickyGeneration(t *testing.T) {
-	target := net.ParseIP("192.0.2.9")
+	target := "192.0.2.0/24"
 	entries := []RouteEntry{
 		{NodeID: "ms9", Source: RouteSourceDynamic},
 		{NodeID: "ms10", Source: RouteSourceDynamic},
 	}
 	m := newTestMeshManager(t, "self", "100.64.1.0/24", nil)
 
-	m.sticky.Put(selectionKey{Target: target.String()}, "ms9", m.routeGen.Load())
+	m.sticky.Put(selectionKey{Target: target}, "ms9", m.routeGen.Load())
 	m.routeGen.Add(1) // topology rebuild
 
 	if got := m.selectEgressNodeID(nil, target, entries); got != "ms9" {
@@ -82,7 +82,7 @@ func TestSelectEgressNodeIDStickyGeneration(t *testing.T) {
 	}
 
 	m.sticky.mu.Lock()
-	m.sticky.items[selectionKey{Target: target.String()}].Value.(*stickyLRUEntry).lastUsed = time.Now().Add(-2 * stickyRebalanceGrace)
+	m.sticky.items[selectionKey{Target: target}].Value.(*stickyLRUEntry).lastUsed = time.Now().Add(-2 * stickyRebalanceGrace)
 	m.sticky.mu.Unlock()
 	m.routeGen.Add(1)
 
@@ -91,7 +91,7 @@ func TestSelectEgressNodeIDStickyGeneration(t *testing.T) {
 		t.Fatalf("re-selected unknown owner %q", got)
 	}
 	m.sticky.mu.Lock()
-	entry, ok := m.sticky.items[selectionKey{Target: target.String()}]
+	entry, ok := m.sticky.items[selectionKey{Target: target}]
 	var entryGen uint64
 	if ok {
 		entryGen = entry.Value.(*stickyLRUEntry).gen
@@ -123,7 +123,8 @@ func TestPickWeightedOwnerPrefersCheaperPath(t *testing.T) {
 	}
 	counts := map[string]int{}
 	for i := 0; i < 2000; i++ {
-		counts[m.selectEgressNodeID(nil, net.IPv4(10, 1, byte(i>>8), byte(i)), entries)]++
+		src := net.IPv4(10, 1, byte(i>>8), byte(i))
+		counts[m.selectEgressNodeID(src, "10.0.0.0/8", entries)]++
 	}
 	if counts["cheap"] <= counts["dear"]*4 {
 		t.Fatalf("weighting ineffective, want cheap >> dear: %v", counts)
@@ -140,11 +141,49 @@ func TestPickWeightedOwnerUniformWhenEqualCost(t *testing.T) {
 	}
 	counts := map[string]int{}
 	for i := 0; i < 2000; i++ {
-		counts[m.selectEgressNodeID(nil, net.IPv4(10, 2, byte(i>>8), byte(i)), entries)]++
+		src := net.IPv4(10, 2, byte(i>>8), byte(i))
+		counts[m.selectEgressNodeID(src, "10.0.0.0/8", entries)]++
 	}
 	for _, node := range []string{"a", "b"} {
 		if counts[node] < 400 || counts[node] > 1600 {
 			t.Fatalf("equal-cost spread out of range: %v", counts)
 		}
+	}
+}
+
+// TestSelectEgressNodeIDStickyHysteresis: a cached owner outside the 1.25
+// add-tier but inside the 1.5 keep band stays; beyond the keep band it is
+// re-selected to the current best.
+func TestSelectEgressNodeIDStickyHysteresis(t *testing.T) {
+	entries := []RouteEntry{
+		{NodeID: "best", Source: RouteSourceDynamic},
+		{NodeID: "cached", Source: RouteSourceDynamic},
+	}
+	m := newTestMeshManager(t, "self", "100.64.1.0/24", nil)
+	m.routeTable.Store(&routeTable{
+		gen: m.routeGen.Add(1),
+		bestPaths: map[string]dijkstraResult{
+			"best":   {Cost: 50},
+			"cached": {Cost: 70}, // 1.4x best: outside tier (1.25), inside keep (1.5)
+		},
+	})
+	src := net.ParseIP("10.9.0.1")
+	key := selectionKey{Src: src.String(), Target: "10.0.0.0/8"}
+	m.sticky.Put(key, "cached", m.routeGen.Load())
+
+	if got := m.selectEgressNodeID(src, "10.0.0.0/8", entries); got != "cached" {
+		t.Fatalf("cached owner inside keep band re-selected: got %q, want cached", got)
+	}
+
+	// Degrade the cached owner beyond the keep band (1.6x) and rebuild.
+	m.routeTable.Store(&routeTable{
+		gen: m.routeGen.Add(1),
+		bestPaths: map[string]dijkstraResult{
+			"best":   {Cost: 50},
+			"cached": {Cost: 80},
+		},
+	})
+	if got := m.selectEgressNodeID(src, "10.0.0.0/8", entries); got != "best" {
+		t.Fatalf("cached owner beyond keep band not re-selected: got %q, want best", got)
 	}
 }

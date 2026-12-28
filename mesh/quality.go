@@ -284,12 +284,10 @@ func (q *PeerQuality) UpdateACKStatsWithSample(srtt, lastSample time.Duration, l
 }
 
 // UpdateCapacityStats stores the p2p layer's directional capacity estimate.
-// 0 means unmeasured and is ignored so a transient idle link does not erase
-// the estimate.
+// 0 means unmeasured or expired (idle past the estimator's TTL) and clears the
+// estimate. Short lulls keep returning the last peak from p2p, so this does
+// not flap on transient idle periods.
 func (q *PeerQuality) UpdateCapacityStats(bps uint64) {
-	if bps == 0 {
-		return
-	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.capacityBps = bps

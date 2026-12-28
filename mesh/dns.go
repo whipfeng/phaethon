@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"bytes"
+	"container/list"
 	"fmt"
 	"io"
 	"net"
@@ -74,43 +75,103 @@ type dnsQuery struct {
 	remoteAddr tcpip.FullAddress
 }
 
-// DNSCache caches domain → Fake-IP mappings from remote DNS hijackers.
+// dnsCacheMaxEntries bounds the per-(src, domain) cache so many clients ×
+// many names cannot grow it without limit.
+const dnsCacheMaxEntries = 65536
+
+// dnsCacheKey addresses a cached owner answer. Owner selection is keyed by
+// (src, route identity), so two clients can be answered with different owner
+// Fake-IPs for the same domain; the cache must carry src too or the first
+// client would pin every other client on this node to its owner.
+type dnsCacheKey struct {
+	src    string
+	domain string
+}
+
+// DNSCache caches (src, domain) → Fake-IP mappings from remote DNS hijackers.
 type DNSCache struct {
 	mu      sync.RWMutex
-	entries map[string]*dnsCacheEntry
+	entries map[dnsCacheKey]*list.Element
+	order   *list.List // insertion order for bounded eviction
+	max     int
 }
 
 type dnsCacheEntry struct {
+	key    dnsCacheKey
 	fakeIP net.IP
 	expiry time.Time
+}
+
+func dnsCacheSrcKey(src net.IP) string {
+	if src == nil {
+		return ""
+	}
+	if v4 := src.To4(); v4 != nil {
+		return v4.String()
+	}
+	return src.String()
+}
+
+func makeDNSCacheKey(src net.IP, domain string) dnsCacheKey {
+	return dnsCacheKey{
+		src:    dnsCacheSrcKey(src),
+		domain: strings.ToLower(strings.TrimSuffix(domain, ".")),
+	}
 }
 
 // NewDNSCache creates an empty DNS cache.
 func NewDNSCache() *DNSCache {
 	return &DNSCache{
-		entries: make(map[string]*dnsCacheEntry),
+		entries: make(map[dnsCacheKey]*list.Element),
+		order:   list.New(),
+		max:     dnsCacheMaxEntries,
 	}
 }
 
-// Get returns the cached Fake-IP for a domain, or nil if not cached or expired.
-func (c *DNSCache) Get(domain string) net.IP {
+// Get returns the cached Fake-IP for (src, domain), or nil if not cached or
+// expired.
+func (c *DNSCache) Get(src net.IP, domain string) net.IP {
+	k := makeDNSCacheKey(src, domain)
 	c.mu.RLock()
-	e, ok := c.entries[strings.ToLower(domain)]
+	el, ok := c.entries[k]
+	var ip net.IP
+	var expired bool
+	if ok {
+		e := el.Value.(*dnsCacheEntry)
+		ip = e.fakeIP
+		expired = time.Now().After(e.expiry)
+	}
 	c.mu.RUnlock()
-	if !ok || time.Now().After(e.expiry) {
+	if !ok || expired {
 		return nil
 	}
-	return e.fakeIP
+	return ip
 }
 
-// Set stores a domain → Fake-IP mapping with a TTL.
-func (c *DNSCache) Set(domain string, fakeIP net.IP, ttl time.Duration) {
-	c.mu.Lock()
-	c.entries[strings.ToLower(domain)] = &dnsCacheEntry{
-		fakeIP: fakeIP,
-		expiry: time.Now().Add(ttl),
+// Set stores a (src, domain) → Fake-IP mapping with a TTL.
+func (c *DNSCache) Set(src net.IP, domain string, fakeIP net.IP, ttl time.Duration) {
+	if fakeIP == nil {
+		return
 	}
-	c.mu.Unlock()
+	k := makeDNSCacheKey(src, domain)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.entries[k]; ok {
+		e := el.Value.(*dnsCacheEntry)
+		e.fakeIP = fakeIP
+		e.expiry = time.Now().Add(ttl)
+		return
+	}
+	el := c.order.PushBack(&dnsCacheEntry{key: k, fakeIP: fakeIP, expiry: time.Now().Add(ttl)})
+	c.entries[k] = el
+	for len(c.entries) > c.max {
+		front := c.order.Front()
+		if front == nil {
+			break
+		}
+		c.order.Remove(front)
+		delete(c.entries, front.Value.(*dnsCacheEntry).key)
+	}
 }
 
 // SweepExpired removes expired entries. A swept entry is a normal cache miss
@@ -118,8 +179,9 @@ func (c *DNSCache) Set(domain string, fakeIP net.IP, ttl time.Duration) {
 func (c *DNSCache) SweepExpired() {
 	now := time.Now()
 	c.mu.Lock()
-	for k, e := range c.entries {
-		if now.After(e.expiry) {
+	for k, el := range c.entries {
+		if now.After(el.Value.(*dnsCacheEntry).expiry) {
+			c.order.Remove(el)
 			delete(c.entries, k)
 		}
 	}
@@ -333,8 +395,10 @@ func (h *DNSHijacker) forwarderListener(sock tcpip.Endpoint, stopCh <-chan struc
 			if cachedDomain != "" {
 				domain = cachedDomain
 			}
-			h.cache.Set(domain, ip, ttl)
-			util.LogModuleDebug("dns", "[DNS-FWD] parsed response: domain=%s ip=%s ttl=%v", domain, ip, ttl)
+			for _, pq := range matched {
+				h.cache.Set(net.IP(pq.remoteAddr.Addr.AsSlice()), domain, ip, ttl)
+			}
+			util.LogModuleDebug("dns", "[DNS-FWD] parsed response: domain=%s ip=%s ttl=%v waiters=%d", domain, ip, ttl, len(matched))
 		}
 
 		// Answer every waiter: A queries get a synthesised answer from the
@@ -670,8 +734,10 @@ func (h *DNSHijacker) processQuery(packet []byte, remoteAddr tcpip.FullAddress) 
 		}
 	}
 
-	// Check cache first
-	if cachedIP := h.cache.Get(domain); cachedIP != nil {
+	// Check cache first. Keyed by (src, domain): owner selection is
+	// source-aware, so another client's answer must not be served here.
+	clientSrc := net.IP(remoteAddr.Addr.AsSlice())
+	if cachedIP := h.cache.Get(clientSrc, domain); cachedIP != nil {
 		util.LogModuleDebug("dns", "tun dns: %s -> %s (cached)", domain, cachedIP)
 		resp := buildDNSResponse(packet, cachedIP.To4())
 		if resp != nil {
@@ -758,7 +824,8 @@ func (h *DNSHijacker) forwardToRemoteAsync(remoteSubnet *net.IPNet, query []byte
 	// 1. Cache hit (possibly from a late response cached by the listener).
 	// The cache holds A records only, so it applies to A queries exclusively.
 	if qtype == 1 {
-		if cachedIP := h.cache.Get(domain); cachedIP != nil {
+		clientSrc := net.IP(remoteAddr.Addr.AsSlice())
+		if cachedIP := h.cache.Get(clientSrc, domain); cachedIP != nil {
 			util.LogModuleDebug("dns", "[DNS-FWD] CACHE HIT: domain=%s ip=%s (late response cached)", domain, cachedIP)
 			h.answerRemote(query, remoteAddr, cachedIP)
 			return

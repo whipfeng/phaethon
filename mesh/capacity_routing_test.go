@@ -209,6 +209,51 @@ func TestPickWeightedOwnerProportional(t *testing.T) {
 	}
 }
 
+// TestPickWeightedOwnerCostTierExcludesMuchSlower: cost decides primary
+// eligibility; a 2x slower owner stays standby even with 100x the capacity.
+func TestPickWeightedOwnerCostTierExcludesMuchSlower(t *testing.T) {
+	m := testOwnerPicker(t, map[string]dijkstraResult{
+		"fast": {Cost: 50, CapacityBps: 100_000},
+		"slow": {Cost: 100, CapacityBps: 10_000_000},
+	})
+	avail := []RouteEntry{{NodeID: "fast"}, {NodeID: "slow"}}
+	for i := 0; i < 1000; i++ {
+		key := selectionKey{Src: fmt.Sprintf("10.4.%d.%d", i/256, i%256), Target: "10.0.0.0/8"}
+		if got := m.pickWeightedOwner(key, avail); got != "fast" {
+			t.Fatalf("much slower owner selected (%s), want fast", got)
+		}
+	}
+	// With the primary gone the standby deterministically takes over.
+	if got := m.pickWeightedOwner(selectionKey{Src: "10.4.0.1", Target: "10.0.0.0/8"},
+		[]RouteEntry{{NodeID: "slow"}}); got != "slow" {
+		t.Fatalf("standby takeover = %q, want slow", got)
+	}
+}
+
+// TestPickWeightedOwnerUnknownBounded: an unmeasured owner stays explorable
+// inside the tier but receives a bounded minority share (prior 25% capacity).
+func TestPickWeightedOwnerUnknownBounded(t *testing.T) {
+	m := testOwnerPicker(t, map[string]dijkstraResult{
+		"known":   {Cost: 50, CapacityBps: 1_000_000},
+		"unknown": {Cost: 50},
+	})
+	avail := []RouteEntry{{NodeID: "known"}, {NodeID: "unknown"}}
+	unknown := 0
+	const n = 2000
+	for i := 0; i < n; i++ {
+		key := selectionKey{Src: fmt.Sprintf("10.5.%d.%d", i/256, i%256), Target: "10.0.0.0/8"}
+		if m.pickWeightedOwner(key, avail) == "unknown" {
+			unknown++
+		}
+	}
+	if unknown == 0 {
+		t.Fatal("unmeasured owner never selected; exploration is lost")
+	}
+	if unknown > n*35/100 {
+		t.Fatalf("unmeasured owner got %d/%d, want a bounded minority share", unknown, n)
+	}
+}
+
 // TestAdvertisedCapacityQuantizeAndDeadband: capacity is quantized to 2
 // significant digits and only re-advertised beyond a 25% move.
 func TestAdvertisedCapacityQuantizeAndDeadband(t *testing.T) {
@@ -224,6 +269,15 @@ func TestAdvertisedCapacityQuantizeAndDeadband(t *testing.T) {
 	}
 	if got := quantizeCapacity(123_456); got != 120_000 {
 		t.Fatalf("quantizeCapacity(123456) = %d, want 120000", got)
+	}
+	q.UpdateCapacityStats(2_000_000)
+	if got := q.CapacityStats(); got != 2_000_000 {
+		t.Fatalf("CapacityStats = %d, want 2000000", got)
+	}
+	// Expired estimator reports 0; quality must clear the stale estimate.
+	q.UpdateCapacityStats(0)
+	if got := q.CapacityStats(); got != 0 {
+		t.Fatalf("expired capacity not cleared: %d", got)
 	}
 	q.UpdateCapacityStats(2_000_000)
 	q.resetToPrior()

@@ -23,7 +23,7 @@ func newTestMeshManager(t *testing.T, nodeID, subnetStr string, advertise []stri
 // TestSelectEgressNodeIDDeterministic verifies that hash selection does not
 // depend on the order in which gossip copies of the same route arrive.
 func TestSelectEgressNodeIDDeterministic(t *testing.T) {
-	target := net.ParseIP("192.0.2.9")
+	target := "192.0.2.0/24"
 	entries := []RouteEntry{
 		{NodeID: "ms9", Source: RouteSourceDynamic},
 		{NodeID: "ms10", Source: RouteSourceDynamic},

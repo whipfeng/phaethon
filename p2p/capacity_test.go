@@ -60,8 +60,11 @@ func TestCapacityCounterRegressionRebaselines(t *testing.T) {
 		t.Fatalf("regression changed capacity: got %d want %d", got, before)
 	}
 	c.observe(t0.Add(15*time.Second), 1<<20, 1<<20, 1024, true)
-	if got := c.capacity(t0.Add(15 * time.Second)); got != (1<<20)/5 {
-		t.Fatalf("post-regression capacity = %d, want %d", got, (1<<20)/5)
+	// Two adjacent buckets are pair-averaged to damp ACK-burst spikes; the
+	// 10-byte regression baseline difference costs at most 1 B/s.
+	want := uint64((1 << 20) / 5)
+	if got := c.capacity(t0.Add(15 * time.Second)); got+2 < want || got > want {
+		t.Fatalf("post-regression capacity = %d, want ~%d", got, want)
 	}
 }
 
@@ -198,5 +201,62 @@ func TestLinkBacklog(t *testing.T) {
 		if got := linkBacklog(tc.primaryQ, tc.laneQ, tc.credit, tc.tx, tc.acked); got != tc.want {
 			t.Fatalf("%s: linkBacklog = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestCapacityShorterWindow: the recent-peak window is now 120s; samples
+// older than that no longer contribute once the link is active again.
+func TestCapacityShorterWindow(t *testing.T) {
+	c := &capacityState{}
+	t0 := time.Unix(1_800_000_000, 0)
+	c.observe(t0, 0, 0, 0, true)
+	c.observe(t0.Add(5*time.Second), 4<<20, 4<<20, 4000, true) // ~838 KB/s peak
+	if got := c.capacity(t0.Add(5 * time.Second)); got == 0 {
+		t.Fatal("expected a peak sample")
+	}
+	// A gentle sample 150s later: the old peak is outside the 120s window.
+	baseTx := uint64(4 << 20)
+	c.observe(t0.Add(150*time.Second), baseTx, baseTx, 4001, true) // re-prime baseline
+	c.observe(t0.Add(155*time.Second), baseTx+(1<<20), baseTx+(1<<20), 4001+1024, true)
+	got := c.capacity(t0.Add(155 * time.Second))
+	if got > uint64((1<<20)/5)*3/2 {
+		t.Fatalf("old peak still in window: got %d, want ~%d", got, (1<<20)/5)
+	}
+}
+
+// TestCapacityIdleExpiry: capacity expires to 0 after 3 minutes without a
+// sample, while a short lull keeps the last peak.
+func TestCapacityIdleExpiry(t *testing.T) {
+	c := &capacityState{}
+	t0 := time.Unix(1_800_000_000, 0)
+	c.observe(t0, 0, 0, 0, true)
+	c.observe(t0.Add(5*time.Second), 1<<20, 1<<20, 1024, true)
+	at := t0.Add(5 * time.Second)
+	if got := c.capacity(at.Add(2 * time.Minute)); got == 0 {
+		t.Fatal("2 min lull should still report the last peak")
+	}
+	if got := c.capacity(at.Add(capacityIdleTTL + time.Second)); got != 0 {
+		t.Fatalf("capacity after idle TTL = %d, want 0", got)
+	}
+}
+
+// TestCapacitySmoothsAckBurstSpike: one bucket inflated ~2x by batched peer
+// acks must not become the estimate when neighbours show the real rate.
+func TestCapacitySmoothsAckBurstSpike(t *testing.T) {
+	c := &capacityState{}
+	t0 := time.Unix(1_800_000_000, 0)
+	c.observe(t0, 0, 0, 0, true)
+	// Two normal buckets of 1 MiB/5s (~209 KB/s).
+	c.observe(t0.Add(5*time.Second), 1<<20, 1<<20, 1024, true)
+	c.observe(t0.Add(10*time.Second), 2<<20, 2<<20, 2048, true)
+	normal := c.capacity(t0.Add(10 * time.Second))
+	// A 2 MiB bucket immediately after (batched acks) would be ~419 KB/s raw.
+	c.observe(t0.Add(15*time.Second), 4<<20, 4<<20, 4096, true)
+	got := c.capacity(t0.Add(15 * time.Second))
+	if got >= uint64(4<<20)/5*9/10 {
+		t.Fatalf("single ack-burst bucket not damped: got %d, raw spike %d", got, uint64(4<<20)/5)
+	}
+	if got < normal {
+		t.Fatalf("smoothed peak fell below sustained rate: got %d, normal %d", got, normal)
 	}
 }

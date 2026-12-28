@@ -520,7 +520,7 @@ func (n *Netstack) selectRouteFunc(meshMgr *MeshManager) SelectRouteFunc {
 			// Branch 3: non-mesh advertised prefix → IPIP to egress EIP over
 			// next-hop Link NIC. Only this branch elects among several owners,
 			// and only here does the client source take part.
-			targetNodeID := meshMgr.SelectEgressNodeID(src, dst, route.Entries)
+			targetNodeID := meshMgr.SelectEgressNodeID(src, route.Prefix.String(), route.Entries)
 			if targetNodeID == "" {
 				util.LogModuleDebug("route", "[SELECT-ROUTE] dst=%s prefix=%s no_egress_node", dst, route.Prefix)
 				continue

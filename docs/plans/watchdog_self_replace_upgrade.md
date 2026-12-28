@@ -130,6 +130,10 @@ Windows 上 watchdog 自己就是从稳定路径 `phaethon.exe` 运行的，`Rep
 同时 `repairInterruptedUpgrade` 只在 watchdog 启动时运行，没有 exe 就没有进程可
 启动，无法自愈。
 
+2026-12-28 现场实锤补充：`ReplaceFileW` 失败本身也不是无副作用的——win 两次失败
+都出现“先把 `phaethon.exe` 移成 `.old`、随后放置 `.new` 失败”，稳定路径直接缺失；
+旧代码把这种失败误判为 `stableUnchanged=true`，回滚后仍无法拉起 worker。
+
 ### 方案：外部 updater 进程
 
 Windows（`externalUpgradeSwap=true`）的升级流程：
@@ -139,8 +143,10 @@ Windows（`externalUpgradeSwap=true`）的升级流程：
    `PHAETHON_UPGRADER=1` 启动（`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`，
    不继承 worker/handoff/updater 环境变量），随后立即退出；
 3. updater 从自己的镜像运行，**不映射 `phaethon.exe`**。它先等待旧 watchdog 与
-   旧 worker 的 PID 退出、实例锁释放，再用 `ReplaceFileW` 原子替换稳定路径
-   （稳定路径任一刻都是旧的或新的，永不缺失）；
+   旧 worker 的 PID 退出、实例锁释放；替换时先把当前 exe 复制为备份，再用
+   rename（`MoveFileEx(REPLACE_EXISTING)`）把 `.new` 直接覆盖到稳定路径——不在
+   替换前移走 exe，因此 `.new` 被锁/失败时旧 exe 原地不动，稳定路径任一刻都是
+   旧版或新版、永不缺失；
 4. 替换成功后复用 watchdog handoff 协议启动新 watchdog：新 worker ready 且版本
    等于目标版本 → 写成功状态、清请求/marker；失败 → 恢复备份、清请求、重启旧
    watchdog 并记录 `failed-rolled-back`；

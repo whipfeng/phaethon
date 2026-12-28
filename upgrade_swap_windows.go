@@ -4,81 +4,95 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
-	"syscall"
 	"time"
-	"unsafe"
 
 	"phaethon/util"
 )
 
-var replaceFileWProc = syscall.NewLazyDLL("kernel32.dll").NewProc("ReplaceFileW")
-
 const (
-	replaceFileIgnoreMergeErrors = 0x00000001
 	// swapAttempts/swapRetryDelay ride out transient sharing violations from
 	// AV/EDR scanners and the just-exited worker.
 	swapAttempts   = 20
 	swapRetryDelay = 250 * time.Millisecond
 )
 
-// installBinary replaces exe with newPath on Windows. ReplaceFileW performs
-// the replacement and backup creation in one call, so the stable path is never
-// absent. If it is unavailable/fails, fall back to the historical rename-away
-// sequence.
+// installBinary replaces exe with newPath on Windows.
 //
-// ReplaceFileW failure is not guaranteed to leave the stable path untouched
-// (it may fail after moving the replaced file). Every failure path therefore
-// re-checks the stable path and recovers immediately: install the staged
-// binary if the stable path vanished, or restore the backup when the staged
-// binary is unusable. A missing stable executable must never be returned as
-// "stableUnchanged".
+// The stable path is never renamed away. The current executable is preserved
+// as a copy at backupPath first, then the staged binary is renamed directly
+// over the stable path via MoveFileEx(REPLACE_EXISTING). Unlike ReplaceFileW —
+// whose failure can leave the replaced file moved aside and the stable path
+// missing — a failed replace leaves the old executable in place, so a locked
+// staged binary (AV scan, sharing violation) fails the upgrade safely and
+// rollback simply restarts the existing binary.
 //
-// Both paths are retried: the observed failure mode is a transient
-// ERROR_SHARING_VIOLATION right after the worker exits, which previously
-// aborted every Windows upgrade.
+// This runs from the detached updater process, where neither the old watchdog
+// nor its worker maps the stable executable; if they did, the replace would
+// fail safely without touching the file.
 func installBinary(exe, newPath, backupPath string) error {
 	if !fileExists(exe) {
 		return recoverMissingStable(exe, newPath, backupPath)
 	}
-	var lastCode uint32
+	if backupPath != "" && backupPath != exe {
+		if err := copyBackupFile(exe, backupPath); err != nil {
+			return &installError{err: fmt.Errorf("backup current binary: %w", err), stableUnchanged: true}
+		}
+	}
+	var lastErr error
 	for attempt := 0; attempt < swapAttempts; attempt++ {
-		if ok, code := replaceFileW(exe, newPath, backupPath); ok {
+		if err := os.Rename(newPath, exe); err == nil {
 			return nil
 		} else {
-			lastCode = code
+			lastErr = err
 		}
 		if !fileExists(exe) {
 			return recoverMissingStable(exe, newPath, backupPath)
 		}
 		time.Sleep(swapRetryDelay)
 	}
-	util.LogModuleWarn("main", "watchdog: ReplaceFileW failed after %d attempts (error=%d), falling back to rename", swapAttempts, lastCode)
+	util.LogModuleWarn("main", "watchdog: replace stable binary failed after %d attempts: %v", swapAttempts, lastErr)
+	if !fileExists(exe) {
+		return recoverMissingStable(exe, newPath, backupPath)
+	}
+	return &installError{err: fmt.Errorf("replace stable binary: %w", lastErr), stableUnchanged: true}
+}
 
-	for attempt := 0; attempt < swapAttempts; attempt++ {
-		if !fileExists(exe) {
-			return recoverMissingStable(exe, newPath, backupPath)
-		}
-		err := os.Rename(exe, backupPath)
-		if err == nil {
-			if err := os.Rename(newPath, exe); err != nil {
-				// The stable path is currently absent; put the backup back.
-				if restoreErr := restoreStableFromBackup(exe, backupPath); restoreErr != nil {
-					return &installError{err: fmt.Errorf("install staged binary: %w (restore failed: %v)", err, restoreErr), stableUnchanged: false}
-				}
-				return &installError{err: fmt.Errorf("install staged binary: %w", err), stableUnchanged: true}
-			}
-			return nil
-		}
-		if !fileExists(exe) {
-			return recoverMissingStable(exe, newPath, backupPath)
-		}
-		if attempt == swapAttempts-1 {
-			return &installError{err: fmt.Errorf("move current binary aside: %w", err), stableUnchanged: true}
-		}
-		time.Sleep(swapRetryDelay)
+// copyBackupFile writes a durable copy of the current executable at dst so the
+// old version survives an interrupted replace. The existing backup path is
+// overwritten atomically via a sibling temp file when possible.
+func copyBackupFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
 	}
-	return &installError{err: fmt.Errorf("move current binary aside: exhausted retries (ReplaceFileW error=%d)", lastCode), stableUnchanged: true}
+	defer in.Close()
+	tmp := dst + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = os.Chmod(tmp, 0755)
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // recoverMissingStable puts a usable executable back at the stable path when it
@@ -128,37 +142,6 @@ func restoreStableFromBackup(exe, backupPath string) error {
 	return fmt.Errorf("no backup candidate to restore")
 }
 
-func replaceFileW(replaced, replacement, backup string) (bool, uint32) {
-	rp, err := syscall.UTF16PtrFromString(replaced)
-	if err != nil {
-		return false, uint32(syscall.EINVAL)
-	}
-	np, err := syscall.UTF16PtrFromString(replacement)
-	if err != nil {
-		return false, uint32(syscall.EINVAL)
-	}
-	var bp *uint16
-	if backup != "" {
-		bp, err = syscall.UTF16PtrFromString(backup)
-		if err != nil {
-			return false, uint32(syscall.EINVAL)
-		}
-	}
-	r, _, e := replaceFileWProc.Call(
-		uintptr(unsafe.Pointer(rp)),
-		uintptr(unsafe.Pointer(np)),
-		uintptr(unsafe.Pointer(bp)),
-		uintptr(replaceFileIgnoreMergeErrors), 0, 0,
-	)
-	if r != 0 {
-		return true, 0
-	}
-	if errno, ok := e.(syscall.Errno); ok {
-		return false, uint32(errno)
-	}
-	return false, 1
-}
-
-// syncParentDir is a no-op on Windows; ReplaceFileW handles the replacement
-// atomically and directory handles are not fsync-able portably.
+// syncParentDir is a no-op on Windows; the rename itself is the durable
+// metadata operation and directory handles are not fsync-able portably.
 func syncParentDir(path string) {}

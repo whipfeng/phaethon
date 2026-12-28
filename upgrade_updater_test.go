@@ -269,6 +269,23 @@ func TestCleanupUpdaterResidue(t *testing.T) {
 	}
 }
 
+func TestRepairRemovesStaleUpdaterCopy(t *testing.T) {
+	t.Chdir(t.TempDir())
+	exe := filepath.Join(mustGetwd(t), "phaethon.exe")
+	writeFile(t, exe, "current")
+	stale := filepath.Join(mustGetwd(t), "phaethon-updater-999.exe")
+	writeFile(t, stale, "old-updater")
+
+	repairInterruptedUpgrade(exe)
+
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale updater copy survived startup repair: %v", err)
+	}
+	if got := readFile(t, exe); got != "current" {
+		t.Fatalf("executable changed: %q", got)
+	}
+}
+
 func TestParseUpdaterParamsRequiresCoreFields(t *testing.T) {
 	get := func(m map[string]string) func(string) string {
 		return func(k string) string { return m[k] }

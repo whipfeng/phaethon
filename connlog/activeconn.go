@@ -20,6 +20,7 @@ type ActiveConn struct {
 	OriginalDstAddr string    `json:"originalDstAddr,omitempty"`
 	DstAddr         string    `json:"dstAddr"`
 	DstPort         int       `json:"dstPort"`
+	DialAddr        string    `json:"dialAddr,omitempty"`
 	Proxy           string    `json:"proxy"`
 	ActualProxy     string    `json:"actualProxy,omitempty"`
 	Mapping         string    `json:"mapping,omitempty"`
@@ -40,6 +41,12 @@ func WithActiveSrcPort(p int) ActiveOption {
 
 func WithActiveVia(v string) ActiveOption {
 	return func(c *ActiveConn) { c.Via = v }
+}
+
+// WithActiveDialAddr records the address actually dialed when it differs from
+// the rule-matched destination.
+func WithActiveDialAddr(addr string) ActiveOption {
+	return func(c *ActiveConn) { c.DialAddr = addr }
 }
 
 // WithActiveFwdKey pins the cross-node correlation key (mesh flows pass the

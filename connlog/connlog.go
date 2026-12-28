@@ -21,8 +21,9 @@ type Event struct {
 	SrcAddr         string    `json:"srcAddr,omitempty"`
 	SrcPort         int       `json:"srcPort,omitempty"`         // client source port (when known)
 	OriginalDstAddr string    `json:"originalDstAddr,omitempty"` // Original destination before resolver redirection
-	DstAddr         string    `json:"dstAddr"`
+	DstAddr         string    `json:"dstAddr"`                   // Rule-matched target (domain or IP)
 	DstPort         int       `json:"dstPort"`
+	DialAddr        string    `json:"dialAddr,omitempty"` // Actual dial target when it differs from DstAddr (DIRECT resolution, local serving)
 	Proxy           string    `json:"proxy"`
 	ActualProxy     string    `json:"actualProxy,omitempty"` // Actual proxy used (after group resolution)
 	Mapping         string    `json:"mapping,omitempty"`
@@ -52,6 +53,13 @@ func WithConnID(id string) LogOption {
 
 func WithSrcPort(p int) LogOption {
 	return func(e *Event) { e.SrcPort = p }
+}
+
+// WithDialAddr records the address actually dialed, which differs from the
+// rule-matched destination when DIRECT resolves a host or a local service is
+// served in-process.
+func WithDialAddr(addr string) LogOption {
+	return func(e *Event) { e.DialAddr = addr }
 }
 
 func WithVia(v string) LogOption {

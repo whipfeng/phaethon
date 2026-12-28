@@ -3315,10 +3315,7 @@ function renderActiveConns() {
                 tr.addEventListener('click', () => openLogsWithPreset({ kind: 'id', value: c.id }));
                 tr.title = activeConnTooltip(c);
                 const src = c.srcAddr || '';
-                let dst = c.dstAddr + ':' + c.dstPort;
-                if (c.originalDstAddr && c.originalDstAddr !== c.dstAddr) {
-                    dst = c.originalDstAddr + ' → ' + dst;
-                }
+                const dst = connDstText(c);
                 tr.children[0].textContent = c.protocol || '';
                 tr.children[1].textContent = c.inbound || '';
                 tr.children[2].textContent = src;
@@ -3329,7 +3326,7 @@ function renderActiveConns() {
                     tr.children[2].title = i18n.t('dash.tunSrcHint');
                 }
                 tr.children[3].textContent = dst;
-                tr.children[3].title = [c.originalDstAddr, c.dstAddr + ':' + c.dstPort].filter(Boolean).join(' → ');
+                tr.children[3].title = connDstText(c);
                 tr.children[4].textContent = egressLabel(c);
                 durTd.dataset.start = String(c._startMs);
                 activeConnsRows.set(c.id, tr);
@@ -3349,7 +3346,7 @@ function renderActiveConns() {
         if (activeConnFilter) {
             activeConnsRows.forEach((tr, id) => {
                 const c = activeConnsMap.get(id);
-                const hay = [c.protocol, c.inbound, c.srcAddr, c.originalDstAddr, c.dstAddr, c.dstPort, c.rule, c.proxy, c.actualProxy, c.via, c.id].filter(Boolean).join(' ').toLowerCase();
+                const hay = [c.protocol, c.inbound, c.srcAddr, c.originalDstAddr, c.dstAddr, c.dialAddr, c.dstPort, c.rule, c.proxy, c.actualProxy, c.via, c.id].filter(Boolean).join(' ').toLowerCase();
                 tr.style.display = hay.includes(activeConnFilter) ? '' : 'none';
             });
         } else {
@@ -3379,6 +3376,9 @@ function activeConnTooltip(c) {
         i18n.t('dash.connRule') + ': ' + (c.rule || '-'),
         i18n.t('dash.connProxy') + ': ' + (c.proxy || '-'),
     ];
+    if (c.dialAddr && c.dialAddr !== c.dstAddr) {
+        lines.push(i18n.t('dash.ttDialAddr') + ': ' + c.dialAddr + ':' + c.dstPort);
+    }
     if (c.actualProxy) lines.push(i18n.t('dash.ttActualProxy') + ': ' + c.actualProxy);
     if (c.via) lines.push(i18n.t('dash.ttVia') + ': ' + c.via);
     if (c.mapping) lines.push(i18n.t('dash.ttMapping') + ': ' + c.mapping);
@@ -3497,10 +3497,7 @@ async function openConnsPopup() {
                 html += '</tr></thead><tbody>';
                 conns.forEach(c => {
                     const dur = formatDuration(Date.now() - new Date(c.startTime).getTime());
-                    let dst = c.dstAddr + ':' + c.dstPort;
-                    if (c.originalDstAddr && c.originalDstAddr !== c.dstAddr) {
-                        dst = c.originalDstAddr + ' → ' + dst;
-                    }
+                    const dst = connDstText(c);
                     const rule = egressLabel(c);
                     const inbound = c.inbound || '';
                     const selected = c.id === pipSelectedConnId ? ' class="selected"' : '';
@@ -3601,6 +3598,20 @@ function egressLabel(e) {
     return label;
 }
 
+// Destination hop chain: original (pre-rewrite) → rule-matched target →
+// actual dial address. The port belongs to the endpoint, so intermediate
+// hops print the bare address and the last hop prints addr:port.
+function connDstText(e) {
+    let text = `${e.dstAddr}:${e.dstPort}`;
+    if (e.dialAddr && e.dialAddr !== e.dstAddr) {
+        text = `${text} → ${e.dialAddr}:${e.dstPort}`;
+    }
+    if (e.originalDstAddr && e.originalDstAddr !== e.dstAddr) {
+        text = `${e.originalDstAddr} → ${text}`;
+    }
+    return text;
+}
+
 function connLogFormatEntry(e) {
     const date = new Date(e.time);
     const now = new Date();
@@ -3617,11 +3628,7 @@ function connLogFormatEntry(e) {
     const target = egressLabel(e);
     let line = `${icon} [${inbound}]`;
     if (e.connId) line += ` [${e.connId}]`;
-    let dstText = `${e.dstAddr}:${e.dstPort}`;
-    if (e.originalDstAddr && e.originalDstAddr !== e.dstAddr) {
-        dstText = `${e.originalDstAddr} → ${dstText}`;
-    }
-    line += ` ${e.protocol} ${src} → ${dstText} → ${target}`;
+    line += ` ${e.protocol} ${src} → ${connDstText(e)} → ${target}`;
     if (e.error) line += ` (${e.error})`;
     return {
         text: `[${time}] ${line}`,
@@ -3967,10 +3974,7 @@ async function openLogsPopup() {
                 const time = `${hours}:${minutes}:${seconds}.${ms}`;
                 const icon = e.status === 'ok' ? '✓' : '✗';
                 const inbound = e.inbound || '';
-                let dstDisplay = `${e.dstAddr}:${e.dstPort}`;
-                if (e.originalDstAddr && e.originalDstAddr !== e.dstAddr) {
-                    dstDisplay = `${e.originalDstAddr} → ${e.dstAddr}:${e.dstPort}`;
-                }
+                const dstDisplay = connDstText(e);
                 let target = e.rule || e.proxy || 'DIRECT';
                 if (e.actualProxy && e.actualProxy !== e.proxy) {
                     target += ' → ' + e.actualProxy;
@@ -3978,7 +3982,7 @@ async function openLogsPopup() {
                 let text = `${icon} [${inbound}] ${e.protocol} ${dstDisplay} → ${target}`;
                 if (e.error) text += ` (${e.error})`;
 
-                const searchFields = [e.dstAddr, e.originalDstAddr, e.rule, e.proxy, e.actualProxy, e.inbound, e.protocol, e.error, target].filter(Boolean).join(' ');
+                const searchFields = [e.dstAddr, e.originalDstAddr, e.dialAddr, e.rule, e.proxy, e.actualProxy, e.inbound, e.protocol, e.error, target].filter(Boolean).join(' ');
 
                 const div = pipWindow.document.createElement('div');
                 div.className = `log-line ${e.status}`;

@@ -69,7 +69,7 @@ type ConnectionHandler struct {
 	meshNetwork *net.IPNet
 
 	// Callback functions
-	isMeshIP         func(ip net.IP) bool
+	isMeshIP func(ip net.IP) bool
 	// isLocalSubnetIP reports whether ip belongs to a subnet owned by THIS
 	// node. Only these addresses may be served locally: a mesh address owned by
 	// another node must never be terminated by our console just because the
@@ -342,7 +342,7 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 		if h.adminHandler != nil {
 			util.LogModuleDebug("handler", "[TCP-DEBUG] [%s] [%s] localNodeDomain=true, serving via admin handler directly (bypassing OS network stack)", corrID, connID)
 			util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-ADMIN] [%s] serving via admin handler", connID)
-			rec.SetDst("localhost").Establish(connID, proxy, false)
+			rec.SetDialAddr("localhost").Establish(connID, proxy, false)
 			h.adminHandler.ServeConn(conn)
 			return
 		}
@@ -354,7 +354,7 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 		if err != nil {
 			util.LogModuleWarn("handler", "[%s] [%s] [%s] local dial %s:%d fail: %v", corrID, inbound, connID, dialAddr, resolvedPort, err)
 			util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-FAIL] [%s] local dial FAILED: %v", connID, err)
-			rec.SetDst(dialAddr).Fail(err)
+			rec.SetDialAddr(dialAddr).Fail(err)
 			return
 		}
 		util.LogModuleInfo("handler", "[HANDLECONN-LOCAL-SUCCESS] [%s] local dial SUCCESS", connID)
@@ -409,17 +409,17 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 			targetConn, fwdKey, err = dialer.MeshDial(dialAddr, resolvedPort, srcAddr, inbound, modeBMapping)
 			if err != nil {
 				util.LogModuleWarn("handler", "[%s] [%s] mesh dial %s:%d fail: %v", inbound, connID, dialAddr, resolvedPort, err)
-				rec.SetDst(dialAddr).Fail(err)
+				rec.SetDialAddr(dialAddr).Fail(err)
 				return
 			}
-			rec.SetDst(dialAddr).SetVia(meshEgressNode(net.ParseIP(srcAddr), ip)).SetFwdKey(fwdKey)
+			rec.SetDialAddr(dialAddr).SetVia(meshEgressNode(net.ParseIP(srcAddr), ip)).SetFwdKey(fwdKey)
 			util.LogModuleDebug("handler", "[TCP-DEBUG] [%s] mesh dial success, starting relay", connID)
 		} else {
 			util.LogModuleDebug("handler", "[TCP-DEBUG] [%s] dialing tcp %s:%d", connID, dialAddr, resolvedPort)
 			targetConn, err = dialer.DialRouteAware("tcp", net.JoinHostPort(dialAddr, fmt.Sprintf("%d", resolvedPort)))
 			if err != nil {
 				util.LogModuleWarn("handler", "[%s] [%s] direct dial %s:%d fail: %v", inbound, connID, dialAddr, resolvedPort, err)
-				rec.SetDst(dialAddr).Fail(err)
+				rec.SetDialAddr(dialAddr).Fail(err)
 				return
 			}
 			util.LogModuleDebug("handler", "[TCP-DEBUG] [%s] direct dial success, starting relay", connID)
@@ -612,7 +612,7 @@ func (h *ConnectionHandler) HandleUDPConn(netstackConn net.Conn, srcAddr string,
 		targetConn, err = dialer.ListenPacketBoundTo("udp", "", dialIP)
 		if err != nil {
 			util.LogModuleWarn("handler", "[%s] [%s] udp direct dial %s:%d fail: %v", inbound, connID, resolvedAddr, resolvedPort, err)
-			rec.SetDst(dialIP.String()).Fail(err)
+			rec.SetDialAddr(dialIP.String()).Fail(err)
 			return
 		}
 	}
@@ -622,7 +622,7 @@ func (h *ConnectionHandler) HandleUDPConn(netstackConn net.Conn, srcAddr string,
 	dstUDPAddr := &net.UDPAddr{IP: dialIP, Port: resolvedPort}
 	util.LogModuleDebug("handler", "[%s] [%s] udp %s:%d -> %s", inbound, connID, resolvedAddr, resolvedPort, proxyDesc(proxy))
 	if localNodeDomain {
-		rec.SetDst("127.0.0.1")
+		rec.SetDialAddr("127.0.0.1")
 	}
 	rec.Establish(connID, proxy, proxy.IsDirect())
 

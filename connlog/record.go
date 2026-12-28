@@ -16,6 +16,7 @@ type Record struct {
 	originalDst string
 	dst         string
 	port        int
+	dialAddr    string
 	matchResult *config.MatchResult
 	connID      string
 	via         string // mesh egress node ID, display-only
@@ -61,10 +62,10 @@ func (r *Record) Resolve(dst string, port int, matchResult *config.MatchResult) 
 	return r
 }
 
-// SetDst overrides the display destination, e.g. after a DIRECT dial resolved
-// the host to a concrete IP.
-func (r *Record) SetDst(addr string) *Record {
-	r.dst = addr
+// SetDialAddr records the address actually dialed, keeping Dst as the
+// rule-matched target so the log can show both without changing meaning.
+func (r *Record) SetDialAddr(addr string) *Record {
+	r.dialAddr = addr
 	return r
 }
 
@@ -97,7 +98,7 @@ func (r *Record) Establish(connID string, proxy *config.Proxy, direct bool) {
 	r.log("ok", nil)
 	// Track active connection after logging
 	TrackActive(connID, r.inbound, r.protocol, r.srcAddr, r.originalDst, r.dst, r.port, r.matchResult,
-		WithActiveSrcPort(r.srcPort), WithActiveVia(r.via), WithActiveFwdKey(r.fwdKey))
+		WithActiveSrcPort(r.srcPort), WithActiveVia(r.via), WithActiveFwdKey(r.fwdKey), WithActiveDialAddr(r.dialAddr))
 }
 
 // Close removes the active-connection entry. Safe to defer unconditionally.
@@ -112,7 +113,7 @@ func (r *Record) log(status string, err error) {
 		return
 	}
 	r.finished = true
-	opts := []LogOption{WithConnID(r.connID), WithSrcPort(r.srcPort), WithVia(r.via)}
+	opts := []LogOption{WithConnID(r.connID), WithSrcPort(r.srcPort), WithVia(r.via), WithDialAddr(r.dialAddr)}
 	if r.fwdKey != "" {
 		opts = append(opts, WithFwdKey(r.fwdKey))
 	}

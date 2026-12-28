@@ -1,8 +1,11 @@
 package connlog
 
 import (
+	"errors"
 	"sync"
 	"testing"
+
+	"phaethon/config"
 )
 
 // resetForTest simulates a process restart: in-memory counters and
@@ -82,6 +85,38 @@ func TestCorrelationFields(t *testing.T) {
 	rec.Close()
 	if len(GetActiveConns()) != 0 {
 		t.Fatal("Close must remove the active entry")
+	}
+}
+
+// The rule-matched destination must stay intact while the address actually
+// dialed is recorded separately, on both success and failure paths.
+func TestRecordDialAddr(t *testing.T) {
+	resetForTest()
+	mr := &config.MatchResult{ProxyName: "DIRECT", Rule: "MATCH"}
+	rec := Start("TUN", "TCP", "10.99.0.5", "icube-api.example.net").WithConn("c-1", 40000)
+	rec.Resolve("icube-api.example.net", 443, mr).SetDialAddr("198.51.100.7")
+	rec.Fail(errors.New("timeout"))
+
+	ev := GetLogs()[0]
+	if ev.DstAddr != "icube-api.example.net" || ev.DstPort != 443 {
+		t.Fatalf("dstAddr must stay the rule-matched target: %+v", ev)
+	}
+	if ev.DialAddr != "198.51.100.7" {
+		t.Fatalf("dialAddr not recorded on the failure path: %+v", ev)
+	}
+
+	resetForTest()
+	rec = Start("TUN", "TCP", "10.99.0.5", "honeycomb.example.cn").WithConn("c-2", 40001)
+	rec.Resolve("honeycomb.example.cn", 443, mr).SetDialAddr("203.0.113.9")
+	rec.Establish("c-2", nil, true)
+
+	ev = GetLogs()[0]
+	if ev.DstAddr != "honeycomb.example.cn" || ev.DialAddr != "203.0.113.9" {
+		t.Fatalf("success log must carry both target and dial address: %+v", ev)
+	}
+	ac := GetActiveConns()
+	if len(ac) != 1 || ac[0].DstAddr != "honeycomb.example.cn" || ac[0].DialAddr != "203.0.113.9" {
+		t.Fatalf("active conn must carry both target and dial address: %+v", ac)
 	}
 }
 

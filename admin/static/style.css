@@ -3241,7 +3241,7 @@ td[data-label="P2P"] .p2p-cfg-line {
 .sub-detail-row > td,
 .publish-detail-row > td,
 .group-detail-row > td {
-    background: var(--bg-secondary);
+    background: transparent;
     padding: 0.75rem 1rem;
     border-left: 1px solid var(--accent);
     border-right: 1px solid var(--accent);
@@ -3377,10 +3377,10 @@ td[data-label="P2P"] .p2p-cfg-line {
     opacity: 0.55;
 }
 .expandable-row { cursor: pointer; }
-/* Unified selected/expanded look: subtle fill + accent border enclosure,
-   shared by subscriptions, publisher and proxy-group tables. */
+/* Unified selected/expanded look: no selected fill/highlight, only the accent
+   border enclosure around the expanded row and its detail row. */
 tr.selected > td {
-    background: rgba(88, 166, 255, 0.05);
+    background: transparent;
     border-top: 1px solid var(--accent);
     border-bottom: 1px solid var(--accent);
 }
@@ -3411,6 +3411,11 @@ tr.selected .expand-chevron {
     margin: 0;
     background: transparent;
 }
+.data-table .expand-chevron {
+    display: inline-block;
+    margin-right: 0.25rem;
+    transition: transform 0.2s;
+}
 
 /* Sensitive protocol field with eye toggle */
 .proto-field-secret .proto-val {
@@ -3435,6 +3440,9 @@ tr.selected .expand-chevron {
     color: inherit;
 }
 .data-table tr.selected:hover {
+    background: transparent;
+}
+.data-table tr.selected > td {
     background: transparent;
 }
 

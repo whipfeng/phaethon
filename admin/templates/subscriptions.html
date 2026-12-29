@@ -946,7 +946,7 @@ onPageBusinessVersion('publish-tokens', () => refreshPublishSection(), 'publish-
 {{range .Subscriptions}}
 {{$runtime := index $.SubData .Name}}
 <tr data-name="{{.Name}}" data-url="{{.URL}}" data-interval="{{if .Interval}}{{.Interval}}{{else}}3600{{end}}" data-user-agent="{{.UserAgent}}" class="expandable-row {{if not (.Enabled | enabled)}}row-disabled{{end}}" onclick="toggleSubExpand('{{.Name}}')">
-    <td data-label="Name"><strong>{{.Name}}</strong></td>
+    <td data-label="Name"><span class="expand-chevron">▶</span> <strong>{{.Name}}</strong></td>
     <td data-label="URL" class="text-muted text-small" style="max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{.URL}}</td>
     <td data-label="Interval">{{if .Interval}}{{.Interval}}{{else}}3600{{end}}s</td>
     <td data-label="Nodes">{{if $runtime}}{{len $runtime.nodes}}{{else}}0{{end}}</td>
@@ -995,7 +995,7 @@ onPageBusinessVersion('publish-tokens', () => refreshPublishSection(), 'publish-
 {{define "publish-rows"}}
 {{range .Rows}}
 <tr data-name="{{.Name}}" class="expandable-row {{if not .Enabled}}row-disabled{{end}}" onclick="togglePublishExpand('{{.Name}}')">
-    <td data-label="Name"><strong>{{.Name}}</strong></td>
+    <td data-label="Name"><span class="expand-chevron">▶</span> <strong>{{.Name}}</strong></td>
     <td data-label="Status">
         {{if .Expired}}<span class="badge badge-warn" data-i18n="publish.expired">Expired</span>
         {{else if .Enabled}}<span class="status-dot status-active"></span> <span data-i18n="common.enabled">Enabled</span>

@@ -1,7 +1,34 @@
-# win 升级原子替换 Access denied（待查，2026-12-29）
+# win 升级原子替换 Access denied（已定位，2026-12-29）
 
-状态：待定位（win 当前离线，等上线后继续）
+状态：根因已确认（360 安全卫士文件保护拦截），v238 已恢复运行
 关联：`docs/plans/watchdog_self_replace_upgrade.md` §9、`upgrade_swap_windows.go`、`upgrade_updater.go`
+
+## 根因（2026-12-29 实锤）
+
+360 安全卫士的「修改 系统运行的重要文件」防护（自动阻止）拦截了所有对
+`<deploy-dir>\phaethon.exe` 的重命名操作。360 日志逐条对应每次失败：
+
+- 00:10、01:13、06:46-06:56、07:06、21:22 的失败时间点，360 均记录
+  `[自动阻止] 修改 系统运行的重要文件 / 动作：重命名`，进程为
+  `<deploy-dir>\phaethon-updater.exe`（或 `phaethon-updater-<pid>.exe`、
+  `powershell.exe`、`phaethon.exe.old`），目标路径均为
+  `<deploy-dir>\phaethon.exe`。
+- 该拦截发生在 360 内核过滤驱动层，用户态看到的就是
+  `MoveFileEx(REPLACE_EXISTING)` / `Rename-Item` 返回 `Access denied`。
+- 即使把部署目录加入 360「信任目录」，该「重要文件」防护模块仍继续拦截
+  （21:22 的 v238 升级尝试仍被自动阻止）；而在资源管理器里手工重命名可成功。
+- 360 同期还拦截/清除了诊断工具（`handle64.exe` 驱动、测试 sleeper 程序）以及
+  `powershell.exe` 拉起 `phaethon.exe` / `explorer.exe` 等操作。
+
+## 结论与处置
+
+- 不是 phaethon 升级代码的权限/文件锁问题；v238 的原子替换失败时旧 exe 保持不变
+  并安全回滚，行为正确（v223 两步 rename 在 360 拦截下会留下稳定路径缺失窗口，
+  该问题已由 v238 原子替换消除）。
+- win 已通过手工把 `.new` 重命名为 `phaethon.exe` 恢复到 v238 并上线。
+- 后续要让 win 自动升级成功，需在 360 中放行/关闭该防护：将
+  `phaethon-updater.exe`（或整个部署目录）加入 360 木马防火墙/文件保护白名单，
+  或关闭「系统运行的重要文件」防护，或卸载 360。
 
 ## 现象
 
@@ -28,21 +55,18 @@ updater: rollback finished ...
   替换失败窗口内**没有任何 phaethon 进程**，之后才由回滚拉起新 watchdog+worker。
 - 同一台 win 上，对**非运行中的 `phaethon.exe` 副本**用同样 API 替换成功；
   对运行中的普通 exe 做直接覆盖失败（`Access denied`）、两步 rename 成功。
-- 曾怀疑 360 安全卫士（win 上 `fltmc` 有 `360AntiSteal`/`360Box64`/`360FsFlt`，
-  且 `ZhuDongFangYu.exe` 在运行），但：
-  - 360 目录在失败时间窗没有对应拦截日志；
-  - 对副本的原子替换在 360 运行时成功；
-  - 因此暂不能归因于 360，需要进一步取证。
+- 已确认为 360 安全卫士的「修改 系统运行的重要文件」防护拦截（见上节）；
+  360 的拦截日志与每次失败时间点逐条吻合。
+- 曾尝试把部署目录加入 360「信任目录」，但 21:22 的升级尝试仍被自动阻止，
+  说明需要放行到具体防护模块/程序（或关闭该防护），仅信任目录不够。
 - vm、qgw（同为 Windows 包）同样流程升级成功，未出现 Access denied。
 
-## 待查方向（win 上线后）
+## 后续建议
 
-1. 在升级替换窗口用 Restart Manager / 句柄枚举（`RmGetList` 或 Sysinternals handle）
-   列出持有 `phaethon.exe` 的进程；确认是残留进程对象句柄、父进程句柄、还是过滤驱动。
-2. 对比 360 停止/加入目录信任前后的原子替换结果；确认是否为其文件保护/过滤驱动。
-3. 检查旧 watchdog 的父进程/进程对象是否仍被外部持有（例如由终端启动时父进程持有句柄）；
-   如成立，考虑 watchdog 启动时自脱离/reexec，使旧进程退出后镜像引用立即释放。
-4. 确认后决定：保持 updater 原子替换（零窗口）并消除锁持有者；不退回两步 rename。
+1. win 侧在 360 中把 `phaethon-updater.exe`（或部署目录）加入木马防火墙/文件保护
+   白名单，或关闭「系统运行的重要文件」防护，或卸载 360；否则自动升级仍会被拦。
+2. 保持 updater 原子替换（零窗口）与失败安全回滚，不退回两步 rename。
+3. 如其它 Windows 节点也装同类安全软件，升级前先确认放行策略。
 
 ## 当前代码策略
 

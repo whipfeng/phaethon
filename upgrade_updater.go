@@ -222,6 +222,13 @@ func stageUpdaterBinary(exe string) (string, error) {
 	return dst, nil
 }
 
+// appendUpdaterArgs preserves the original service arguments so the watchdog
+// started after the swap (handoffToNewWatchdog forwards os.Args[1:]) keeps
+// flags such as -admin-port and -D properties.
+func appendUpdaterArgs(updaterPath string, orig []string) []string {
+	return append([]string{updaterPath}, orig...)
+}
+
 // spawnUpgradeUpdater starts the already-staged detached updater copy and
 // returns immediately. The caller (old watchdog) must exit right after so it
 // releases the stable executable mapping.
@@ -241,7 +248,7 @@ func spawnUpgradeUpdater(updaterPath, exe, newPath, backupPath, target, oldVersi
 		return fmt.Errorf("open %s: %w", os.DevNull, err)
 	}
 	defer devnull.Close()
-	proc, err := os.StartProcess(updaterPath, []string{updaterPath}, &os.ProcAttr{
+	proc, err := os.StartProcess(updaterPath, appendUpdaterArgs(updaterPath, os.Args[1:]), &os.ProcAttr{
 		Env:   env,
 		Files: []*os.File{devnull, devnull, devnull},
 		Sys:   detachedProcSys(),
@@ -330,8 +337,20 @@ func updaterRollback(p updaterParams, h updaterHooks, reason error) int {
 	_ = upgrade.ClearMarker()
 
 	var startErr error
-	if restoreErr == nil && fileExists(p.Exe) && p.OldVersion != "" {
-		startErr = h.startWatchdog(p.Exe, p.OldVersion)
+	if fileExists(p.Exe) {
+		switch {
+		case restoreErr == nil && p.OldVersion != "":
+			startErr = h.startWatchdog(p.Exe, p.OldVersion)
+		case restoreErr != nil:
+			// Restore failed; try to bring up whatever executable is in place
+			// rather than leaving the node with no watchdog at all.
+			if p.Target != "" {
+				startErr = h.startWatchdog(p.Exe, p.Target)
+			}
+			if startErr != nil && p.OldVersion != "" && p.OldVersion != p.Target {
+				startErr = h.startWatchdog(p.Exe, p.OldVersion)
+			}
+		}
 		if startErr != nil {
 			upgradeLog("updater: rollback watchdog not ready: %v", startErr)
 		}

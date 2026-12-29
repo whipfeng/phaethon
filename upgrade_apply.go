@@ -254,14 +254,30 @@ func restoreBackup(exe, backupPath string) error {
 	failedPath := stagedPath(exe, ".failed")
 	_ = os.Remove(failedPath)
 	if fileExists(exe) {
-		if err := os.Rename(exe, failedPath); err != nil {
+		if err := renameWithRetry(exe, failedPath); err != nil {
 			return fmt.Errorf("move failed binary aside: %w", err)
 		}
 	}
-	if err := os.Rename(src, exe); err != nil {
+	if err := renameWithRetry(src, exe); err != nil {
 		return fmt.Errorf("restore backup %s: %w", src, err)
 	}
 	return nil
+}
+
+const (
+	restoreRenameAttempts = 20
+	restoreRenameDelay    = 250 * time.Millisecond
+)
+
+func renameWithRetry(from, to string) error {
+	var err error
+	for i := 0; i < restoreRenameAttempts; i++ {
+		if err = os.Rename(from, to); err == nil {
+			return nil
+		}
+		time.Sleep(restoreRenameDelay)
+	}
+	return err
 }
 
 // minRestoredBinarySize rejects zero/partial files left by an interrupted

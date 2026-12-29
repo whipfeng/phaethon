@@ -8,6 +8,8 @@ import (
 	"os"
 	"time"
 
+	"golang.org/x/sys/windows"
+
 	"phaethon/util"
 )
 
@@ -43,7 +45,7 @@ func installBinary(exe, newPath, backupPath string) error {
 	}
 	var lastErr error
 	for attempt := 0; attempt < swapAttempts; attempt++ {
-		if err := os.Rename(newPath, exe); err == nil {
+		if err := replaceStableFile(newPath, exe); err == nil {
 			return nil
 		} else {
 			lastErr = err
@@ -58,6 +60,21 @@ func installBinary(exe, newPath, backupPath string) error {
 		return recoverMissingStable(exe, newPath, backupPath)
 	}
 	return &installError{err: fmt.Errorf("replace stable binary: %w", lastErr), stableUnchanged: true}
+}
+
+// replaceStableFile atomically replaces dst with src and asks Windows to flush
+// the rename metadata before returning (MOVEFILE_WRITE_THROUGH), so a power
+// loss after a successful swap does not silently roll the directory entry back.
+func replaceStableFile(src, dst string) error {
+	from, err := windows.UTF16PtrFromString(src)
+	if err != nil {
+		return err
+	}
+	to, err := windows.UTF16PtrFromString(dst)
+	if err != nil {
+		return err
+	}
+	return windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
 }
 
 // copyBackupFile writes a durable copy of the current executable at dst so the

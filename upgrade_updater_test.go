@@ -315,6 +315,60 @@ func TestRepairRemovesStaleUpdaterCopy(t *testing.T) {
 	}
 }
 
+func TestAppendUpdaterArgs(t *testing.T) {
+	orig := []string{"-admin-port", "39998", "-Dfoo=bar"}
+	got := appendUpdaterArgs("phaethon-updater.exe", orig)
+	want := []string{"phaethon-updater.exe", "-admin-port", "39998", "-Dfoo=bar"}
+	if len(got) != len(want) {
+		t.Fatalf("args = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("args[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestUpdaterRestoreFailureStillAttemptsStart(t *testing.T) {
+	t.Chdir(t.TempDir())
+	exe := filepath.Join(mustGetwd(t), "phaethon")
+	writeFile(t, exe, "old-binary")
+	writeFile(t, exe+".new", "new-binary")
+	p := updaterTestParams(t, exe, "v2", "v1")
+	var started []string
+	h := updaterHooks{
+		waitGone: func(int, time.Duration) bool { return true },
+		waitLock: func(time.Duration) bool { return true },
+		swap:     swapBinary,
+		restore: func(exe, backupPath string) error {
+			return errors.New("restore denied")
+		},
+		startWatchdog: func(path, target string) error {
+			started = append(started, target)
+			if target == "v2" {
+				return errors.New("new watchdog failed")
+			}
+			return nil
+		},
+	}
+	if rc := runUpgradeUpdaterWith(p, h); rc == 0 {
+		t.Fatal("runUpgradeUpdaterWith succeeded, want rollback failure code")
+	}
+	foundOld := false
+	for _, tgt := range started {
+		if tgt == "v1" {
+			foundOld = true
+		}
+	}
+	if !foundOld {
+		t.Fatalf("rollback did not attempt starting old watchdog after restore failure: calls=%v", started)
+	}
+	st := upgrade.ReadStatus()
+	if st.Status != upgrade.StatusFailedRolledBack || st.LastError == "" {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
 func TestUpdaterPathIsFixedName(t *testing.T) {
 	got := updaterPathFor(filepath.Join("C:", "app", "phaethon.exe"))
 	want := filepath.Join("C:", "app", "phaethon-updater.exe")

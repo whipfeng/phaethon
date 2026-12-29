@@ -65,3 +65,8 @@
   - 订阅节点使用 `proxyProtocolFields`；
   - 发布详情中映射来源节点使用 `mappingProtocolFields`（并叠加 entry 的 skip-cert-verify），订阅来源节点使用 `proxyProtocolFields`。
 - 模板与 JS 共用同一字段结构与 `.proto-field` 样式；新增 `mappingProtocolFields` 单测与敏感字段/眼睛模板断言。
+
+## 9. 选中样式统一与代理组表格化（2026-12-29 追加）
+
+- 选中/展开样式统一：订阅源、订阅发布、代理组共用同一套 `tr.selected` 规则——低透明度底色 + accent 边框包围（首末单元格补左右边框），展开详情行同样带 accent 左右/底边框，不再使用刺眼高亮背景。
+- 代理组改为标准列表表格（`#group-table`，与代理/映射/订阅表格一致）：列 = 组名（带展开箭头）| 类型 | 成员统计/预览标签 | 订阅 | 启用开关 | 操作（Test/Edit/Copy/Delete）；每行后跟隐藏的 `tr.group-detail-row`，点击组行只在自身下方展开成员详情，收起/刷新恢复逻辑同前。

@@ -1305,7 +1305,7 @@ window.addEventListener('scroll', () => {
 }, true);
 
 async function toggleGroup(name, enabled) {
-    const card = document.querySelector(`.group-row[data-group="${CSS.escape(name)}"], .group-card[data-group="${CSS.escape(name)}"]`);
+    const card = document.querySelector(`#group-table tr[data-name="${CSS.escape(name)}"], .group-row[data-group="${CSS.escape(name)}"], .group-card[data-group="${CSS.escape(name)}"]`);
     const checkbox = card ? card.querySelector('input[type="checkbox"]') : null;
     try {
         const res = await fetch(`./api/groups/${encodeURIComponent(name)}/toggle`, {
@@ -1334,11 +1334,11 @@ var groupMembersState = {};
 var expandedGroups = new Set();
 
 function getGroupRow(name) {
-    return document.querySelector(`.group-row[data-group="${CSS.escape(name)}"]`);
+    return document.querySelector(`#group-table tr[data-name="${CSS.escape(name)}"], .group-row[data-group="${CSS.escape(name)}"]`);
 }
 
 function getGroupDetail(name) {
-    return document.querySelector(`.group-row-detail[data-detail-group="${CSS.escape(name)}"]`);
+    return document.querySelector(`tr.group-detail-row[data-detail-group="${CSS.escape(name)}"], .group-row-detail[data-detail-group="${CSS.escape(name)}"]`);
 }
 
 function ensureGroupDetail(name) {
@@ -1346,7 +1346,8 @@ function ensureGroupDetail(name) {
     if (!detail) return null;
     if (detail.dataset.initialized === '1') return detail;
     detail.dataset.initialized = '1';
-    detail.innerHTML = `
+    const host = detail.querySelector('td') || detail;
+    host.innerHTML = `
         <div class="group-detail-panel" data-detail-group="${escapeHtml(name)}">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem;">
                 <h4 style="margin:0;font-size:0.95rem;">${escapeHtml(name)} <span class="type-badge" style="margin-left:0.5rem;">members</span></h4>
@@ -1383,7 +1384,8 @@ function toggleGroupExpand(name) {
         expandedGroups.delete(name);
         row.classList.remove('selected');
         detail.style.display = 'none';
-        detail.innerHTML = '';
+        const host = detail.querySelector('td') || detail;
+        host.innerHTML = '';
         detail.dataset.initialized = '';
         return;
     }
@@ -2133,37 +2135,53 @@ function toggleGroupsSection() {
 
 {{define "proxy-groups-section"}}
         {{if .Groups}}
-        <div class="groups-list">
-        {{range .Groups}}
-        {{$stats := index $.GroupStats .Name}}
-        <div class="group-row {{if not (.Enabled | enabled)}}row-disabled{{end}}" data-group="{{.Name}}">
-            <div class="group-row-header" onclick="toggleGroupExpand('{{.Name}}')">
-                <span class="expand-chevron">▶</span>
-                <h4>{{.Name}} <span class="type-badge">{{.Type}}</span></h4>
-                <span class="text-muted group-summary">
-                    <span data-i18n="proxy.totalMembers">Total</span>: {{$stats.total}}
-                    {{if $stats.active}} · <span data-i18n="proxy.activeMember">Active</span>: {{$stats.active}}{{end}}
-                    {{if .Subscription}} · <span data-i18n="proxy.groupSub">Subscription</span>: {{.Subscription}}{{end}}
-                </span>
-                <div class="group-preview-tags">
-                    {{range $i, $m := .GetMembers}}
-                    {{if lt $i 5}}<span class="tag">{{$m.Name}}</span>{{end}}
-                    {{end}}
-                </div>
-                <div class="group-actions" onclick="event.stopPropagation()">
-                    <button onclick="testGroup('{{.Name}}', this)" class="btn btn-sm btn-outline" data-i18n="proxy.btnTest">Test</button>
-                    <label class="switch" style="margin-right:0.25rem;" title="{{if .Enabled | enabled}}Enabled{{else}}Disabled{{end}}">
-                        <input type="checkbox" {{if .Enabled | enabled}}checked{{end}} onchange="toggleGroup('{{.Name}}', this.checked)">
-                        <span class="slider"></span>
-                    </label>
-                    <button onclick="editGroup('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="proxy.btnEdit">Edit</button>
-                    <button onclick="copyGroup('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
-                    <button onclick="deleteGroup('{{.Name}}')" class="btn btn-sm btn-danger" data-i18n="proxy.btnDelete">Delete</button>
-                </div>
-            </div>
-            <div class="group-row-detail" data-detail-group="{{.Name}}" style="display:none;"></div>
-        </div>
-        {{end}}
+        <div class="table-responsive">
+            <table class="data-table" id="group-table">
+                <thead>
+                    <tr>
+                        <th data-i18n="proxy.name">Name</th>
+                        <th data-i18n="proxy.type">Type</th>
+                        <th data-i18n="proxy.members">Members</th>
+                        <th data-i18n="proxy.groupSub">Subscription</th>
+                        <th data-i18n="common.enabled">Enabled</th>
+                        <th data-i18n="proxy.actions">Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {{range .Groups}}
+                {{$stats := index $.GroupStats .Name}}
+                <tr class="expandable-row {{if not (.Enabled | enabled)}}row-disabled{{end}}" data-name="{{.Name}}" data-group="{{.Name}}" onclick="toggleGroupExpand('{{.Name}}')">
+                    <td data-label="Name"><span class="expand-chevron">▶</span> <strong>{{.Name}}</strong></td>
+                    <td data-label="Type"><code class="type-badge">{{.Type}}</code></td>
+                    <td data-label="Members">
+                        <span data-i18n="proxy.totalMembers">Total</span>: {{$stats.total}}
+                        {{if $stats.active}} · <span data-i18n="proxy.activeMember">Active</span>: {{$stats.active}}{{end}}
+                        <div class="group-preview-tags">
+                            {{range $i, $m := .GetMembers}}
+                            {{if lt $i 5}}<span class="tag">{{$m.Name}}</span>{{end}}
+                            {{end}}
+                        </div>
+                    </td>
+                    <td data-label="Subscription">{{if .Subscription}}{{.Subscription}}{{else}}<span class="text-muted">-</span>{{end}}</td>
+                    <td data-label="Enabled" onclick="event.stopPropagation()">
+                        <label class="switch" title="{{if .Enabled | enabled}}Enabled{{else}}Disabled{{end}}">
+                            <input type="checkbox" {{if .Enabled | enabled}}checked{{end}} onchange="toggleGroup('{{.Name}}', this.checked)">
+                            <span class="slider"></span>
+                        </label>
+                    </td>
+                    <td data-label="Actions" onclick="event.stopPropagation()">
+                        <button onclick="testGroup('{{.Name}}', this)" class="btn btn-sm btn-outline" data-i18n="proxy.btnTest">Test</button>
+                        <button onclick="editGroup('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="proxy.btnEdit">Edit</button>
+                        <button onclick="copyGroup('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
+                        <button onclick="deleteGroup('{{.Name}}')" class="btn btn-sm btn-danger" data-i18n="proxy.btnDelete">Delete</button>
+                    </td>
+                </tr>
+                <tr class="group-detail-row" data-detail-group="{{.Name}}" style="display:none;">
+                    <td colspan="6"></td>
+                </tr>
+                {{end}}
+                </tbody>
+            </table>
         </div>
         {{else}}
         <p class="text-muted" data-i18n="proxy.noGroups">No groups defined.</p>

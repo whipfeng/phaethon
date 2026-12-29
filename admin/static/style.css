@@ -3239,9 +3239,13 @@ td[data-label="P2P"] .p2p-cfg-line {
     word-break: break-all;
 }
 .sub-detail-row > td,
-.publish-detail-row > td {
+.publish-detail-row > td,
+.group-detail-row > td {
     background: var(--bg-secondary);
     padding: 0.75rem 1rem;
+    border-left: 1px solid var(--accent);
+    border-right: 1px solid var(--accent);
+    border-bottom: 1px solid var(--accent);
 }
 .sub-detail-panel,
 .publish-detail-panel {
@@ -3373,7 +3377,40 @@ td[data-label="P2P"] .p2p-cfg-line {
     opacity: 0.55;
 }
 .expandable-row { cursor: pointer; }
-tr.selected { background: rgba(88, 166, 255, 0.08); }
+/* Unified selected/expanded look: subtle fill + accent border enclosure,
+   shared by subscriptions, publisher and proxy-group tables. */
+tr.selected > td {
+    background: rgba(88, 166, 255, 0.05);
+    border-top: 1px solid var(--accent);
+    border-bottom: 1px solid var(--accent);
+}
+tr.selected > td:first-child {
+    border-left: 1px solid var(--accent);
+}
+tr.selected > td:last-child {
+    border-right: 1px solid var(--accent);
+}
+tr.selected .expand-chevron {
+    transform: rotate(90deg);
+    color: var(--accent);
+}
+#group-table .group-preview-tags {
+    margin-top: 0.25rem;
+}
+#group-table .expand-chevron {
+    display: inline-block;
+    margin-right: 0.25rem;
+    transition: transform 0.2s;
+}
+#group-table tr.group-detail-row > td {
+    padding: 0;
+}
+#group-table tr.group-detail-row .group-detail-panel {
+    border: none;
+    padding: 0.85rem 1rem;
+    margin: 0;
+    background: transparent;
+}
 
 /* Sensitive protocol field with eye toggle */
 .proto-field-secret .proto-val {

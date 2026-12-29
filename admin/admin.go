@@ -654,7 +654,6 @@ type pageTemplates struct {
 	subscriptions *template.Template
 	rules         *template.Template
 	mappings      *template.Template
-	publish       *template.Template
 	resolvers     *template.Template
 	admin         *template.Template
 	reverseWizard *template.Template
@@ -747,6 +746,7 @@ func templateFuncs() template.FuncMap {
 			return !strings.HasPrefix(strings.TrimSpace(rule), "//")
 		},
 		"p2pCompatible": config.IsP2PCompatibleType,
+		"proxyFields":   proxyProtocolFields,
 		"host": func(addr string) string {
 			host, _, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -796,7 +796,6 @@ func (s *AdminServer) parseTemplates() {
 		subscriptions: parsePage("subscriptions.html"),
 		rules:         parsePage("rules.html"),
 		mappings:      parsePage("mappings.html"),
-		publish:       parsePage("publish.html"),
 		resolvers:     parsePage("resolvers.html"),
 		admin:         parsePage("admin.html"),
 		reverseWizard: parsePage("reverse-wizard.html"),
@@ -1984,6 +1983,7 @@ func (s *AdminServer) subscriptionsPageData() map[string]interface{} {
 		"Title":         "Subscriptions",
 		"Subscriptions": subs,
 		"SubData":       subData,
+		"Rows":          publishRows(),
 		"SaveTarget":    "base",
 		"CanSwitch":     false,
 	}
@@ -2036,7 +2036,7 @@ func formatPublishTime(t time.Time) string {
 	return t.Local().Format("2006-01-02 15:04")
 }
 
-func (s *AdminServer) publishPageData() map[string]interface{} {
+func publishRows() []publishRowView {
 	tokens, _ := db.ListPublishTokens()
 	now := time.Now()
 	rows := make([]publishRowView, 0, len(tokens))
@@ -2061,16 +2061,19 @@ func (s *AdminServer) publishPageData() map[string]interface{} {
 		}
 		rows = append(rows, row)
 	}
+	return rows
+}
+
+func (s *AdminServer) publishPageData() map[string]interface{} {
 	return map[string]interface{}{
-		"Title":      "Publish",
-		"Rows":       rows,
-		"SaveTarget": "base",
-		"CanSwitch":  false,
+		"Rows": publishRows(),
 	}
 }
 
+// handlePublishPage keeps old /publish links working; the publisher now lives
+// on the unified Subscriptions page.
 func (s *AdminServer) handlePublishPage(w http.ResponseWriter, r *http.Request) {
-	s.render(w, r, "publish.html", s.publishPageData())
+	http.Redirect(w, r, "./subscriptions", http.StatusFound)
 }
 
 func (s *AdminServer) handlePublishSectionPartial(w http.ResponseWriter, r *http.Request) {
@@ -2080,7 +2083,7 @@ func (s *AdminServer) handlePublishSectionPartial(w http.ResponseWriter, r *http
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	if err := s.pages.publish.ExecuteTemplate(w, "publish-section-response", s.publishPageData()); err != nil {
+	if err := s.pages.subscriptions.ExecuteTemplate(w, "publish-section-response", s.publishPageData()); err != nil {
 		http.Error(w, "render publish section fail: "+err.Error(), http.StatusInternalServerError)
 	}
 }
@@ -4689,6 +4692,10 @@ func (s *AdminServer) apiSubscriptionActions(w http.ResponseWriter, r *http.Requ
 	path := strings.TrimPrefix(r.URL.Path, "/api/subscriptions/")
 	parts := strings.Split(path, "/")
 	if len(parts) < 2 {
+		if len(parts) == 1 && parts[0] != "" && r.Method == http.MethodGet {
+			s.apiSubscriptionDetail(w, parts[0])
+			return
+		}
 		s.apiSubscriptions(w, r)
 		return
 	}
@@ -4791,6 +4798,7 @@ func (s *AdminServer) apiSubscriptionActions(w http.ResponseWriter, r *http.Requ
 				"type":            p.Type,
 				"server":          p.Server,
 				"port":            p.Port,
+				"fields":          proxyProtocolFields(p.WithOverride(ov)),
 				"alive":           h.Alive,
 				"latencyMs":       h.Latency.Milliseconds(),
 				"lastCheck":       h.LastCheck,
@@ -4839,6 +4847,37 @@ func (s *AdminServer) apiSubscriptionActions(w http.ResponseWriter, r *http.Requ
 	default:
 		httpError(w, "invalid subscription action", http.StatusBadRequest)
 	}
+}
+
+// apiSubscriptionDetail returns one subscription's metadata (used by the
+// inline expanded row on the Subscriptions page).
+func (s *AdminServer) apiSubscriptionDetail(w http.ResponseWriter, name string) {
+	sub, err := db.GetSubscription(name)
+	if err != nil || sub == nil {
+		httpError(w, "subscription not found", http.StatusNotFound)
+		return
+	}
+	interval := 3600
+	if sub.Interval != nil {
+		interval = *sub.Interval
+	}
+	var dns map[string]interface{}
+	if sub.DNS != nil {
+		dns = map[string]interface{}{
+			"proxy-server-nameserver": sub.DNS.ProxyServerNameserver,
+			"default-nameserver":      sub.DNS.DefaultNameserver,
+			"nameserver":              sub.DNS.Nameserver,
+		}
+	}
+	jsonResponse(w, map[string]interface{}{
+		"name":       sub.Name,
+		"url":        sub.URL,
+		"interval":   interval,
+		"enabled":    sub.IsEnabled(),
+		"user-agent": sub.UserAgent,
+		"nodeCount":  len(s.getSubscriptionProxies(sub.Name)),
+		"dns":        dns,
+	})
 }
 
 func (s *AdminServer) apiToggleSubscription(w http.ResponseWriter, r *http.Request) {
@@ -7032,8 +7071,6 @@ func (s *AdminServer) render(w http.ResponseWriter, r *http.Request, pageName st
 		t = s.pages.rules
 	case "mappings.html":
 		t = s.pages.mappings
-	case "publish.html":
-		t = s.pages.publish
 	case "resolvers.html":
 		t = s.pages.resolvers
 	case "admin.html":

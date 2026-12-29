@@ -391,7 +391,7 @@ const NAV_ITEMS = {
     './proxies': { icon: '🔌', label: 'Proxies', i18n: 'nav.proxies' },
     './rules': { icon: '📜', label: 'Rules', i18n: 'nav.rules' },
     './mappings': { icon: '🗺️', label: 'Mappings', i18n: 'nav.mappings' },
-    './publish': { icon: '📤', label: 'Publish', i18n: 'nav.publish' },
+    './subscriptions': { icon: '📡', label: 'Subscriptions', i18n: 'nav.subscriptions' },
     './resolvers': { icon: '↗️', label: 'Resolvers', i18n: 'nav.resolvers' },
     './reverse': { icon: '🧙', label: 'Reverse', i18n: 'nav.reverse' },
     './package': { icon: '📦', label: 'Package', i18n: 'nav.package' }
@@ -3096,6 +3096,14 @@ let connLogBoot = null;         // server process identity; change => restart, c
         toggleCollapse(header);
     });
     document.addEventListener('htmx:afterSwap', applyPersistedCollapse);
+    // Restore expanded inline detail panels after SSE-driven partial swaps.
+    document.addEventListener('htmx:afterSwap', function (ev) {
+        const target = ev.detail && ev.detail.target;
+        if (!target) return;
+        if (target.id === 'groups-section' && typeof window.restoreExpandedGroups === 'function') window.restoreExpandedGroups();
+        if (target.id === 'sub-section' && typeof window.restoreExpandedSubs === 'function') window.restoreExpandedSubs();
+        if (target.id === 'publish-section' && typeof window.restoreExpandedPublish === 'function') window.restoreExpandedPublish();
+    });
     if (document.readyState !== 'loading') applyPersistedCollapse();
     else document.addEventListener('DOMContentLoaded', applyPersistedCollapse);
 })();

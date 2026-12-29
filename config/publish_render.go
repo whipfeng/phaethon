@@ -91,6 +91,13 @@ func (o publishProxy) MarshalYAML() (interface{}, error) {
 	return &node, nil
 }
 
+// ResolvePublishEntry returns the concrete proxy an entry renders to under
+// the given live sources (nil when the source is missing/disabled). The
+// console uses it to show the same protocol fields as the proxy list.
+func ResolvePublishEntry(e PublishEntry, src PublishSources) *Proxy {
+	return renderEntry(e, src)
+}
+
 // PublishEntryRenderable reports whether an entry currently resolves to a
 // proxy under the given sources. The console preview uses it to list skipped
 // entries without duplicating the render rules.

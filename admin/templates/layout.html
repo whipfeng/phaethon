@@ -31,8 +31,8 @@
                 <li class="nav-section"><span data-i18n="nav.config">配置</span></li>
                 <li><a href="./proxies" hx-get="./proxies" hx-target="#main-content" hx-swap="innerHTML" hx-push-url="true" {{if eq .Title "Proxies"}}class="active"{{end}} data-i18n="nav.proxies">🔌 Proxies</a></li>
                 <li><a href="./rules" hx-get="./rules" hx-target="#main-content" hx-swap="innerHTML" hx-push-url="true" {{if eq .Title "Rules"}}class="active"{{end}} data-i18n="nav.rules">📜 Rules</a></li>
+                <li><a href="./subscriptions" hx-get="./subscriptions" hx-target="#main-content" hx-swap="innerHTML" hx-push-url="true" {{if eq .Title "Subscriptions"}}class="active"{{end}} data-i18n="nav.subscriptions">📡 订阅</a></li>
                 <li><a href="./mappings" hx-get="./mappings" hx-target="#main-content" hx-swap="innerHTML" hx-push-url="true" {{if eq .Title "Mappings"}}class="active"{{end}} data-i18n="nav.mappings">🗺️ Mappings</a></li>
-                <li><a href="./publish" hx-get="./publish" hx-target="#main-content" hx-swap="innerHTML" hx-push-url="true" {{if eq .Title "Publish"}}class="active"{{end}} data-i18n="nav.publish">📤 订阅发布</a></li>
                 <li class="nav-section"><span data-i18n="nav.network">网络</span></li>
                 <li><a href="./tun" hx-get="./tun" hx-target="#main-content" hx-swap="innerHTML" hx-push-url="true" {{if eq .Title "TUN"}}class="active"{{end}} data-i18n="nav.tun">🌐 TUN</a></li>
                 <li><a href="./mesh" hx-get="./mesh" hx-target="#main-content" hx-swap="innerHTML" hx-push-url="true" {{if eq .Title "Mesh"}}class="active"{{end}} data-i18n="nav.mesh">🔷 Mesh</a></li>
@@ -244,13 +244,13 @@
                         <span class="icon">📜</span>
                         <span class="label" data-i18n="nav.rules">Rules</span>
                     </a>
+                    <a href="./subscriptions" class="drawer-item" hx-get="./subscriptions" hx-target="#main-content" hx-swap="innerHTML" hx-push-url="true" onclick="toggleBottomDrawer()">
+                        <span class="icon">📡</span>
+                        <span class="label" data-i18n="nav.subscriptions">Subscriptions</span>
+                    </a>
                     <a href="./mappings" class="drawer-item" hx-get="./mappings" hx-target="#main-content" hx-swap="innerHTML" hx-push-url="true" onclick="toggleBottomDrawer()">
                         <span class="icon">🗺️</span>
                         <span class="label" data-i18n="nav.mappings">Mappings</span>
-                    </a>
-                    <a href="./publish" class="drawer-item" hx-get="./publish" hx-target="#main-content" hx-swap="innerHTML" hx-push-url="true" onclick="toggleBottomDrawer()">
-                        <span class="icon">📤</span>
-                        <span class="label" data-i18n="nav.publish">Publish</span>
                     </a>
                 </div>
                 <div class="drawer-section">

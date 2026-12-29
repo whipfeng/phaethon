@@ -270,10 +270,26 @@ func TestPublishDetailAndPreviewAPI(t *testing.T) {
 	if !strings.Contains(prev.YAML, "node-a") || !strings.Contains(prev.YAML, "skip-cert-verify: true") {
 		t.Fatalf("preview yaml missing rendered node/flag:\n%s", prev.YAML)
 	}
+	var raw struct {
+		Nodes []struct {
+			Name   string       `json:"name"`
+			Type   string       `json:"type"`
+			Fields []proxyField `json:"fields"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode preview nodes: %v", err)
+	}
+	if len(raw.Nodes) != 1 || raw.Nodes[0].Name != "node-a" || raw.Nodes[0].Type != "trojan" {
+		t.Fatalf("preview nodes = %+v", raw.Nodes)
+	}
 }
 
-func TestPublishPageRenders(t *testing.T) {
+func TestSubscriptionsPageRendersBothSections(t *testing.T) {
 	initPublishTestDB(t)
+	if err := db.PutSubscription(&config.Subscription{Name: "S1", URL: "https://example.com/sub"}); err != nil {
+		t.Fatalf("put subscription: %v", err)
+	}
 	if err := db.PutPublishToken(&config.PublishToken{
 		ID: "hash-page", Name: "p1", Enabled: true, Prefix: "phs_vm~abc",
 		CreatedAt: time.Now(),
@@ -283,14 +299,80 @@ func TestPublishPageRenders(t *testing.T) {
 	}
 	s := NewAdminServer(&config.AdminConfig{Enabled: true})
 	rec := httptest.NewRecorder()
-	s.handlePublishPage(rec, httptest.NewRequest(http.MethodGet, "/publish", nil))
+	s.handleSubscriptionsPage(rec, httptest.NewRequest(http.MethodGet, "/subscriptions", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("page status = %d body=%s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	for _, want := range []string{`data-name="p1"`, `id="publish-detail-modal"`, `id="publish-modal"`, `data-label="Status"`} {
+	for _, want := range []string{`id="sub-card"`, `id="publish-card"`, `data-name="S1"`, `data-name="p1"`, `id="publish-modal"`, `data-label="Status"`} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("publish page missing %q", want)
+			t.Fatalf("subscriptions page missing %q", want)
 		}
+	}
+
+	// /publish is kept as a redirect to the unified page.
+	rec = httptest.NewRecorder()
+	s.handlePublishPage(rec, httptest.NewRequest(http.MethodGet, "/publish", nil))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("/publish status = %d, want 302", rec.Code)
+	}
+}
+
+func TestSubscriptionDetailAndNodesFields(t *testing.T) {
+	initPublishTestDB(t)
+	if err := db.PutSubscription(&config.Subscription{
+		Name: "s1", URL: "https://example.com/sub", UserAgent: "ua/1",
+		DNS: &config.ClashDNS{ProxyServerNameserver: []string{"https://doh.example/dns-query"}},
+	}); err != nil {
+		t.Fatalf("put sub: %v", err)
+	}
+	if err := db.PutSubscriptionNodes("s1", map[string]*config.Proxy{
+		"H1": {Name: "H1", Type: config.ProxyH_TUNNEL, Server: "h.example", Port: 443, URL: "https://h.example/tunnel"},
+	}); err != nil {
+		t.Fatalf("put nodes: %v", err)
+	}
+	s := &AdminServer{}
+
+	rec := httptest.NewRecorder()
+	s.apiSubscriptionActions(rec, httptest.NewRequest(http.MethodGet, "/api/subscriptions/s1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("detail status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var detail struct {
+		Name string `json:"name"`
+		DNS  struct {
+			ProxyServerNameserver []string `json:"proxy-server-nameserver"`
+		} `json:"dns"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	if detail.Name != "s1" || len(detail.DNS.ProxyServerNameserver) != 1 {
+		t.Fatalf("detail = %+v", detail)
+	}
+
+	rec = httptest.NewRecorder()
+	s.apiSubscriptionActions(rec, httptest.NewRequest(http.MethodGet, "/api/subscriptions/s1/nodes", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("nodes status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var nodes []struct {
+		Name   string       `json:"name"`
+		Fields []proxyField `json:"fields"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &nodes); err != nil {
+		t.Fatalf("decode nodes: %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].Name != "H1" {
+		t.Fatalf("nodes = %+v", nodes)
+	}
+	foundURL := false
+	for _, f := range nodes[0].Fields {
+		if f.Key == "url" && f.Value == "https://h.example/tunnel" {
+			foundURL = true
+		}
+	}
+	if !foundURL {
+		t.Fatalf("node fields lost h_tunnel url: %+v", nodes[0].Fields)
 	}
 }

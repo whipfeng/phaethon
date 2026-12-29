@@ -16,10 +16,8 @@ func renderAdminTemplate(t *testing.T, page, name string, data map[string]interf
 	s := &AdminServer{}
 	s.parseTemplates()
 	var tmpl = s.pages.proxies
-	if page == "subscriptions" {
+	if page == "subscriptions" || page == "publish" {
 		tmpl = s.pages.subscriptions
-	} else if page == "publish" {
-		tmpl = s.pages.publish
 	}
 	var buf bytes.Buffer
 	if err := tmpl.ExecuteTemplate(&buf, name, data); err != nil {
@@ -31,12 +29,16 @@ func renderAdminTemplate(t *testing.T, page, name string, data map[string]interf
 func TestProxyRowsTemplateKeepsActions(t *testing.T) {
 	html := renderAdminTemplate(t, "proxies", "proxy-rows-response", map[string]interface{}{
 		"Proxies": []*config.Proxy{{
-			Name: "P1", Type: "h_tunnel", Server: "example.com", Port: 443, Enabled: adminBoolPtr(true),
+			Name: "P1", Type: "h_tunnel", Server: "example.com", Port: 443,
+			URL: "https://example.com/tunnel", Enabled: adminBoolPtr(true),
 		}},
 	})
 	if !strings.Contains(html, `data-name="P1"`) || !strings.Contains(html, "editProxy('P1')") ||
 		!strings.Contains(html, "toggleProxyEnabled('P1'") {
 		t.Fatal("proxy row lost its action controls")
+	}
+	if !strings.Contains(html, "proto-field") || !strings.Contains(html, "https://example.com/tunnel") {
+		t.Fatal("proxy row lost protocol-specific fields (h_tunnel URL)")
 	}
 	if !strings.Contains(html, `id="proxies-count"`) || !strings.Contains(html, "hx-swap-oob") {
 		t.Fatal("proxy partial lost the out-of-band count")
@@ -119,7 +121,7 @@ func TestPublishSectionTemplateKeepsActions(t *testing.T) {
 	})
 	for _, want := range []string{
 		`data-name="P1"`, `data-label="Status"`, `data-label="Actions"`,
-		"viewPublish('P1')", "editPublish('P1')", "togglePublish('P1', this.checked)",
+		"togglePublishExpand('P1')", "editPublish('P1')", "togglePublish('P1', this.checked)",
 		`id="publish-count"`, "hx-swap-oob",
 	} {
 		if !strings.Contains(html, want) {

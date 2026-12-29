@@ -1,0 +1,49 @@
+# 订阅控制台统一：订阅源 + 订阅发布同页、行内展开详情、协议字段统一
+
+| | |
+|---|---|
+| 版本 | v0.1 |
+| 状态 | 已实现 |
+| 日期 | 2026-12-29 |
+| 范围 | `admin/templates/subscriptions.html`、`admin/templates/proxies.html`、`admin/templates/layout.html`、`admin/admin.go`、`admin/publish.go`、`admin/proxy_fields.go`、`config/publish_render.go`、`admin/static/app.js`、`admin/static/i18n.js`、`admin/static/style.css` |
+
+## 1. 信息架构（A 方案）
+
+- 顶层「📡 订阅」页（`/subscriptions`）统一承载：
+  - 订阅源：拉取上游订阅、生成节点池
+  - 订阅发布：对外发布 Clash 订阅 token（消费映射与订阅节点）
+- 「代理」页只保留代理节点与代理组；「映射」页只保留映射。
+- 旧 `/publish` 路由重定向到 `/subscriptions`；原独立 publish 模板删除。
+- 导航/底部抽屉/底部导航自定义项：`./publish` 替换为 `./subscriptions`。
+
+## 2. 详情统一行内展开
+
+- **订阅源行**「详情」：在行下插入展开面板，展示订阅元信息（URL、User-Agent、interval、启用、节点数、DNS/DoH 配置摘要）与节点列表；节点表包含名称/类型/服务器/端口/**协议参数**/健康/延迟/测试按钮；保留「节点面板」入口打开 NodeViewer（完整健康测试与链路覆盖编辑）。
+- **订阅发布行**「详情」：行下展开面板，展示发布元信息、解析后的发布节点表与订阅预览（YAML）；仅编辑仍使用弹窗。
+- SSE/htmx 局部刷新后恢复展开状态：`expandedSubs` / `expandedPublish` 在 `#sub-section` / `#publish-section` swap 后重新插入并加载面板（`window.restoreExpandedSubs` / `window.restoreExpandedPublish`）。
+
+## 3. 协议字段统一
+
+- 新增 `admin/proxy_fields.go`：`proxyProtocolFields(*config.Proxy) []proxyField`，统一提取非敏感协议字段（h_tunnel `url`、vless `flow/network/ws-path/ws-host/fingerprint/reality/alpn`、`sni/servername/cipher/username/skip-cert-verify/pin-sha256/health-check-url/reverse-address/path-mtu/tfo/private-key=set` 等），不输出密码/UUID/私钥明文。
+- 同一份字段用于：
+  - 代理列表新增「协议参数」列（模板函数 `proxyFields`）；
+  - `GET /api/subscriptions/{name}/nodes` 每个节点返回 `fields`，订阅展开节点表渲染同一组 chips；
+  - `GET /api/publish-tokens/{name}/preview` 返回 `nodes`（通过 `config.ResolvePublishEntry` 解析来源），发布展开节点表按同样字段展示（来源为映射的显示映射解析后的类型/服务器/端口/SNI 等字段，来源为订阅节点的显示节点协议字段）。
+- 新增 `GET /api/subscriptions/{name}` 返回订阅详情（含 DNS/DoH 配置摘要）。
+
+## 4. 订阅发布编辑弹窗重做
+
+- 来源选择从原生多选下拉改为**可搜索的分组复选列表**（Mappings / 各订阅分组，支持筛选、批量勾选后「添加所选」）。
+- 条目表精简为 6 列：节点名 | 来源 | 链路选项（P2P / P2P UDP / V2 / UDP / 跳过证书校验，统一 switch 样式） | Server | Port | 删除。
+- 已有到期时间按绝对时间编辑；统一表单布局/按钮/switch 风格。
+
+## 5. 代理组展开状态保留
+
+- `window.restoreExpandedGroups` 在 `#groups-section` 局部刷新后按 `expandedGroups` 重建已展开面板并重新加载成员；
+- `app.js` 统一在 `htmx:afterSwap` 中按目标 id 调用 `restoreExpandedGroups` / `restoreExpandedSubs` / `restoreExpandedPublish`。
+
+## 6. 测试
+
+- `admin/proxy_fields_test.go`：h_tunnel URL/通用字段与 VLESS 协议字段、无密码泄漏。
+- `admin/publish_test.go`：订阅详情/节点 fields、发布预览 nodes、统一订阅页渲染与 `/publish` 重定向。
+- `admin/list_templates_test.go`：代理行协议字段列、发布区块行内展开按钮。

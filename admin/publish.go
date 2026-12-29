@@ -180,10 +180,8 @@ func (s *AdminServer) apiPublishTokenItem(w http.ResponseWriter, r *http.Request
 			return
 		}
 		skipped := make([]string, 0)
+		nodes := make([]map[string]interface{}, 0, len(t.Entries))
 		for _, e := range t.Entries {
-			if config.PublishEntryRenderable(e, src) {
-				continue
-			}
 			label := e.Name
 			if label == "" {
 				label = e.SourceRef
@@ -191,11 +189,37 @@ func (s *AdminServer) apiPublishTokenItem(w http.ResponseWriter, r *http.Request
 					label += "/" + e.NodeRef
 				}
 			}
-			skipped = append(skipped, label)
+			proxy := config.ResolvePublishEntry(e, src)
+			if proxy == nil {
+				skipped = append(skipped, label)
+				continue
+			}
+			name := e.Name
+			if name == "" {
+				name = proxy.Name
+			}
+			if name == "" {
+				name = label
+			}
+			nodes = append(nodes, map[string]interface{}{
+				"name":        name,
+				"source_kind": e.SourceKind,
+				"source_ref":  e.SourceRef,
+				"node_ref":    e.NodeRef,
+				"type":        proxy.Type,
+				"server":      proxy.Server,
+				"port":        proxy.Port,
+				"fields":      proxyProtocolFields(proxy),
+				"p2p":         e.P2P,
+				"p2p-udp":     e.P2PUDP,
+				"v2":          e.V2,
+				"udp":         e.UDP,
+			})
 		}
 		jsonResponse(w, map[string]interface{}{
 			"yaml":     string(body),
 			"skipped":  skipped,
+			"nodes":    nodes,
 			"total":    len(t.Entries),
 			"rendered": len(t.Entries) - len(skipped),
 		})

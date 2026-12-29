@@ -144,10 +144,10 @@ Windows（`externalUpgradeSwap=true`）的升级流程：
    `PHAETHON_UPGRADER=1` 启动（`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`，
    不继承 worker/handoff/updater 环境变量），随后立即退出；
 3. updater 从自己的镜像运行，**不映射 `phaethon.exe`**。它先等待旧 watchdog 与
-   旧 worker 的 PID 退出、实例锁释放；替换时先把 `phaethon.exe` 改名为备份，再把
-   `.new` 改名为 `phaethon.exe`——Windows 允许重命名正在运行/仍被引用的镜像并
-   在原路径创建新文件，但不允许 `ReplaceFileW`/直接覆盖（会 `Access denied`，
-   旧进程对象被父进程持有句柄时尤甚）。第二步失败立即把备份改回，稳定路径不缺失；
+   旧 worker 的 PID 退出、实例锁释放；替换时先把当前 exe 复制为备份，再用
+   `MoveFileEx(REPLACE_EXISTING)` 把 `.new` 直接覆盖到稳定路径（原子目录项替换：
+   成功即新版，失败旧 exe 原样保留），**不执行 rename-away 两步操作**，因此稳定
+   路径永不缺失；原子替换失败只做安全回滚，不退回两步 rename；
 4. 替换成功后复用 watchdog handoff 协议启动新 watchdog：新 worker ready 且版本
    等于目标版本 → 写成功状态、清请求/marker；失败 → 恢复备份、清请求、重启旧
    watchdog 并记录 `failed-rolled-back`；
@@ -165,14 +165,12 @@ Windows（`externalUpgradeSwap=true`）的升级流程：
 首版修复发布时，正在运行的旧 watchdog 仍执行旧替换逻辑，因此**这次升级**
 不能关闭终端/不要杀进程；升级到带 updater 的版本之后的所有 Windows 升级均走原子路径。
 
-### 2026-12-28 win 现场补充
+### 2026-12-29 win 现场补充
 
-win 节点反复在替换阶段失败（`Access is denied`）。最终实测定位：Windows 对
-正在运行/仍被引用的可执行文件拒绝原地覆盖（`ReplaceFileW` 与
-`MoveFileEx(REPLACE_EXISTING)` 均 `Access denied`；旧 watchdog 进程退出后，
-若其父进程仍持有进程句柄，镜像仍被引用），但允许“先改名旧 exe 到备份、再把
-`.new` 改名到稳定路径”。vm 与 qgw 的 watchdog 由 handoff 接管、无残留父句柄，
-所以旧路径未触发该条件。修复后的 Windows 替换统一采用两步 rename + 失败立即
-恢复备份；不再调用 `ReplaceFileW`，也不再对已存在 exe 做直接覆盖。360 安全
-卫士虽在 win 上运行，但实测不影响该 rename 流程，不是根因。
+win 节点在 updater 独立运行、旧 phaethon 进程均已退出的窗口内，原子替换
+`phaethon.exe.new -> phaethon.exe` 仍持续返回 `Access denied`（旧 exe 保持完整，
+updater 安全回滚并重新拉起旧 watchdog，节点未掉线）。vm/qgw 同包升级正常。
+已排除旧 `ReplaceFileW` 半破坏路径；持有者/过滤驱动原因待 win 上线后继续定位，
+详见 `docs/issues/win-upgrade-access-denied-20261229.md`。当前代码保持 updater +
+原子替换（零窗口），不退回两步 rename。
 

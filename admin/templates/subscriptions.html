@@ -187,7 +187,7 @@ function publishFlagBadge(v, label) {
 
 function protoFieldChips(fields) {
     if (!fields || !fields.length) return '<span class="text-muted">-</span>';
-    return fields.map(f => `<span class="proto-field"><span class="proto-key">${escapeHtml(f.key)}</span><span class="proto-val">${escapeHtml(f.value)}</span></span>`).join('');
+    return '<div class="proto-fields">' + fields.map(f => `<span class="proto-field"><span class="proto-key">${escapeHtml(f.key)}</span><span class="proto-val">${escapeHtml(f.value)}</span></span>`).join('') + '</div>';
 }
 
 function publishSourceLabel(e) {

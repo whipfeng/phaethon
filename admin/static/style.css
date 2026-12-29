@@ -3195,10 +3195,12 @@ td[data-label="P2P"] .p2p-cfg-line {
 
 /* ===== Unified protocol fields & inline detail panels ===== */
 .proto-fields-cell {
+    max-width: 360px;
+}
+.proto-fields {
     display: flex;
     flex-wrap: wrap;
     gap: 0.25rem;
-    max-width: 360px;
 }
 .proto-field {
     display: inline-flex;

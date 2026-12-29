@@ -2109,7 +2109,7 @@ function toggleGroupsSection() {
                         <td data-label="Server">{{.Server}}</td>
                         <td data-label="Port">{{.Port}}</td>
                         <td data-label="Protocol" class="proto-fields-cell">
-                            {{range proxyFields .}}<span class="proto-field"><span class="proto-key">{{.Key}}</span><span class="proto-val">{{.Value}}</span></span>{{end}}
+                            <div class="proto-fields">{{range proxyFields .}}<span class="proto-field"><span class="proto-key">{{.Key}}</span><span class="proto-val">{{.Value}}</span></span>{{end}}</div>
                         </td>
                         <td data-label="Password">
                             {{if .Password}}

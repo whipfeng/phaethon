@@ -654,6 +654,7 @@ type pageTemplates struct {
 	subscriptions *template.Template
 	rules         *template.Template
 	mappings      *template.Template
+	publish       *template.Template
 	resolvers     *template.Template
 	admin         *template.Template
 	reverseWizard *template.Template
@@ -795,6 +796,7 @@ func (s *AdminServer) parseTemplates() {
 		subscriptions: parsePage("subscriptions.html"),
 		rules:         parsePage("rules.html"),
 		mappings:      parsePage("mappings.html"),
+		publish:       parsePage("publish.html"),
 		resolvers:     parsePage("resolvers.html"),
 		admin:         parsePage("admin.html"),
 		reverseWizard: parsePage("reverse-wizard.html"),
@@ -1633,6 +1635,8 @@ func (s *AdminServer) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/partials/subscription-section", s.handleSubscriptionSectionPartial)
 	mux.HandleFunc("/partials/subscription-summary-rows", s.handleSubscriptionSummaryRowsPartial)
 	mux.HandleFunc("/mappings", s.handleMappingsPage)
+	mux.HandleFunc("/publish", s.handlePublishPage)
+	mux.HandleFunc("/partials/publish-section", s.handlePublishSectionPartial)
 	mux.HandleFunc("/resolvers", s.handleResolversPage)
 	mux.HandleFunc("/reverse", s.handleReverseWizardPage)
 	mux.HandleFunc("/logs", s.handleLogsPage)
@@ -2010,6 +2014,74 @@ func (s *AdminServer) handleSubscriptionSummaryRowsPartial(w http.ResponseWriter
 	w.Header().Set("Cache-Control", "no-store")
 	if err := s.pages.proxies.ExecuteTemplate(w, "subscription-summary-response", s.subscriptionsPageData()); err != nil {
 		http.Error(w, "render subscription summary fail: "+err.Error(), http.StatusInternalServerError)
+	}
+}
+
+type publishRowView struct {
+	Name       string
+	Enabled    bool
+	Expired    bool
+	ExpiresAt  string
+	EntryCount int
+	Prefix     string
+	Holder     string
+	LastUsed   string
+	CreatedAt  string
+}
+
+func formatPublishTime(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.Local().Format("2006-01-02 15:04")
+}
+
+func (s *AdminServer) publishPageData() map[string]interface{} {
+	tokens, _ := db.ListPublishTokens()
+	now := time.Now()
+	rows := make([]publishRowView, 0, len(tokens))
+	for _, t := range tokens {
+		if t == nil {
+			continue
+		}
+		row := publishRowView{
+			Name:       t.Name,
+			Enabled:    t.Enabled,
+			Expired:    t.Expired(now),
+			EntryCount: len(t.Entries),
+			Prefix:     t.Prefix,
+			Holder:     t.Holder,
+			CreatedAt:  formatPublishTime(t.CreatedAt),
+		}
+		if t.ExpiresAt != nil {
+			row.ExpiresAt = formatPublishTime(*t.ExpiresAt)
+		}
+		if t.LastUsedAt != nil {
+			row.LastUsed = formatPublishTime(*t.LastUsedAt)
+		}
+		rows = append(rows, row)
+	}
+	return map[string]interface{}{
+		"Title":      "Publish",
+		"Rows":       rows,
+		"SaveTarget": "base",
+		"CanSwitch":  false,
+	}
+}
+
+func (s *AdminServer) handlePublishPage(w http.ResponseWriter, r *http.Request) {
+	s.render(w, r, "publish.html", s.publishPageData())
+}
+
+func (s *AdminServer) handlePublishSectionPartial(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := s.pages.publish.ExecuteTemplate(w, "publish-section-response", s.publishPageData()); err != nil {
+		http.Error(w, "render publish section fail: "+err.Error(), http.StatusInternalServerError)
 	}
 }
 
@@ -6960,6 +7032,8 @@ func (s *AdminServer) render(w http.ResponseWriter, r *http.Request, pageName st
 		t = s.pages.rules
 	case "mappings.html":
 		t = s.pages.mappings
+	case "publish.html":
+		t = s.pages.publish
 	case "resolvers.html":
 		t = s.pages.resolvers
 	case "admin.html":

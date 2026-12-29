@@ -3161,3 +3161,34 @@ td[data-label="P2P"] .p2p-cfg-line {
     min-height: 120px;
     padding: 0.25rem;
 }
+
+/* ===== Subscription publisher page ===== */
+.card-help {
+    padding: 0 1rem;
+    margin: 0 0 0.75rem;
+}
+.publish-preview {
+    max-height: 320px;
+    overflow: auto;
+    margin: 0.5rem 0 0;
+    padding: 0.75rem;
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    font-size: 0.78rem;
+    line-height: 1.45;
+    white-space: pre;
+}
+.publish-source-picker {
+    width: 100%;
+    min-height: 130px;
+    padding: 0.25rem;
+}
+.publish-entries-table td {
+    vertical-align: middle;
+}
+.publish-entries-table input[type="text"],
+.publish-entries-table input[type="number"] {
+    width: 100%;
+    min-width: 90px;
+}

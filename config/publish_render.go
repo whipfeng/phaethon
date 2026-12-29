@@ -91,6 +91,13 @@ func (o publishProxy) MarshalYAML() (interface{}, error) {
 	return &node, nil
 }
 
+// PublishEntryRenderable reports whether an entry currently resolves to a
+// proxy under the given sources. The console preview uses it to list skipped
+// entries without duplicating the render rules.
+func PublishEntryRenderable(e PublishEntry, src PublishSources) bool {
+	return renderEntry(e, src) != nil
+}
+
 func renderEntry(e PublishEntry, src PublishSources) *Proxy {
 	switch e.SourceKind {
 	case PublishSourceMapping:

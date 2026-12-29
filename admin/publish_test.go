@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -209,5 +210,87 @@ func TestSubscriptionNodeOptionsPatchAndClear(t *testing.T) {
 	rec = patch(`{"nope":true}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("unknown option: status %d, want 400", rec.Code)
+	}
+}
+
+func TestPublishDetailAndPreviewAPI(t *testing.T) {
+	initPublishTestDB(t)
+	if err := db.PutMapping(&config.Mapping{
+		Name: "M1", Type: "trojan", Port: 443, Password: "pw",
+	}); err != nil {
+		t.Fatalf("put mapping: %v", err)
+	}
+	tok := &config.PublishToken{
+		ID: "hash-p1", Name: "p1", Enabled: true, Prefix: "phs_vm~abc",
+		Entries: []config.PublishEntry{
+			{Name: "node-a", SourceKind: config.PublishSourceMapping, SourceRef: "M1", P2P: true, SkipCertVerify: true},
+			{Name: "missing-node", SourceKind: config.PublishSourceMapping, SourceRef: "NOPE"},
+		},
+	}
+	if err := db.PutPublishToken(tok); err != nil {
+		t.Fatalf("put publish token: %v", err)
+	}
+	s := &AdminServer{}
+
+	// Detail endpoint returns the token record including entries.
+	rec := httptest.NewRecorder()
+	s.apiPublishTokenItem(rec, httptest.NewRequest(http.MethodGet, "/api/publish-tokens/p1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("detail status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var got config.PublishToken
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	if got.Name != "p1" || len(got.Entries) != 2 || got.Holder != "" {
+		t.Fatalf("detail record = %+v", got)
+	}
+
+	// Preview renders the live sources and reports skipped entries.
+	rec = httptest.NewRecorder()
+	s.apiPublishTokenItem(rec, httptest.NewRequest(http.MethodGet, "/api/publish-tokens/p1/preview", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var prev struct {
+		YAML     string   `json:"yaml"`
+		Skipped  []string `json:"skipped"`
+		Total    int      `json:"total"`
+		Rendered int      `json:"rendered"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &prev); err != nil {
+		t.Fatalf("decode preview: %v", err)
+	}
+	if prev.Total != 2 || prev.Rendered != 1 {
+		t.Fatalf("preview counts total=%d rendered=%d, want 2/1", prev.Total, prev.Rendered)
+	}
+	if len(prev.Skipped) != 1 || prev.Skipped[0] != "missing-node" {
+		t.Fatalf("preview skipped = %v, want [missing-node]", prev.Skipped)
+	}
+	if !strings.Contains(prev.YAML, "node-a") || !strings.Contains(prev.YAML, "skip-cert-verify: true") {
+		t.Fatalf("preview yaml missing rendered node/flag:\n%s", prev.YAML)
+	}
+}
+
+func TestPublishPageRenders(t *testing.T) {
+	initPublishTestDB(t)
+	if err := db.PutPublishToken(&config.PublishToken{
+		ID: "hash-page", Name: "p1", Enabled: true, Prefix: "phs_vm~abc",
+		CreatedAt: time.Now(),
+		Entries:   []config.PublishEntry{{Name: "n1", SourceKind: config.PublishSourceMapping, SourceRef: "M1"}},
+	}); err != nil {
+		t.Fatalf("put token: %v", err)
+	}
+	s := NewAdminServer(&config.AdminConfig{Enabled: true})
+	rec := httptest.NewRecorder()
+	s.handlePublishPage(rec, httptest.NewRequest(http.MethodGet, "/publish", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("page status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{`data-name="p1"`, `id="publish-detail-modal"`, `id="publish-modal"`, `data-label="Status"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("publish page missing %q", want)
+		}
 	}
 }

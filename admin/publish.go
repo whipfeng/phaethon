@@ -106,6 +106,7 @@ func (s *AdminServer) apiPublishTokens(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		util.LogModuleInfo("admin", "publish token created: name=%s prefix=%s entries=%d", name, prefix, len(entries))
+		db.BumpRuntimeVersion("publish-tokens")
 		jsonResponse(w, map[string]interface{}{"token": secret, "record": t})
 
 	default:
@@ -164,7 +165,40 @@ func (s *AdminServer) apiPublishTokenItem(w http.ResponseWriter, r *http.Request
 			}
 		}
 		util.LogModuleInfo("admin", "publish token rotated: name=%s prefix=%s", name, prefix)
+		db.BumpRuntimeVersion("publish-tokens")
 		jsonResponse(w, map[string]interface{}{"token": secret, "record": t})
+
+	case action == "preview":
+		if r.Method != http.MethodGet {
+			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		src := s.buildPublishSources(t)
+		body, err := config.RenderPublishYAML(t, src)
+		if err != nil {
+			httpError(w, "render fail: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		skipped := make([]string, 0)
+		for _, e := range t.Entries {
+			if config.PublishEntryRenderable(e, src) {
+				continue
+			}
+			label := e.Name
+			if label == "" {
+				label = e.SourceRef
+				if e.NodeRef != "" {
+					label += "/" + e.NodeRef
+				}
+			}
+			skipped = append(skipped, label)
+		}
+		jsonResponse(w, map[string]interface{}{
+			"yaml":     string(body),
+			"skipped":  skipped,
+			"total":    len(t.Entries),
+			"rendered": len(t.Entries) - len(skipped),
+		})
 
 	case action == "renew":
 		if r.Method != http.MethodPost {
@@ -183,10 +217,14 @@ func (s *AdminServer) apiPublishTokenItem(w http.ResponseWriter, r *http.Request
 			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		db.BumpRuntimeVersion("publish-tokens")
 		jsonResponse(w, t)
 
 	case action != "":
 		httpError(w, "not found", http.StatusNotFound)
+
+	case r.Method == http.MethodGet:
+		jsonResponse(w, t)
 
 	case r.Method == http.MethodPut:
 		var req publishTokenRequest
@@ -213,6 +251,7 @@ func (s *AdminServer) apiPublishTokenItem(w http.ResponseWriter, r *http.Request
 			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		db.BumpRuntimeVersion("publish-tokens")
 		jsonResponse(w, t)
 
 	case r.Method == http.MethodDelete:
@@ -221,6 +260,7 @@ func (s *AdminServer) apiPublishTokenItem(w http.ResponseWriter, r *http.Request
 			return
 		}
 		util.LogModuleInfo("admin", "publish token deleted: name=%s prefix=%s", t.Name, t.Prefix)
+		db.BumpRuntimeVersion("publish-tokens")
 		jsonResponse(w, map[string]interface{}{"ok": true})
 
 	default:
@@ -241,14 +281,15 @@ func (s *AdminServer) apiPublishSources(w http.ResponseWriter, r *http.Request) 
 		Port int    `json:"port"`
 	}
 	type nodeSource struct {
-		Name   string `json:"name"`
-		Type   string `json:"type"`
-		Server string `json:"server"`
-		Port   int    `json:"port"`
-		P2P    bool   `json:"p2p"`
-		P2PUDP bool   `json:"p2p-udp"`
-		V2     bool   `json:"v2"`
-		UDP    bool   `json:"udp"`
+		Name           string `json:"name"`
+		Type           string `json:"type"`
+		Server         string `json:"server"`
+		Port           int    `json:"port"`
+		P2P            bool   `json:"p2p"`
+		P2PUDP         bool   `json:"p2p-udp"`
+		V2             bool   `json:"v2"`
+		UDP            bool   `json:"udp"`
+		SkipCertVerify bool   `json:"skip-cert-verify"`
 	}
 	type subSource struct {
 		Name  string       `json:"name"`
@@ -281,10 +322,11 @@ func (s *AdminServer) apiPublishSources(w http.ResponseWriter, r *http.Request) 
 			}
 			list = append(list, nodeSource{
 				Name: p.Name, Type: p.Type, Server: p.Server, Port: p.Port,
-				P2P:    p.P2P != nil && *p.P2P,
-				P2PUDP: p.P2PUDP != nil && *p.P2PUDP,
-				V2:     p.V2,
-				UDP:    p.UDP != nil && *p.UDP,
+				P2P:            p.P2P != nil && *p.P2P,
+				P2PUDP:         p.P2PUDP != nil && *p.P2PUDP,
+				V2:             p.V2,
+				UDP:            p.UDP != nil && *p.UDP,
+				SkipCertVerify: p.SkipCertVerify,
 			})
 		}
 		outSubs = append(outSubs, subSource{Name: sub.Name, Nodes: list})
@@ -395,6 +437,31 @@ func publishRateAllowed(token string) bool {
 	return true
 }
 
+// buildPublishSources assembles the live sources a token renders from:
+// local mappings plus the subscription node pools referenced by its entries.
+func (s *AdminServer) buildPublishSources(t *config.PublishToken) config.PublishSources {
+	src := config.PublishSources{Mappings: nil, NodesBySubscription: map[string]map[string]*config.Proxy{}}
+	if mesh, err := db.GetMeshConfig(); err == nil && mesh != nil {
+		src.NodeID = mesh.NodeID
+	}
+	if mappings, err := db.ListMappings(); err == nil {
+		src.Mappings = mappings
+	}
+	if t != nil {
+		for _, e := range t.Entries {
+			if e.SourceKind != config.PublishSourceSubscription {
+				continue
+			}
+			if _, ok := src.NodesBySubscription[e.SourceRef]; ok {
+				continue
+			}
+			nodes, _ := db.GetSubscriptionNodes(e.SourceRef)
+			src.NodesBySubscription[e.SourceRef] = nodes
+		}
+	}
+	return src
+}
+
 // handlePublishSub serves GET /sub/{token} as Clash YAML. It is public: the
 // path token is the only credential and every failure looks like 404 so the
 // endpoint cannot be used to probe token existence or state.
@@ -461,23 +528,7 @@ func (s *AdminServer) handlePublishSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	src := config.PublishSources{Mappings: nil, NodesBySubscription: map[string]map[string]*config.Proxy{}}
-	if mesh, err := db.GetMeshConfig(); err == nil && mesh != nil {
-		src.NodeID = mesh.NodeID
-	}
-	if mappings, err := db.ListMappings(); err == nil {
-		src.Mappings = mappings
-	}
-	for _, e := range t.Entries {
-		if e.SourceKind != config.PublishSourceSubscription {
-			continue
-		}
-		if _, ok := src.NodesBySubscription[e.SourceRef]; ok {
-			continue
-		}
-		nodes, _ := db.GetSubscriptionNodes(e.SourceRef)
-		src.NodesBySubscription[e.SourceRef] = nodes
-	}
+	src := s.buildPublishSources(t)
 
 	body, err := config.RenderPublishYAML(t, src)
 	if err != nil {

@@ -18,6 +18,8 @@ func renderAdminTemplate(t *testing.T, page, name string, data map[string]interf
 	var tmpl = s.pages.proxies
 	if page == "subscriptions" {
 		tmpl = s.pages.subscriptions
+	} else if page == "publish" {
+		tmpl = s.pages.publish
 	}
 	var buf bytes.Buffer
 	if err := tmpl.ExecuteTemplate(&buf, name, data); err != nil {
@@ -104,6 +106,24 @@ func TestInitialListTemplatesRender(t *testing.T) {
 		}
 		if !strings.Contains(buf.String(), tc.want) {
 			t.Fatalf("initial %s lost %s", tc.page, tc.want)
+		}
+	}
+}
+
+func TestPublishSectionTemplateKeepsActions(t *testing.T) {
+	html := renderAdminTemplate(t, "publish", "publish-section-response", map[string]interface{}{
+		"Rows": []publishRowView{{
+			Name: "P1", Enabled: true, Prefix: "phs_vm~abc", Holder: "vm",
+			EntryCount: 2, LastUsed: "-", CreatedAt: "2026-12-29 12:00",
+		}},
+	})
+	for _, want := range []string{
+		`data-name="P1"`, `data-label="Status"`, `data-label="Actions"`,
+		"viewPublish('P1')", "editPublish('P1')", "togglePublish('P1', this.checked)",
+		`id="publish-count"`, "hx-swap-oob",
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("publish section lost %q", want)
 		}
 	}
 }

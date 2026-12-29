@@ -3155,3 +3155,9 @@ td[data-label="P2P"] .p2p-cfg-line {
         border-top: 1px solid var(--border-color);
     }
 }
+
+/* Multi-select egress picker in static-route modals. */
+.mesh-input[multiple] {
+    min-height: 120px;
+    padding: 0.25rem;
+}

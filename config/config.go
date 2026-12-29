@@ -2095,18 +2095,23 @@ func (c *HTunnelConfig) GetWaitTimeRange() (min, max, def time.Duration) {
 	return minWait, maxWait, defWait
 }
 
-// MeshStaticRoute defines a static IPIP route through specific mesh node(s)
+// MeshStaticRoute defines a static IPIP route through specific mesh node(s).
+// Static routes are local policy only: they are never gossiped; the local node
+// uses them to actively forward matching traffic to the listed egress nodes.
 type MeshStaticRoute struct {
-	ID      uint64   `yaml:"id,omitempty" json:"id,omitempty"` // Local admin ID (stable across edits)
-	Prefix  string   `yaml:"prefix" json:"prefix"`             // Destination CIDR (e.g., "10.0.0.0/8")
-	NodeIDs []string `yaml:"node-ids" json:"node-ids"`         // Egress node IDs (e.g., ["qg", "vm"])
+	ID       uint64   `yaml:"id,omitempty" json:"id,omitempty"`             // Local admin ID (stable across edits)
+	Prefix   string   `yaml:"prefix" json:"prefix"`                         // Destination CIDR (e.g., "10.0.0.0/8")
+	NodeIDs  []string `yaml:"node-ids" json:"node-ids"`                     // Egress node IDs (e.g., ["qg", "vm"])
+	Disabled bool     `yaml:"disabled,omitempty" json:"disabled,omitempty"` // Parked: kept in config, not applied
 }
 
-// MeshStaticDomainSuffix defines a static IPIP route for domain suffixes
+// MeshStaticDomainSuffix defines a static IPIP route for domain suffixes.
+// Same local-policy semantics as MeshStaticRoute.
 type MeshStaticDomainSuffix struct {
-	ID      uint64   `yaml:"id,omitempty" json:"id,omitempty"` // Local admin ID (stable across edits)
-	Suffix  string   `yaml:"suffix" json:"suffix"`             // Domain suffix (e.g., "internal.company.com")
-	NodeIDs []string `yaml:"node-ids" json:"node-ids"`         // Egress node IDs (e.g., ["vm", "gg"])
+	ID       uint64   `yaml:"id,omitempty" json:"id,omitempty"`             // Local admin ID (stable across edits)
+	Suffix   string   `yaml:"suffix" json:"suffix"`                         // Domain suffix (e.g., "internal.company.com")
+	NodeIDs  []string `yaml:"node-ids" json:"node-ids"`                     // Egress node IDs (e.g., ["vm", "gg"])
+	Disabled bool     `yaml:"disabled,omitempty" json:"disabled,omitempty"` // Parked: kept in config, not applied
 }
 
 // IsEnabled reports whether mesh networking is configured.

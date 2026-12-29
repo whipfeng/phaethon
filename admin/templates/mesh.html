@@ -119,71 +119,94 @@
             </table>
         </div>
 
-        <!-- Route master switch -->
-        <div class="mesh-section" id="mesh-route-switch-section">
-            <div class="mesh-section-header" data-collapse>
+        <!-- Own advertisements (others -> me) -->
+        <div class="mesh-section" id="mesh-own-advertise-section">
+            <div class="mesh-section-header" data-collapse data-collapsed="1" data-collapse-load="loadOwnAdvertise">
                 <span class="collapse-icon" style="transform:rotate(90deg);">▶</span>
-                <h4 data-i18n="mesh.routeSwitch">Route Master Switch</h4>
-                <span id="route-switch-status" style="margin-left:0.5rem"></span>
-                <button id="route-switch-btn" onclick="toggleRouteSwitch()" class="btn btn-sm btn-outline" data-i18n="mesh.disableAllRoutes">Disable All</button>
+                <h4 data-i18n="mesh.ownAdvertise">本节点通告（别人 → 我）</h4>
             </div>
-            <p class="text-muted" data-i18n="mesh.routeSwitchHelp">Off stops advertising every prefix route and domain route of this node. Entries and their per-entry state are kept, so turning it back on restores exactly the previous selection.</p>
+            <div id="mesh-own-advertise-body">
+                <p class="text-muted" data-i18n="mesh.ownAdvertiseHelp">本节点对外声明的域名后缀与前缀，其他节点会把匹配流量送到本节点。这里只影响本节点自己的通告，不影响静态路由。</p>
+                <div style="display:flex;align-items:center;gap:0.5rem;margin-bottom:0.4rem;">
+                    <span data-i18n="mesh.routeSwitch">本节点通告总开关</span>
+                    <span id="route-switch-status"></span>
+                    <button id="route-switch-btn" onclick="toggleRouteSwitch()" class="btn btn-sm btn-outline" data-i18n="mesh.disableAllRoutes">全部禁用</button>
+                </div>
+                <p class="text-muted" data-i18n="mesh.routeSwitchHelp">关闭后本节点所有对外通告的前缀/域名停止通告（不影响静态路由）；单条配置和各自启用状态保留，重新打开即恢复原样。</p>
+
+                <div style="display:flex;align-items:center;justify-content:space-between;margin:0.75rem 0 0.4rem;">
+                    <h5 style="margin:0" data-i18n="mesh.ownDomainRoutes">本节点域名通告</h5>
+                    <button onclick="showAddDomainSuffix()" class="btn btn-primary btn-sm" data-i18n="common.add">+ Add</button>
+                </div>
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th data-i18n="mesh.domainSuffix">Domain Suffix</th>
+                            <th data-i18n="mesh.routeStatus">Status</th>
+                            <th data-i18n="proxy.actions">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="domain-suffixes-tbody"></tbody>
+                </table>
+
+                <div style="display:flex;align-items:center;justify-content:space-between;margin:0.75rem 0 0.4rem;">
+                    <h5 style="margin:0" data-i18n="mesh.ownPrefixRoutes">本节点前缀通告</h5>
+                    <button onclick="showAddAdvertise()" class="btn btn-primary btn-sm" data-i18n="common.add">+ Add</button>
+                </div>
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th data-i18n="mesh.cidr">CIDR</th>
+                            <th data-i18n="mesh.routeStatus">Status</th>
+                            <th data-i18n="proxy.actions">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="advertise-tbody"></tbody>
+                </table>
+            </div>
         </div>
 
-        <!-- Routes -->
-        <div class="mesh-section" id="mesh-routes-section">
-            <div class="mesh-section-header" data-collapse>
+        <!-- Static routes (me -> others) -->
+        <div class="mesh-section" id="mesh-static-routes-section">
+            <div class="mesh-section-header" data-collapse data-collapsed="1" data-collapse-load="loadStaticRoutesAll">
                 <span class="collapse-icon" style="transform:rotate(90deg);">▶</span>
-                <h4 data-i18n="mesh.routes">Routes</h4>
+                <h4 data-i18n="mesh.staticRoutes">静态路由（我 → 别人）</h4>
             </div>
-            <div id="mesh-routes-tree" class="route-tree"></div>
-        </div>
+            <div id="mesh-static-routes-body">
+                <p class="text-muted" data-i18n="mesh.staticRoutesHelp">仅本机生效、不对外通告；命中后主动把流量交给指定出口节点。静态路由优先于通告路由。</p>
 
-        <!-- Domain Suffix Routes -->
-        <div class="mesh-section" id="mesh-domain-routes-section">
-            <div class="mesh-section-header" data-collapse>
-                <span class="collapse-icon" style="transform:rotate(90deg);">▶</span>
-                <h4 data-i18n="mesh.domainRoutes">Domain Suffix Routes</h4>
-            </div>
-            <div id="mesh-domain-routes-tree" class="route-tree"></div>
-        </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;margin:0.75rem 0 0.4rem;">
+                    <h5 style="margin:0" data-i18n="mesh.staticPrefixRoutes">静态前缀路由</h5>
+                    <button onclick="showAddStaticRoute()" class="btn btn-primary btn-sm" data-i18n="common.add">+ Add</button>
+                </div>
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th data-i18n="mesh.cidr">CIDR</th>
+                            <th data-i18n="mesh.egressNodes">Egress Nodes</th>
+                            <th data-i18n="mesh.routeStatus">Status</th>
+                            <th data-i18n="proxy.actions">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="static-routes-tbody"></tbody>
+                </table>
 
-        <!-- Domain Suffixes Config -->
-        <div class="mesh-section" id="mesh-domain-suffixes-section">
-            <div class="mesh-section-header" data-collapse data-collapsed="1" data-collapse-load="loadDomainSuffixes">
-                <span class="collapse-icon" style="transform:rotate(90deg);">▶</span>
-                <h4 data-i18n="mesh.domainSuffixes">Domain Suffixes</h4>
-                <button onclick="showAddDomainSuffix()" class="btn btn-primary btn-sm" data-i18n="common.add">+ Add</button>
+                <div style="display:flex;align-items:center;justify-content:space-between;margin:0.75rem 0 0.4rem;">
+                    <h5 style="margin:0" data-i18n="mesh.staticDomainRoutes">静态域名路由</h5>
+                    <button onclick="showAddStaticDomainSuffix()" class="btn btn-primary btn-sm" data-i18n="common.add">+ Add</button>
+                </div>
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th data-i18n="mesh.domainSuffix">Domain Suffix</th>
+                            <th data-i18n="mesh.egressNodes">Egress Nodes</th>
+                            <th data-i18n="mesh.routeStatus">Status</th>
+                            <th data-i18n="proxy.actions">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="static-domain-suffixes-tbody"></tbody>
+                </table>
             </div>
-            <table class="data-table">
-                <thead>
-                    <tr>
-                        <th data-i18n="mesh.domainSuffix">Domain Suffix</th>
-                        <th data-i18n="mesh.routeStatus">Status</th>
-                        <th data-i18n="proxy.actions">Actions</th>
-                    </tr>
-                </thead>
-                <tbody id="domain-suffixes-tbody"></tbody>
-            </table>
-        </div>
-
-        <!-- Advertise Config -->
-        <div class="mesh-section" id="mesh-advertise-section">
-            <div class="mesh-section-header" data-collapse data-collapsed="1" data-collapse-load="loadAdvertise">
-                <span class="collapse-icon" style="transform:rotate(90deg);">▶</span>
-                <h4 data-i18n="mesh.advertise">Advertise Routes</h4>
-                <button onclick="showAddAdvertise()" class="btn btn-primary btn-sm" data-i18n="common.add">+ Add</button>
-            </div>
-            <table class="data-table">
-                <thead>
-                    <tr>
-                        <th data-i18n="mesh.cidr">CIDR</th>
-                        <th data-i18n="mesh.routeStatus">Status</th>
-                        <th data-i18n="proxy.actions">Actions</th>
-                    </tr>
-                </thead>
-                <tbody id="advertise-tbody"></tbody>
-            </table>
         </div>
 
         <!-- Force Gossip -->
@@ -253,7 +276,8 @@
                 </div>
                 <div class="form-group">
                     <label data-i18n="mesh.egressNodes">Egress Nodes</label>
-                    <input type="text" id="static-route-nodes" required placeholder="qg, vm" class="mesh-input">
+                    <select id="static-route-nodes" required multiple size="6" class="mesh-input"></select>
+                    <small class="text-muted" data-i18n="mesh.egressNodesHelp">Multi-select; matched traffic is sent to the selected egress nodes (static wins over advertisements).</small>
                 </div>
                 <div class="form-actions">
                     <button type="button" onclick="closeStaticRouteModal()" class="btn btn-outline" data-i18n="proxy.cancel">Cancel</button>
@@ -278,7 +302,8 @@
                 </div>
                 <div class="form-group">
                     <label data-i18n="mesh.egressNodes">Egress Nodes</label>
-                    <input type="text" id="static-domain-suffix-nodes" required placeholder="qg, vm" class="mesh-input">
+                    <select id="static-domain-suffix-nodes" required multiple size="6" class="mesh-input"></select>
+                    <small class="text-muted" data-i18n="mesh.egressNodesHelp">Multi-select; matched traffic is sent to the selected egress nodes (static wins over advertisements).</small>
                 </div>
                 <div class="form-actions">
                     <button type="button" onclick="closeStaticDomainSuffixModal()" class="btn btn-outline" data-i18n="proxy.cancel">Cancel</button>
@@ -350,10 +375,8 @@
     // lazily via data-collapse-load on first expand.
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', fetchMeshStatus);
-        document.addEventListener('DOMContentLoaded', loadRouteSwitch);
     } else {
         fetchMeshStatus();
-        loadRouteSwitch();
     }
 
     // Mesh Identity (Foundational Settings)
@@ -792,6 +815,14 @@
         }
     }
 
+    // Lazy loader for the merged "own advertisements" section: route switch
+    // state first (so table banners know master state), then both tables.
+    async function loadOwnAdvertise() {
+        await loadRouteSwitch();
+        loadDomainSuffixes();
+        loadAdvertise();
+    }
+
     // Advertise CRUD
     async function loadAdvertise() {
         try {
@@ -909,9 +940,39 @@
         document.getElementById('advertise-modal').classList.add('hidden');
     }
 
-    // ===== Static routes (local policy) =====
-    function parseNodeIDs(value) {
-        return (value || '').split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+    // ===== Static routes (local policy: me -> others) =====
+    function selectedNodeIDs(selectId) {
+        const sel = document.getElementById(selectId);
+        if (!sel) return [];
+        return Array.from(sel.selectedOptions || []).map(o => o.value).filter(Boolean);
+    }
+
+    // Populate the egress multi-select from currently known mesh nodes
+    // (bestPaths targets + peers), excluding this node itself. Values already
+    // selected (e.g. a node temporarily offline) are kept so editing does not
+    // silently drop them.
+    async function populateNodeSelect(selectId, selected) {
+        const sel = document.getElementById(selectId);
+        if (!sel) return;
+        const want = new Set(selected || []);
+        const ids = new Set();
+        try {
+            const data = await fetch('./api/mesh').then(r => r.json());
+            const local = data.nodeId || '';
+            ((data.bestPaths) || []).forEach(p => { if (p && p.target && p.target !== local) ids.add(p.target); });
+            ((data.peers) || []).forEach(p => { if (p && p.nodeId && p.nodeId !== local) ids.add(p.nodeId); });
+            const topoPeers = (data.topology && data.topology.peers) || [];
+            topoPeers.forEach(p => { if (p && p.nodeId && p.nodeId !== local) ids.add(p.nodeId); });
+        } catch (err) {
+            console.error('populateNodeSelect error:', err);
+        }
+        want.forEach(id => ids.add(id));
+        const nodes = Array.from(ids).sort();
+        sel.innerHTML = nodes.map(id => `<option value="${escapeHtml(id)}"${want.has(id) ? ' selected' : ''}>${escapeHtml(id)}</option>`).join('');
+    }
+
+    function staticEgressChips(nodeIDs) {
+        return (nodeIDs || []).map(n => `<span class="badge badge-info" style="margin-right:0.25rem">${escapeHtml(n)}</span>`).join('') || '-';
     }
 
     async function loadStaticRoutes() {
@@ -920,15 +981,18 @@
             if (!res.ok) return;
             const items = await res.json();
             const tbody = document.getElementById('static-routes-tbody');
+            if (!tbody) return;
             if (!items || items.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="3" class="text-muted" data-i18n="common.noData">No data</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="4" class="text-muted" data-i18n="common.noData">No data</td></tr>';
                 return;
             }
             tbody.innerHTML = items.map(rt => `
-                <tr>
+                <tr class="${rt.enabled === false ? 'route-row-disabled' : ''}">
                     <td><code>${escapeHtml(rt.prefix)}</code></td>
-                    <td>${escapeHtml((rt['node-ids'] || []).join(', '))}</td>
+                    <td>${staticEgressChips(rt['node-ids'])}</td>
+                    <td>${routeStatusBadge(rt.enabled)}</td>
                     <td>
+                        <button onclick="toggleStaticRoute(${rt.id}, ${rt.enabled === false})" class="btn btn-sm btn-outline">${routeToggleLabel(rt.enabled)}</button>
                         <button onclick="editStaticRoute(${rt.id})" class="btn btn-sm btn-outline" data-i18n="common.edit">Edit</button>
                         <button onclick="deleteStaticRoute(${rt.id})" class="btn btn-sm btn-danger" data-i18n="common.delete">Delete</button>
                     </td>
@@ -938,30 +1002,54 @@
         }
     }
 
-    function showAddStaticRoute() {
-        document.getElementById('static-route-modal-title').textContent = typeof i18n !== 'undefined' ? i18n.t('mesh.addStaticRoute') : 'Add Static Route';
+    async function toggleStaticRoute(id, enable) {
+        try {
+            const res = await fetch(`./api/mesh/static-routes/${id}`, {
+                method: 'PUT',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({enabled: enable})
+            });
+            if (!res.ok) throw new Error(await res.text());
+            loadStaticRoutes();
+            fetchMeshStatus();
+            showToast(routeToggleToast(enable), 'success');
+        } catch (err) {
+            showToast((typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error') + ': ' + err.message, 'error');
+        }
+    }
+
+    async function showAddStaticRoute() {
+        document.getElementById('static-route-modal-title').textContent = typeof i18n !== 'undefined' ? i18n.t('mesh.addStaticRoute') : 'Add Static Prefix Route';
         document.getElementById('static-route-edit-idx').value = '-1';
         document.getElementById('static-route-form').reset();
+        await populateNodeSelect('static-route-nodes', []);
         document.getElementById('static-route-modal').classList.remove('hidden');
     }
 
-    function editStaticRoute(id) {
-        fetch('./api/mesh/static-routes').then(res => res.json()).then(items => {
+    async function editStaticRoute(id) {
+        try {
+            const items = await fetch('./api/mesh/static-routes').then(r => r.json());
             const item = (items || []).find(x => x.id === id);
-            document.getElementById('static-route-modal-title').textContent = typeof i18n !== 'undefined' ? i18n.t('mesh.editStaticRoute') : 'Edit Static Route';
+            document.getElementById('static-route-modal-title').textContent = typeof i18n !== 'undefined' ? i18n.t('mesh.editStaticRoute') : 'Edit Static Prefix Route';
             document.getElementById('static-route-edit-idx').value = id;
             document.getElementById('static-route-prefix').value = item ? item.prefix : '';
-            document.getElementById('static-route-nodes').value = item ? (item['node-ids'] || []).join(', ') : '';
+            await populateNodeSelect('static-route-nodes', item ? (item['node-ids'] || []) : []);
             document.getElementById('static-route-modal').classList.remove('hidden');
-        });
+        } catch (err) {
+            showToast((typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error') + ': ' + err.message, 'error');
+        }
     }
 
     async function saveStaticRoute(e) {
         e.preventDefault();
         const id = parseInt(document.getElementById('static-route-edit-idx').value);
         const prefix = document.getElementById('static-route-prefix').value.trim();
-        const nodes = parseNodeIDs(document.getElementById('static-route-nodes').value);
-        if (!prefix || nodes.length === 0) return;
+        const nodes = selectedNodeIDs('static-route-nodes');
+        if (!prefix) return;
+        if (nodes.length === 0) {
+            showToast(typeof i18n !== 'undefined' ? i18n.t('mesh.egressNodesRequired') : 'Select at least one egress node', 'error');
+            return;
+        }
         const body = {prefix, 'node-ids': nodes};
         try {
             const res = id >= 0
@@ -970,6 +1058,7 @@
             if (!res.ok) throw new Error(await res.text());
             closeStaticRouteModal();
             loadStaticRoutes();
+            fetchMeshStatus();
             showToast(typeof i18n !== 'undefined' ? i18n.t('toast.saved') : 'Saved', 'success');
         } catch (err) {
             showToast((typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error') + ': ' + err.message, 'error');
@@ -986,6 +1075,7 @@
                     const res = await fetch(`./api/mesh/static-routes/${id}`, {method: 'DELETE'});
                     if (!res.ok) throw new Error(await res.text());
                     loadStaticRoutes();
+                    fetchMeshStatus();
                     showToast(typeof i18n !== 'undefined' ? i18n.t('toast.deleted') : 'Deleted', 'success');
                 } catch (err) {
                     showToast((typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error') + ': ' + err.message, 'error');
@@ -1005,15 +1095,18 @@
             if (!res.ok) return;
             const items = await res.json();
             const tbody = document.getElementById('static-domain-suffixes-tbody');
+            if (!tbody) return;
             if (!items || items.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="3" class="text-muted" data-i18n="common.noData">No data</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="4" class="text-muted" data-i18n="common.noData">No data</td></tr>';
                 return;
             }
             tbody.innerHTML = items.map(rt => `
-                <tr>
+                <tr class="${rt.enabled === false ? 'route-row-disabled' : ''}">
                     <td>${escapeHtml(rt.suffix)}</td>
-                    <td>${escapeHtml((rt['node-ids'] || []).join(', '))}</td>
+                    <td>${staticEgressChips(rt['node-ids'])}</td>
+                    <td>${routeStatusBadge(rt.enabled)}</td>
                     <td>
+                        <button onclick="toggleStaticDomainSuffix(${rt.id}, ${rt.enabled === false})" class="btn btn-sm btn-outline">${routeToggleLabel(rt.enabled)}</button>
                         <button onclick="editStaticDomainSuffix(${rt.id})" class="btn btn-sm btn-outline" data-i18n="common.edit">Edit</button>
                         <button onclick="deleteStaticDomainSuffix(${rt.id})" class="btn btn-sm btn-danger" data-i18n="common.delete">Delete</button>
                     </td>
@@ -1023,30 +1116,54 @@
         }
     }
 
-    function showAddStaticDomainSuffix() {
+    async function toggleStaticDomainSuffix(id, enable) {
+        try {
+            const res = await fetch(`./api/mesh/static-domain-suffixes/${id}`, {
+                method: 'PUT',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({enabled: enable})
+            });
+            if (!res.ok) throw new Error(await res.text());
+            loadStaticDomainSuffixes();
+            fetchMeshStatus();
+            showToast(routeToggleToast(enable), 'success');
+        } catch (err) {
+            showToast((typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error') + ': ' + err.message, 'error');
+        }
+    }
+
+    async function showAddStaticDomainSuffix() {
         document.getElementById('static-domain-suffix-modal-title').textContent = typeof i18n !== 'undefined' ? i18n.t('mesh.addStaticDomainSuffix') : 'Add Static Domain Route';
         document.getElementById('static-domain-suffix-edit-idx').value = '-1';
         document.getElementById('static-domain-suffix-form').reset();
+        await populateNodeSelect('static-domain-suffix-nodes', []);
         document.getElementById('static-domain-suffix-modal').classList.remove('hidden');
     }
 
-    function editStaticDomainSuffix(id) {
-        fetch('./api/mesh/static-domain-suffixes').then(res => res.json()).then(items => {
+    async function editStaticDomainSuffix(id) {
+        try {
+            const items = await fetch('./api/mesh/static-domain-suffixes').then(r => r.json());
             const item = (items || []).find(x => x.id === id);
             document.getElementById('static-domain-suffix-modal-title').textContent = typeof i18n !== 'undefined' ? i18n.t('mesh.editStaticDomainSuffix') : 'Edit Static Domain Route';
             document.getElementById('static-domain-suffix-edit-idx').value = id;
             document.getElementById('static-domain-suffix-input').value = item ? item.suffix : '';
-            document.getElementById('static-domain-suffix-nodes').value = item ? (item['node-ids'] || []).join(', ') : '';
+            await populateNodeSelect('static-domain-suffix-nodes', item ? (item['node-ids'] || []) : []);
             document.getElementById('static-domain-suffix-modal').classList.remove('hidden');
-        });
+        } catch (err) {
+            showToast((typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error') + ': ' + err.message, 'error');
+        }
     }
 
     async function saveStaticDomainSuffix(e) {
         e.preventDefault();
         const id = parseInt(document.getElementById('static-domain-suffix-edit-idx').value);
         const suffix = document.getElementById('static-domain-suffix-input').value.trim();
-        const nodes = parseNodeIDs(document.getElementById('static-domain-suffix-nodes').value);
-        if (!suffix || nodes.length === 0) return;
+        const nodes = selectedNodeIDs('static-domain-suffix-nodes');
+        if (!suffix) return;
+        if (nodes.length === 0) {
+            showToast(typeof i18n !== 'undefined' ? i18n.t('mesh.egressNodesRequired') : 'Select at least one egress node', 'error');
+            return;
+        }
         const body = {suffix, 'node-ids': nodes};
         try {
             const res = id >= 0
@@ -1055,6 +1172,7 @@
             if (!res.ok) throw new Error(await res.text());
             closeStaticDomainSuffixModal();
             loadStaticDomainSuffixes();
+            fetchMeshStatus();
             showToast(typeof i18n !== 'undefined' ? i18n.t('toast.saved') : 'Saved', 'success');
         } catch (err) {
             showToast((typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error') + ': ' + err.message, 'error');
@@ -1071,6 +1189,7 @@
                     const res = await fetch(`./api/mesh/static-domain-suffixes/${id}`, {method: 'DELETE'});
                     if (!res.ok) throw new Error(await res.text());
                     loadStaticDomainSuffixes();
+                    fetchMeshStatus();
                     showToast(typeof i18n !== 'undefined' ? i18n.t('toast.deleted') : 'Deleted', 'success');
                 } catch (err) {
                     showToast((typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error') + ': ' + err.message, 'error');
@@ -1081,6 +1200,10 @@
 
     function closeStaticDomainSuffixModal() {
         document.getElementById('static-domain-suffix-modal').classList.add('hidden');
+    }
+
+    async function loadStaticRoutesAll() {
+        await Promise.all([loadStaticRoutes(), loadStaticDomainSuffixes()]);
     }
 
     onPageBusinessVersion('mesh-config', () => loadMeshIdentity(), 'mesh-config');

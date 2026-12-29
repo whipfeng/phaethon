@@ -816,13 +816,20 @@ func (m *MeshManager) SendRawPacket(data []byte) error {
 	return fmt.Errorf("failed to send packet via any peer")
 }
 
-// SetStaticRoutes updates the static IPIP routes from config.
+// SetStaticRoutes updates the static IPIP routes from config and schedules an
+// immediate route-table recompute so console edits take effect without waiting
+// for the next topology event.
 func (m *MeshManager) SetStaticRoutes(staticRoutes []config.MeshStaticRoute, staticDomainSuffixes []config.MeshStaticDomainSuffix) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.staticRoutes = staticRoutes
 	m.staticDomainSuffixes = staticDomainSuffixes
+	m.mu.Unlock()
 	util.LogModuleInfo("mesh", "[MESH] Updated static routes: %d IP routes, %d domain suffixes", len(staticRoutes), len(staticDomainSuffixes))
+	select {
+	case m.criticalCh <- meshEvent{kind: recomputeRoute}:
+	default:
+		util.LogModuleWarn("mesh", "[MESH] criticalCh full, dropping static-route recompute")
+	}
 }
 
 // CheckStaticRoute checks if a destination IP matches any static IPIP route.
@@ -2663,6 +2670,9 @@ func (m *MeshManager) recomputeRoutes() {
 
 	// Merge static routes into unified route table (using snapshot taken earlier)
 	for _, staticRoute := range staticRoutes {
+		if staticRoute.Disabled {
+			continue
+		}
 		_, prefix, err := net.ParseCIDR(staticRoute.Prefix)
 		if err != nil {
 			continue
@@ -2767,6 +2777,9 @@ func (m *MeshManager) recomputeRoutes() {
 
 	// Add static domain suffix routes (from config snapshot taken earlier) as static
 	for _, suffixRoute := range staticDomainSuffixes {
+		if suffixRoute.Disabled {
+			continue
+		}
 		for _, nodeID := range suffixRoute.NodeIDs {
 			domainTrie.Insert(suffixRoute.Suffix, nodeID, RouteSourceStatic)
 		}

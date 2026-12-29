@@ -6092,7 +6092,7 @@ func (s *AdminServer) apiMeshStaticRoutes(w http.ResponseWriter, r *http.Request
 		}
 		out := make([]map[string]interface{}, 0, len(cfg.StaticRoutes))
 		for _, rt := range cfg.StaticRoutes {
-			out = append(out, map[string]interface{}{"id": rt.ID, "prefix": rt.Prefix, "node-ids": rt.NodeIDs})
+			out = append(out, map[string]interface{}{"id": rt.ID, "prefix": rt.Prefix, "node-ids": rt.NodeIDs, "enabled": !rt.Disabled})
 		}
 		jsonResponse(w, out)
 
@@ -6100,6 +6100,7 @@ func (s *AdminServer) apiMeshStaticRoutes(w http.ResponseWriter, r *http.Request
 		var req struct {
 			Prefix  string   `json:"prefix"`
 			NodeIDs []string `json:"node-ids"`
+			Enabled *bool    `json:"enabled"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "parse fail: "+err.Error(), http.StatusBadRequest)
@@ -6123,7 +6124,8 @@ func (s *AdminServer) apiMeshStaticRoutes(w http.ResponseWriter, r *http.Request
 		}
 		ensureStaticRouteIDs(cfg)
 		id := nextStaticRouteID(cfg)
-		cfg.StaticRoutes = append(cfg.StaticRoutes, config.MeshStaticRoute{ID: id, Prefix: req.Prefix, NodeIDs: nodes})
+		disabled := req.Enabled != nil && !*req.Enabled
+		cfg.StaticRoutes = append(cfg.StaticRoutes, config.MeshStaticRoute{ID: id, Prefix: req.Prefix, NodeIDs: nodes, Disabled: disabled})
 		if err := saveStaticRouteConfig(cfg); err != nil {
 			s.mu.Unlock()
 			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
@@ -6150,19 +6152,29 @@ func (s *AdminServer) apiMeshStaticRouteItem(w http.ResponseWriter, r *http.Requ
 		var req struct {
 			Prefix  string   `json:"prefix"`
 			NodeIDs []string `json:"node-ids"`
+			Enabled *bool    `json:"enabled"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "parse fail: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		if _, _, err := net.ParseCIDR(req.Prefix); err != nil {
-			httpError(w, "invalid prefix: "+req.Prefix, http.StatusBadRequest)
+		if req.Prefix == "" && req.NodeIDs == nil && req.Enabled == nil {
+			httpError(w, "prefix, node-ids or enabled required", http.StatusBadRequest)
 			return
 		}
-		nodes := cleanNodeIDs(req.NodeIDs)
-		if len(nodes) == 0 {
-			httpError(w, "node-ids required", http.StatusBadRequest)
-			return
+		if req.Prefix != "" {
+			if _, _, err := net.ParseCIDR(req.Prefix); err != nil {
+				httpError(w, "invalid prefix: "+req.Prefix, http.StatusBadRequest)
+				return
+			}
+		}
+		var nodes []string
+		if req.NodeIDs != nil {
+			nodes = cleanNodeIDs(req.NodeIDs)
+			if len(nodes) == 0 {
+				httpError(w, "node-ids required", http.StatusBadRequest)
+				return
+			}
 		}
 		s.mu.Lock()
 		cfg, _ := db.GetMeshConfig()
@@ -6184,8 +6196,15 @@ func (s *AdminServer) apiMeshStaticRouteItem(w http.ResponseWriter, r *http.Requ
 			httpError(w, "id not found", http.StatusNotFound)
 			return
 		}
-		cfg.StaticRoutes[idx].Prefix = req.Prefix
-		cfg.StaticRoutes[idx].NodeIDs = nodes
+		if req.Prefix != "" {
+			cfg.StaticRoutes[idx].Prefix = req.Prefix
+		}
+		if req.NodeIDs != nil {
+			cfg.StaticRoutes[idx].NodeIDs = nodes
+		}
+		if req.Enabled != nil {
+			cfg.StaticRoutes[idx].Disabled = !*req.Enabled
+		}
 		if err := saveStaticRouteConfig(cfg); err != nil {
 			s.mu.Unlock()
 			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
@@ -6243,13 +6262,14 @@ func (s *AdminServer) apiMeshStaticDomainSuffixes(w http.ResponseWriter, r *http
 		}
 		out := make([]map[string]interface{}, 0, len(cfg.StaticDomainSuffixes))
 		for _, rt := range cfg.StaticDomainSuffixes {
-			out = append(out, map[string]interface{}{"id": rt.ID, "suffix": rt.Suffix, "node-ids": rt.NodeIDs})
+			out = append(out, map[string]interface{}{"id": rt.ID, "suffix": rt.Suffix, "node-ids": rt.NodeIDs, "enabled": !rt.Disabled})
 		}
 		jsonResponse(w, out)
 	case http.MethodPost:
 		var req struct {
 			Suffix  string   `json:"suffix"`
 			NodeIDs []string `json:"node-ids"`
+			Enabled *bool    `json:"enabled"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "parse fail: "+err.Error(), http.StatusBadRequest)
@@ -6273,7 +6293,8 @@ func (s *AdminServer) apiMeshStaticDomainSuffixes(w http.ResponseWriter, r *http
 		}
 		ensureStaticRouteIDs(cfg)
 		id := nextStaticRouteID(cfg)
-		cfg.StaticDomainSuffixes = append(cfg.StaticDomainSuffixes, config.MeshStaticDomainSuffix{ID: id, Suffix: req.Suffix, NodeIDs: nodes})
+		disabled := req.Enabled != nil && !*req.Enabled
+		cfg.StaticDomainSuffixes = append(cfg.StaticDomainSuffixes, config.MeshStaticDomainSuffix{ID: id, Suffix: req.Suffix, NodeIDs: nodes, Disabled: disabled})
 		if err := saveStaticRouteConfig(cfg); err != nil {
 			s.mu.Unlock()
 			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)
@@ -6299,19 +6320,23 @@ func (s *AdminServer) apiMeshStaticDomainSuffixItem(w http.ResponseWriter, r *ht
 		var req struct {
 			Suffix  string   `json:"suffix"`
 			NodeIDs []string `json:"node-ids"`
+			Enabled *bool    `json:"enabled"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "parse fail: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		if strings.TrimSpace(req.Suffix) == "" {
-			httpError(w, "suffix required", http.StatusBadRequest)
+		if strings.TrimSpace(req.Suffix) == "" && req.NodeIDs == nil && req.Enabled == nil {
+			httpError(w, "suffix, node-ids or enabled required", http.StatusBadRequest)
 			return
 		}
-		nodes := cleanNodeIDs(req.NodeIDs)
-		if len(nodes) == 0 {
-			httpError(w, "node-ids required", http.StatusBadRequest)
-			return
+		var nodes []string
+		if req.NodeIDs != nil {
+			nodes = cleanNodeIDs(req.NodeIDs)
+			if len(nodes) == 0 {
+				httpError(w, "node-ids required", http.StatusBadRequest)
+				return
+			}
 		}
 		s.mu.Lock()
 		cfg, _ := db.GetMeshConfig()
@@ -6333,8 +6358,15 @@ func (s *AdminServer) apiMeshStaticDomainSuffixItem(w http.ResponseWriter, r *ht
 			httpError(w, "id not found", http.StatusNotFound)
 			return
 		}
-		cfg.StaticDomainSuffixes[idx].Suffix = req.Suffix
-		cfg.StaticDomainSuffixes[idx].NodeIDs = nodes
+		if strings.TrimSpace(req.Suffix) != "" {
+			cfg.StaticDomainSuffixes[idx].Suffix = req.Suffix
+		}
+		if req.NodeIDs != nil {
+			cfg.StaticDomainSuffixes[idx].NodeIDs = nodes
+		}
+		if req.Enabled != nil {
+			cfg.StaticDomainSuffixes[idx].Disabled = !*req.Enabled
+		}
 		if err := saveStaticRouteConfig(cfg); err != nil {
 			s.mu.Unlock()
 			httpError(w, "save fail: "+err.Error(), http.StatusInternalServerError)

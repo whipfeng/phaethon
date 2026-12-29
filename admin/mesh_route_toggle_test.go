@@ -226,3 +226,106 @@ func TestRouteSwitchDisablesAllAdvertisedLists(t *testing.T) {
 		t.Fatalf("active lists not restored: %v / %v", saved.ActiveAdvertise(), saved.ActiveDomainSuffixes())
 	}
 }
+
+func staticRoutesFixture(t *testing.T) (*AdminServer, *config.MeshConfig) {
+	t.Helper()
+	initPublishTestDB(t)
+	cfg := &config.MeshConfig{
+		StaticRoutes: []config.MeshStaticRoute{
+			{ID: 1, Prefix: "192.0.2.0/24", NodeIDs: []string{"ms9", "ms10"}},
+		},
+		StaticDomainSuffixes: []config.MeshStaticDomainSuffix{
+			{ID: 2, Suffix: "googlevideo.com", NodeIDs: []string{"ms9"}},
+		},
+	}
+	if err := db.PutMeshConfig(cfg); err != nil {
+		t.Fatalf("put mesh config: %v", err)
+	}
+	return NewAdminServer(&config.AdminConfig{Enabled: true}), cfg
+}
+
+func TestStaticPrefixRouteToggleKeepsEntry(t *testing.T) {
+	s, _ := staticRoutesFixture(t)
+
+	rec := httptest.NewRecorder()
+	s.apiMeshStaticRoutes(rec, httptest.NewRequest(http.MethodGet, "/api/mesh/static-routes", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET status = %d", rec.Code)
+	}
+	var list []struct {
+		ID      uint64   `json:"id"`
+		Prefix  string   `json:"prefix"`
+		NodeIDs []string `json:"node-ids"`
+		Enabled *bool    `json:"enabled"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(list) != 1 || list[0].Enabled == nil || !*list[0].Enabled {
+		t.Fatalf("initial static route payload = %+v, want enabled=true", list)
+	}
+
+	// Disable: entry stays listed with enabled=false, config marks Disabled.
+	rec = httptest.NewRecorder()
+	s.apiMeshStaticRouteItem(rec, httptest.NewRequest(http.MethodPut, "/api/mesh/static-routes/1", strings.NewReader(`{"enabled":false}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	saved, _ := db.GetMeshConfig()
+	if len(saved.StaticRoutes) != 1 || !saved.StaticRoutes[0].Disabled {
+		t.Fatalf("disabled static route not persisted: %+v", saved.StaticRoutes)
+	}
+	if len(saved.StaticRoutes[0].NodeIDs) != 2 {
+		t.Fatalf("disable wiped node-ids: %+v", saved.StaticRoutes[0])
+	}
+
+	// Re-enable.
+	rec = httptest.NewRecorder()
+	s.apiMeshStaticRouteItem(rec, httptest.NewRequest(http.MethodPut, "/api/mesh/static-routes/1", strings.NewReader(`{"enabled":true}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("enable status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	saved, _ = db.GetMeshConfig()
+	if saved.StaticRoutes[0].Disabled {
+		t.Fatal("static route still disabled after enable")
+	}
+
+	// Full edit still works.
+	rec = httptest.NewRecorder()
+	s.apiMeshStaticRouteItem(rec, httptest.NewRequest(http.MethodPut, "/api/mesh/static-routes/1", strings.NewReader(`{"prefix":"198.51.100.0/24","node-ids":["ms10"]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("edit status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	saved, _ = db.GetMeshConfig()
+	if saved.StaticRoutes[0].Prefix != "198.51.100.0/24" || len(saved.StaticRoutes[0].NodeIDs) != 1 || saved.StaticRoutes[0].NodeIDs[0] != "ms10" {
+		t.Fatalf("edit not applied: %+v", saved.StaticRoutes[0])
+	}
+}
+
+func TestStaticDomainRouteToggleKeepsEntry(t *testing.T) {
+	s, _ := staticRoutesFixture(t)
+
+	rec := httptest.NewRecorder()
+	s.apiMeshStaticDomainSuffixItem(rec, httptest.NewRequest(http.MethodPut, "/api/mesh/static-domain-suffixes/2", strings.NewReader(`{"enabled":false}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	saved, _ := db.GetMeshConfig()
+	if len(saved.StaticDomainSuffixes) != 1 || !saved.StaticDomainSuffixes[0].Disabled {
+		t.Fatalf("disabled static domain route not persisted: %+v", saved.StaticDomainSuffixes)
+	}
+
+	rec = httptest.NewRecorder()
+	s.apiMeshStaticDomainSuffixes(rec, httptest.NewRequest(http.MethodGet, "/api/mesh/static-domain-suffixes", nil))
+	var list []struct {
+		ID      uint64 `json:"id"`
+		Suffix  string `json:"suffix"`
+		Enabled *bool  `json:"enabled"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(list) != 1 || list[0].Enabled == nil || *list[0].Enabled {
+		t.Fatalf("GET payload = %+v, want enabled=false kept in list", list)
+	}
+}

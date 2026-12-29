@@ -32,10 +32,10 @@ func TestRulesRowsTemplateKeepsOneClickRouteButtons(t *testing.T) {
 	if !strings.Contains(html, `data-rule="DOMAIN-SUFFIX,example.com,DIRECT"`) {
 		t.Fatal("DOMAIN-SUFFIX row lost data-rule")
 	}
-	if !strings.Contains(html, "publishRuleDomainRoute(") || !strings.Contains(html, "→ 域名路由") {
+	if !strings.Contains(html, "publishRuleDomainRoute(") || !strings.Contains(html, "→ 本节点域名通告") {
 		t.Fatal("DOMAIN-SUFFIX row lost the one-click domain route button")
 	}
-	if !strings.Contains(html, "publishRulePrefixRoute(") || !strings.Contains(html, "→ 前缀路由") {
+	if !strings.Contains(html, "publishRulePrefixRoute(") || !strings.Contains(html, "→ 本节点前缀通告") {
 		t.Fatal("IP-CIDR row lost the one-click prefix route button")
 	}
 	if strings.Contains(html, "publishRuleDomainRoute( 3 ") || strings.Contains(html, "publishRulePrefixRoute( 3 ") ||

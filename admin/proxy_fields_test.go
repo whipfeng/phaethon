@@ -16,11 +16,18 @@ func TestProxyProtocolFieldsShowsProtocolSpecificValues(t *testing.T) {
 	}
 	fields := proxyProtocolFields(p)
 	got := map[string]string{}
+	sawSensitivePassword := false
 	for _, f := range fields {
 		got[f.Key] = f.Value
 		if strings.Contains(f.Value, "secret-password") {
-			t.Fatalf("protocol fields leaked password: %+v", f)
+			if f.Key != "password" || !f.Sensitive {
+				t.Fatalf("password must only appear as a sensitive field: %+v", f)
+			}
+			sawSensitivePassword = true
 		}
+	}
+	if !sawSensitivePassword {
+		t.Fatal("expected password to be exposed as a sensitive field with eye toggle")
 	}
 	if got["url"] != "https://h.example/tunnel" {
 		t.Fatalf("h_tunnel url field = %q, want URL", got["url"])
@@ -49,5 +56,29 @@ func TestProxyProtocolFieldsVLESS(t *testing.T) {
 		if got[k] != want {
 			t.Fatalf("field %s = %q, want %q (all=%v)", k, got[k], want, got)
 		}
+	}
+}
+
+func TestMappingProtocolFields(t *testing.T) {
+	m := &config.Mapping{
+		Name: "M1", Type: "trojan", Port: 443, Password: "pw", Sni: "sni.example",
+		Username: "u1", DstHost: "dst.example", DstPort: 8443,
+		ReverseAddress: "rev.example:9000", ReverseProxy: "via1", ReverseMaxConnections: 5,
+	}
+	got := map[string]proxyField{}
+	for _, f := range mappingProtocolFields(m) {
+		got[f.Key] = f
+	}
+	if got["sni"].Value != "sni.example" || got["username"].Value != "u1" {
+		t.Fatalf("missing mapping fields: %+v", got)
+	}
+	if got["dst"].Value != "dst.example:8443" {
+		t.Fatalf("dst field = %q", got["dst"].Value)
+	}
+	if got["reverse-address"].Value != "rev.example:9000" || got["reverse-max-connections"].Value != "5" {
+		t.Fatalf("missing reverse fields: %+v", got)
+	}
+	if pw, ok := got["password"]; !ok || !pw.Sensitive || pw.Value != "pw" {
+		t.Fatalf("password must be sensitive: %+v", pw)
 	}
 }

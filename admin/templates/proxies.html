@@ -21,8 +21,6 @@
                         <th data-i18n="proxy.server">Server</th>
                         <th data-i18n="proxy.port">Port</th>
                         <th data-i18n="proxy.protocolFields">Protocol</th>
-                        <th data-i18n="proxy.password">Password</th>
-                        <th data-i18n="proxy.sni">SNI</th>
                         <th data-i18n="proxy.udp">UDP Forward</th>
                         <th data-i18n="proxy.p2p">P2P</th>
                         <th data-i18n="proxy.via">Via</th>
@@ -2092,22 +2090,8 @@ function toggleGroupsSection() {
                         <td data-label="Server">{{.Server}}</td>
                         <td data-label="Port">{{.Port}}</td>
                         <td data-label="Protocol" class="proto-fields-cell">
-                            <div class="proto-fields">{{range proxyFields .}}<span class="proto-field"><span class="proto-key">{{.Key}}</span><span class="proto-val">{{.Value}}</span></span>{{end}}</div>
+                            {{template "proto-fields" (proxyFields .)}}
                         </td>
-                        <td data-label="Password">
-                            {{if .Password}}
-                            <span class="password-container" data-proxy="{{.Name}}">
-                                <span class="password-text" id="pwd-{{.Name}}">••••••••</span>
-                                <span class="password-actual" id="pwd-actual-{{.Name}}" style="display:none;">{{.Password}}</span>
-                                <button onclick="toggleProxyPassword('{{.Name}}')" class="btn-icon" title="Show/Hide">
-                                    <span class="eye-icon" id="eye-{{.Name}}">👁️</span>
-                                </button>
-                            </span>
-                            {{else}}
-                            <span class="text-muted">-</span>
-                            {{end}}
-                        </td>
-                        <td data-label="SNI">{{.Sni}}</td>
                         {{if or (eq (.Type | lower) "socks5") (eq (.Type | lower) "trojan") (eq (.Type | lower) "h_tunnel") (eq (.Type | lower) "hysteria2") (eq (.Type | lower) "vless")}}
                         <td data-label="UDP" style="cursor:pointer;" onclick="toggleUDP('{{.Name}}', {{.IsUDP}})">{{if .IsUDP}}✅{{else}}❌{{end}}</td>
                         {{else}}

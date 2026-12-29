@@ -201,6 +201,20 @@ func (s *AdminServer) apiPublishTokenItem(w http.ResponseWriter, r *http.Request
 			if name == "" {
 				name = label
 			}
+			var fields []proxyField
+			if e.SourceKind == config.PublishSourceMapping {
+				for _, m := range src.Mappings {
+					if m != nil && m.Name == e.SourceRef {
+						fields = mappingProtocolFields(m)
+						break
+					}
+				}
+				if e.SkipCertVerify {
+					fields = append(fields, proxyField{Key: "skip-cert-verify", Value: "true"})
+				}
+			} else {
+				fields = proxyProtocolFields(proxy)
+			}
 			nodes = append(nodes, map[string]interface{}{
 				"name":        name,
 				"source_kind": e.SourceKind,
@@ -209,7 +223,7 @@ func (s *AdminServer) apiPublishTokenItem(w http.ResponseWriter, r *http.Request
 				"type":        proxy.Type,
 				"server":      proxy.Server,
 				"port":        proxy.Port,
-				"fields":      proxyProtocolFields(proxy),
+				"fields":      fields,
 				"p2p":         e.P2P,
 				"p2p-udp":     e.P2PUDP,
 				"v2":          e.V2,

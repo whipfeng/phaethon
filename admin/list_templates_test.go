@@ -30,7 +30,7 @@ func TestProxyRowsTemplateKeepsActions(t *testing.T) {
 	html := renderAdminTemplate(t, "proxies", "proxy-rows-response", map[string]interface{}{
 		"Proxies": []*config.Proxy{{
 			Name: "P1", Type: "h_tunnel", Server: "example.com", Port: 443,
-			URL: "https://example.com/tunnel", Enabled: adminBoolPtr(true),
+			URL: "https://example.com/tunnel", Password: "pw-secret", Enabled: adminBoolPtr(true),
 		}},
 	})
 	if !strings.Contains(html, `data-name="P1"`) || !strings.Contains(html, "editProxy('P1')") ||
@@ -39,6 +39,10 @@ func TestProxyRowsTemplateKeepsActions(t *testing.T) {
 	}
 	if !strings.Contains(html, "proto-field") || !strings.Contains(html, "https://example.com/tunnel") {
 		t.Fatal("proxy row lost protocol-specific fields (h_tunnel URL)")
+	}
+	if !strings.Contains(html, "proto-field-secret") || !strings.Contains(html, "proto-secret-text") ||
+		!strings.Contains(html, "toggleProtoSecret(this)") {
+		t.Fatal("proxy row lost the sensitive field eye toggle")
 	}
 	if !strings.Contains(html, `id="proxies-count"`) || !strings.Contains(html, "hx-swap-oob") {
 		t.Fatal("proxy partial lost the out-of-band count")

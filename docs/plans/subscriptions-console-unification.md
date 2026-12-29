@@ -56,3 +56,12 @@
   - 成员详情固定展开在**该组自己那一行内**（`.group-row-detail`），不再动态插入跨列面板；
   - `expandedGroups` 在 htmx/SSE 局部刷新后由 `restoreExpandedGroups` 恢复展开与成员加载。
 - 订阅源/发布展开状态同样在刷新后恢复（`restoreExpandedSubs` / `restoreExpandedPublish`），三者统一在 `htmx:afterSwap` 中处理。
+
+## 8. 协议字段去重与映射/订阅延伸（2026-12-29 追加）
+
+- 代理列表：移除与协议参数重复的独立 `Password`、`SNI` 列；敏感值（password/uuid/private-key/key-passphrase）进入协议参数并带「小眼睛」显示/隐藏（`toggleProtoSecret`），非敏感值直接展示。
+- 映射列表：同样新增「协议参数」列（`mappingProtocolFields`：sni/username/password/listen-addr/dst/reverse-address/reverse-proxy/reverse-max-connections/reverse-retry-interval/p2p-identity-optional），移除重复的 Password/SNI/Reverse Addr/Dst Host 列。
+- 订阅展开节点表、发布详情节点表统一用同一 `protoFieldChips` 渲染协议参数与敏感眼睛：
+  - 订阅节点使用 `proxyProtocolFields`；
+  - 发布详情中映射来源节点使用 `mappingProtocolFields`（并叠加 entry 的 skip-cert-verify），订阅来源节点使用 `proxyProtocolFields`。
+- 模板与 JS 共用同一字段结构与 `.proto-field` 样式；新增 `mappingProtocolFields` 单测与敏感字段/眼睛模板断言。

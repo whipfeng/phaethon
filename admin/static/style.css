@@ -3374,3 +3374,19 @@ td[data-label="P2P"] .p2p-cfg-line {
 }
 .expandable-row { cursor: pointer; }
 tr.selected { background: rgba(88, 166, 255, 0.08); }
+
+/* Sensitive protocol field with eye toggle */
+.proto-field-secret .proto-val {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+}
+.proto-secret-actual {
+    font-family: 'SF Mono', 'Consolas', 'Monaco', monospace;
+    word-break: break-all;
+}
+.proto-eye {
+    padding: 0 0.15rem;
+    line-height: 1;
+    font-size: 0.75rem;
+}

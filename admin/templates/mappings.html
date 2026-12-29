@@ -16,10 +16,7 @@
                         <th data-i18n="map.name">Name</th>
                         <th data-i18n="map.type">Type</th>
                         <th data-i18n="map.port">Port</th>
-                        <th data-i18n="proxy.password">Password</th>
-                        <th data-i18n="proxy.sni">SNI</th>
-                        <th data-i18n="map.reverseAddr">Reverse Addr</th>
-                        <th data-i18n="map.dstHost">Dst Host</th>
+                        <th data-i18n="proxy.protocolFields">Protocol</th>
                         <th data-i18n="map.status">Status</th>
                         <th data-i18n="common.enabled">Enabled</th>
                         <th data-i18n="proxy.actions">Actions</th>
@@ -31,22 +28,9 @@
                         <td data-label="Name"><strong>{{.Name}}</strong></td>
                         <td data-label="Type"><code class="type-badge type-{{.Type | lower}}">{{.Type}}</code></td>
                         <td data-label="Port"><code>:{{.Port}}</code></td>
-                        <td data-label="Password">
-                            {{if .Password}}
-                            <span class="password-container" data-mapping="{{.Name}}">
-                                <span class="password-text" id="map-pwd-{{.Name}}">••••••••</span>
-                                <span class="password-actual" id="map-pwd-actual-{{.Name}}" style="display:none;">{{.Password}}</span>
-                                <button onclick="toggleMappingPassword('{{.Name}}')" class="btn-icon" title="Show/Hide">
-                                    <span class="eye-icon" id="map-eye-{{.Name}}">👁️</span>
-                                </button>
-                            </span>
-                            {{else}}
-                            <span class="text-muted">-</span>
-                            {{end}}
+                        <td data-label="Protocol" class="proto-fields-cell">
+                            {{template "proto-fields" (mappingFields .)}}
                         </td>
-                        <td data-label="SNI">{{.Sni}}</td>
-                        <td data-label="Reverse Address">{{if .ReverseAddress}}<span class="badge badge-info">{{.ReverseAddress}}{{else}}—{{end}}</span></td>
-                        <td data-label="Dst Host">{{if .DstHost}}{{.DstHost}}:{{.DstPort}}{{else}}—{{end}}</td>
                         <td data-label="Status"><span class="status-dot {{if .Enabled | enabled}}status-active{{else}}status-inactive{{end}}"></span></td>
                         <td data-label="Enabled">
                             <label class="switch" title="{{if .Enabled | enabled}}Enabled{{else}}Disabled{{end}}">

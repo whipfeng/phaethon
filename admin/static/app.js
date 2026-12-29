@@ -4936,3 +4936,16 @@ document.addEventListener('keydown', (e) => {
         if (g.contains(e.target)) g.classList.add('hidden');
     }, true);
 })();
+
+
+function toggleProtoSecret(btn) {
+    const field = btn && btn.closest ? btn.closest('.proto-field') : null;
+    if (!field) return;
+    const masked = field.querySelector('.proto-secret-text');
+    const actual = field.querySelector('.proto-secret-actual');
+    if (!masked || !actual) return;
+    const show = actual.style.display === 'none';
+    actual.style.display = show ? 'inline' : 'none';
+    masked.style.display = show ? 'none' : 'inline';
+    btn.textContent = show ? '🙈' : '👁️';
+}

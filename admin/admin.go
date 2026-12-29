@@ -747,6 +747,7 @@ func templateFuncs() template.FuncMap {
 		},
 		"p2pCompatible": config.IsP2PCompatibleType,
 		"proxyFields":   proxyProtocolFields,
+		"mappingFields": mappingProtocolFields,
 		"host": func(addr string) string {
 			host, _, err := net.SplitHostPort(addr)
 			if err != nil {

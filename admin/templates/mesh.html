@@ -734,7 +734,11 @@
         return i18n.t(off ? 'mesh.enableRoute' : 'mesh.disableRoute');
     }
 
-    function routeToggleToast(enable) {
+    function routeToggleToast(enable, isStatic) {
+        if (isStatic) {
+            if (typeof i18n === 'undefined') return enable ? 'Static route enabled' : 'Static route disabled';
+            return i18n.t(enable ? 'mesh.staticRouteEnabledToast' : 'mesh.staticRouteDisabledToast');
+        }
         if (typeof i18n === 'undefined') return enable ? 'Route enabled' : 'Route disabled';
         return i18n.t(enable ? 'mesh.routeEnabledToast' : 'mesh.routeDisabledToast');
     }
@@ -1012,7 +1016,7 @@
             if (!res.ok) throw new Error(await res.text());
             loadStaticRoutes();
             fetchMeshStatus();
-            showToast(routeToggleToast(enable), 'success');
+            showToast(routeToggleToast(enable, true), 'success');
         } catch (err) {
             showToast((typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error') + ': ' + err.message, 'error');
         }
@@ -1126,7 +1130,7 @@
             if (!res.ok) throw new Error(await res.text());
             loadStaticDomainSuffixes();
             fetchMeshStatus();
-            showToast(routeToggleToast(enable), 'success');
+            showToast(routeToggleToast(enable, true), 'success');
         } catch (err) {
             showToast((typeof i18n !== 'undefined' ? i18n.t('toast.networkError') : 'Error') + ': ' + err.message, 'error');
         }

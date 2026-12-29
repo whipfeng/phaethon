@@ -100,3 +100,19 @@ func TestStaticDomainRouteWinsAndCanBeDisabled(t *testing.T) {
 		t.Fatalf("disabled static domain route resolved to %v, want dynamic ms10 subnet 100.64.10.0/24", subnet)
 	}
 }
+
+func TestDisabledStaticRoutesIgnoredByMatchers(t *testing.T) {
+	tun := &IPIPTunnel{}
+	routes := []config.MeshStaticRoute{
+		{ID: 1, Prefix: "192.0.2.0/24", NodeIDs: []string{"ms9"}, Disabled: true},
+	}
+	if nodes, ok := tun.MatchStaticRoute(net.ParseIP("192.0.2.10"), routes); ok {
+		t.Fatalf("disabled static prefix route matched: nodes=%v", nodes)
+	}
+	suffixes := []config.MeshStaticDomainSuffix{
+		{ID: 2, Suffix: "googlevideo.com", NodeIDs: []string{"ms9"}, Disabled: true},
+	}
+	if nodes, ok := tun.MatchStaticDomainSuffix("rr1---sn.googlevideo.com", suffixes); ok {
+		t.Fatalf("disabled static domain route matched: nodes=%v", nodes)
+	}
+}

@@ -71,3 +71,21 @@ func TestDNSCacheBounded(t *testing.T) {
 		t.Fatal("newest entry missing")
 	}
 }
+
+func TestDNSCacheEvictsLeastRecentlyUsed(t *testing.T) {
+	c := NewDNSCache()
+	c.max = 2
+	a := net.ParseIP("203.0.113.10")
+	c.Set(a, "one.example", net.ParseIP("100.0.0.1"), time.Minute)
+	c.Set(a, "two.example", net.ParseIP("100.0.0.2"), time.Minute)
+	if got := c.Get(a, "one.example"); got == nil {
+		t.Fatal("one.example missing before eviction")
+	}
+	c.Set(a, "three.example", net.ParseIP("100.0.0.3"), time.Minute)
+	if got := c.Get(a, "two.example"); got != nil {
+		t.Fatalf("least recently used entry survived eviction: %v", got)
+	}
+	if got := c.Get(a, "one.example"); got == nil {
+		t.Fatal("recently used entry was evicted")
+	}
+}

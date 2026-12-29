@@ -228,6 +228,9 @@ func (t *IPIPTunnel) MatchStaticRoute(dstIP net.IP, staticRoutes []config.MeshSt
 	defer t.mu.RUnlock()
 
 	for _, route := range staticRoutes {
+		if route.Disabled {
+			continue
+		}
 		_, network, err := net.ParseCIDR(route.Prefix)
 		if err != nil {
 			continue
@@ -247,6 +250,9 @@ func (t *IPIPTunnel) MatchStaticDomainSuffix(domain string, staticSuffixes []con
 
 	domain = strings.ToLower(domain)
 	for _, suffix := range staticSuffixes {
+		if suffix.Disabled {
+			continue
+		}
 		s := strings.ToLower(suffix.Suffix)
 		// Match if domain equals suffix or ends with "." + suffix
 		if domain == s || strings.HasSuffix(domain, "."+s) {

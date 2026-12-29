@@ -92,7 +92,7 @@ type dnsCacheKey struct {
 type DNSCache struct {
 	mu      sync.RWMutex
 	entries map[dnsCacheKey]*list.Element
-	order   *list.List // insertion order for bounded eviction
+	order   *list.List // recency order: front = least recently used
 	max     int
 }
 
@@ -129,22 +129,25 @@ func NewDNSCache() *DNSCache {
 }
 
 // Get returns the cached Fake-IP for (src, domain), or nil if not cached or
-// expired.
+// expired. A hit refreshes the entry's recency so eviction is LRU.
 func (c *DNSCache) Get(src net.IP, domain string) net.IP {
 	k := makeDNSCacheKey(src, domain)
-	c.mu.RLock()
+	c.mu.Lock()
 	el, ok := c.entries[k]
-	var ip net.IP
-	var expired bool
-	if ok {
-		e := el.Value.(*dnsCacheEntry)
-		ip = e.fakeIP
-		expired = time.Now().After(e.expiry)
-	}
-	c.mu.RUnlock()
-	if !ok || expired {
+	if !ok {
+		c.mu.Unlock()
 		return nil
 	}
+	e := el.Value.(*dnsCacheEntry)
+	if time.Now().After(e.expiry) {
+		c.order.Remove(el)
+		delete(c.entries, k)
+		c.mu.Unlock()
+		return nil
+	}
+	ip := e.fakeIP
+	c.order.MoveToBack(el)
+	c.mu.Unlock()
 	return ip
 }
 
@@ -160,6 +163,7 @@ func (c *DNSCache) Set(src net.IP, domain string, fakeIP net.IP, ttl time.Durati
 		e := el.Value.(*dnsCacheEntry)
 		e.fakeIP = fakeIP
 		e.expiry = time.Now().Add(ttl)
+		c.order.MoveToBack(el)
 		return
 	}
 	el := c.order.PushBack(&dnsCacheEntry{key: k, fakeIP: fakeIP, expiry: time.Now().Add(ttl)})

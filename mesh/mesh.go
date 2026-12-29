@@ -827,8 +827,7 @@ func (m *MeshManager) SetStaticRoutes(staticRoutes []config.MeshStaticRoute, sta
 	util.LogModuleInfo("mesh", "[MESH] Updated static routes: %d IP routes, %d domain suffixes", len(staticRoutes), len(staticDomainSuffixes))
 	select {
 	case m.criticalCh <- meshEvent{kind: recomputeRoute}:
-	default:
-		util.LogModuleWarn("mesh", "[MESH] criticalCh full, dropping static-route recompute")
+	case <-m.closeCh:
 	}
 }
 

@@ -628,6 +628,7 @@
             'proxy.protocolFields': '协议参数',
             'publish.linkOptions': '链路选项',
             'publish.addSelected': '添加所选',
+            'publish.editNode': '编辑发布节点',
             'publish.dead': '不可用',
 
             // ===== Rules =====
@@ -1653,6 +1654,7 @@
             'proxy.protocolFields': 'Protocol',
             'publish.linkOptions': 'Link Options',
             'publish.addSelected': 'Add Selected',
+            'publish.editNode': 'Edit Published Node',
             'publish.dead': 'dead',
 
             // ===== Rules =====

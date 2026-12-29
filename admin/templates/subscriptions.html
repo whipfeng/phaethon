@@ -115,7 +115,7 @@
                                 <th data-i18n="publish.linkOptions">Link Options</th>
                                 <th data-i18n="publish.server">Server</th>
                                 <th data-i18n="publish.port">Port</th>
-                                <th></th>
+                                <th data-i18n="proxy.actions">Actions</th>
                             </tr>
                         </thead>
                         <tbody id="publish-entries-tbody"></tbody>
@@ -124,6 +124,56 @@
             </div>
             <div class="form-actions">
                 <button type="button" onclick="closePublishModal()" class="btn btn-outline" data-i18n="common.cancel">Cancel</button>
+                <button type="submit" class="btn btn-primary" data-i18n="common.save">Save</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- Edit one published node (list stays read-only) -->
+<div id="publish-entry-modal" class="modal hidden">
+    <div class="modal-content modal-lg">
+        <div class="modal-header">
+            <h3 id="publish-entry-modal-title" data-i18n="publish.editNode">Edit Published Node</h3>
+            <button onclick="closePublishEntryModal()" class="close-btn">&times;</button>
+        </div>
+        <form id="publish-entry-form" onsubmit="savePublishEntry(event)">
+            <div class="modal-body">
+                <div class="form-row">
+                    <div class="form-group" style="flex: 1;">
+                        <label data-i18n="publish.nodeName">Node Name</label>
+                        <input type="text" id="publish-entry-name" placeholder="(auto)">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group" style="flex: 1;">
+                        <label data-i18n="publish.source">Source</label>
+                        <input type="text" id="publish-entry-source" readonly>
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label data-i18n="publish.linkOptions">Link Options</label>
+                    <div class="publish-entry-flags">
+                        <label class="pub-flag-item"><span class="switch"><input type="checkbox" id="publish-entry-p2p"><span class="slider"></span></span><span>P2P</span></label>
+                        <label class="pub-flag-item"><span class="switch"><input type="checkbox" id="publish-entry-p2p-udp"><span class="slider"></span></span><span>P2P UDP</span></label>
+                        <label class="pub-flag-item"><span class="switch"><input type="checkbox" id="publish-entry-v2"><span class="slider"></span></span><span>V2</span></label>
+                        <label class="pub-flag-item"><span class="switch"><input type="checkbox" id="publish-entry-udp"><span class="slider"></span></span><span>UDP</span></label>
+                        <label class="pub-flag-item"><span class="switch"><input type="checkbox" id="publish-entry-skip-cert"><span class="slider"></span></span><span data-i18n="publish.skipCertVerify">Skip Cert Verify</span></label>
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group" style="flex: 1;">
+                        <label data-i18n="publish.server">Server</label>
+                        <input type="text" id="publish-entry-server" placeholder="auto">
+                    </div>
+                    <div class="form-group" style="flex: 1;">
+                        <label data-i18n="publish.port">Port</label>
+                        <input type="number" id="publish-entry-port" min="0" max="65535" placeholder="auto">
+                    </div>
+                </div>
+            </div>
+            <div class="form-actions">
+                <button type="button" onclick="closePublishEntryModal()" class="btn btn-outline" data-i18n="common.cancel">Cancel</button>
                 <button type="submit" class="btn btn-primary" data-i18n="common.save">Save</button>
             </div>
         </form>
@@ -156,7 +206,7 @@
 </div>
 
 <script>
-var publishState = { tokens: [], sources: null, entries: [], editing: '', pickedSources: new Set() };
+var publishState = { tokens: [], sources: null, entries: [], editing: '', editingEntryIndex: -1, pickedSources: new Set() };
 var publishPreviewCache = {};
 var expandedSubs = new Set();
 var expandedPublish = new Set();
@@ -557,22 +607,68 @@ function renderPublishEntries() {
         return;
     }
     tbody.innerHTML = publishState.entries.map((e, i) => {
-        const flag = (cls, v, label) => `<label class="pub-flag-item"><span class="switch"><input type="checkbox" class="${cls}" ${v ? 'checked' : ''}><span class="slider"></span></span><span>${escapeHtml(label)}</span></label>`;
+        const flags = [];
+        if (e.p2p) flags.push('P2P');
+        if (e['p2p-udp']) flags.push('P2P UDP');
+        if (e.v2) flags.push('V2');
+        if (e.udp) flags.push('UDP');
+        if (e['skip-cert-verify']) flags.push(pubT('publish.skipCertVerify', 'Skip Cert'));
+        const flagHtml = flags.length
+            ? flags.map(f => `<span class="badge badge-info" style="margin-right:0.25rem">${escapeHtml(f)}</span>`).join('')
+            : '<span class="text-muted">-</span>';
         return `<tr data-index="${i}">
-            <td><input type="text" class="pub-name" value="${escapeHtml(e.name || '')}" placeholder="${escapeHtml(e.node_ref || e.source_ref)}"></td>
+            <td>${escapeHtml(e.name || e.node_ref || e.source_ref || '-')}</td>
             <td class="text-small">${escapeHtml(publishSourceLabel(e))}</td>
-            <td class="pub-flags-cell">
-                ${flag('pub-p2p', e.p2p, 'P2P')}
-                ${flag('pub-p2p-udp', e['p2p-udp'], 'P2P UDP')}
-                ${flag('pub-v2', e.v2, 'V2')}
-                ${flag('pub-udp', e.udp, 'UDP')}
-                ${flag('pub-skip-cert', e['skip-cert-verify'], pubT('publish.skipCertVerify', 'Skip Cert'))}
+            <td>${flagHtml}</td>
+            <td>${escapeHtml(e.server || '-')}</td>
+            <td>${e.port ? escapeHtml(String(e.port)) : '-'}</td>
+            <td>
+                <button type="button" class="btn btn-sm btn-outline" onclick="editPublishEntry(${i})" data-i18n="proxy.btnEdit">Edit</button>
+                <button type="button" class="btn btn-sm btn-danger" onclick="removePublishEntry(${i})" title="${escapeHtml(pubT('common.delete', 'Delete'))}">×</button>
             </td>
-            <td><input type="text" class="pub-server" value="${escapeHtml(e.server || '')}" placeholder="${escapeHtml(pubT('publish.auto', 'auto'))}"></td>
-            <td><input type="number" class="pub-port" min="0" max="65535" value="${e.port || ''}" placeholder="${escapeHtml(pubT('publish.auto', 'auto'))}"></td>
-            <td><button type="button" class="btn btn-sm btn-danger" onclick="removePublishEntry(${i})" title="${escapeHtml(pubT('common.delete', 'Delete'))}">×</button></td>
         </tr>`;
     }).join('');
+}
+
+function editPublishEntry(index) {
+    const e = publishState.entries[index];
+    if (!e) return;
+    publishState.editingEntryIndex = index;
+    document.getElementById('publish-entry-name').value = e.name || '';
+    document.getElementById('publish-entry-source').value = publishSourceLabel(e);
+    document.getElementById('publish-entry-p2p').checked = !!e.p2p;
+    document.getElementById('publish-entry-p2p-udp').checked = !!e['p2p-udp'];
+    document.getElementById('publish-entry-v2').checked = !!e.v2;
+    document.getElementById('publish-entry-udp').checked = !!e.udp;
+    document.getElementById('publish-entry-skip-cert').checked = !!e['skip-cert-verify'];
+    document.getElementById('publish-entry-server').value = e.server || '';
+    document.getElementById('publish-entry-port').value = e.port || '';
+    document.getElementById('publish-entry-modal').classList.remove('hidden');
+}
+
+function closePublishEntryModal() {
+    document.getElementById('publish-entry-modal').classList.add('hidden');
+    publishState.editingEntryIndex = -1;
+}
+
+function savePublishEntry(event) {
+    if (event) event.preventDefault();
+    const idx = publishState.editingEntryIndex;
+    const e = publishState.entries[idx];
+    if (!e) {
+        closePublishEntryModal();
+        return;
+    }
+    e.name = document.getElementById('publish-entry-name').value.trim();
+    e.p2p = document.getElementById('publish-entry-p2p').checked;
+    e['p2p-udp'] = document.getElementById('publish-entry-p2p-udp').checked;
+    e.v2 = document.getElementById('publish-entry-v2').checked;
+    e.udp = document.getElementById('publish-entry-udp').checked;
+    e['skip-cert-verify'] = document.getElementById('publish-entry-skip-cert').checked;
+    e.server = document.getElementById('publish-entry-server').value.trim();
+    e.port = parseInt(document.getElementById('publish-entry-port').value, 10) || 0;
+    closePublishEntryModal();
+    renderPublishEntries();
 }
 
 async function showAddPublish() {
@@ -707,23 +803,19 @@ function removePublishEntry(index) {
 }
 
 function collectPublishEntries() {
-    const rows = document.querySelectorAll('#publish-entries-tbody tr[data-index]');
-    return Array.from(rows).map(tr => {
-        const base = publishState.entries[parseInt(tr.dataset.index, 10)];
-        return {
-            name: tr.querySelector('.pub-name').value.trim(),
-            source_kind: base.source_kind,
-            source_ref: base.source_ref,
-            node_ref: base.node_ref,
-            p2p: tr.querySelector('.pub-p2p').checked,
-            'p2p-udp': tr.querySelector('.pub-p2p-udp').checked,
-            v2: tr.querySelector('.pub-v2').checked,
-            udp: tr.querySelector('.pub-udp').checked,
-            'skip-cert-verify': tr.querySelector('.pub-skip-cert').checked,
-            server: tr.querySelector('.pub-server').value.trim(),
-            port: parseInt(tr.querySelector('.pub-port').value, 10) || 0,
-        };
-    });
+    return publishState.entries.map(e => ({
+        name: e.name || '',
+        source_kind: e.source_kind,
+        source_ref: e.source_ref,
+        node_ref: e.node_ref || '',
+        p2p: !!e.p2p,
+        'p2p-udp': !!e['p2p-udp'],
+        v2: !!e.v2,
+        udp: !!e.udp,
+        'skip-cert-verify': !!e['skip-cert-verify'],
+        server: e.server || '',
+        port: e.port || 0,
+    }));
 }
 
 async function savePublish(e) {
@@ -819,6 +911,7 @@ function copyPublishResult() {
 }
 
 function closePublishModal() {
+    closePublishEntryModal();
     document.getElementById('publish-modal').classList.add('hidden');
 }
 

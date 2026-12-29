@@ -3499,3 +3499,10 @@ tr.selected .expand-chevron {
 .pub-flag-item .switch input:checked + .slider:before {
     transform: translateX(14px);
 }
+
+.publish-entry-flags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    padding: 0.25rem 0;
+}

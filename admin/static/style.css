@@ -3427,3 +3427,75 @@ tr.selected .expand-chevron {
     line-height: 1;
     font-size: 0.75rem;
 }
+
+/* Override legacy bright .data-table tr.selected (was accent bg + white text):
+   unified selection now uses the subtle bordered style above. */
+.data-table tr.selected {
+    background: transparent;
+    color: inherit;
+}
+.data-table tr.selected:hover {
+    background: transparent;
+}
+
+/* ===== Publisher edit modal polish ===== */
+#publish-modal .publish-entries-table {
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    overflow: hidden;
+}
+#publish-modal .publish-entries-table th {
+    background: var(--bg-tertiary);
+    color: var(--text-secondary);
+    font-size: 0.75rem;
+    padding: 0.45rem 0.5rem;
+}
+#publish-modal .publish-entries-table td {
+    padding: 0.4rem 0.5rem;
+    border-bottom: 1px solid var(--border-color);
+}
+#publish-modal .publish-entries-table tr {
+    cursor: default;
+}
+#publish-modal .publish-entries-table tr:hover {
+    background: transparent;
+}
+#publish-modal .publish-entries-table tr:last-child td {
+    border-bottom: none;
+}
+#publish-modal .publish-entries-table input[type="text"],
+#publish-modal .publish-entries-table input[type="number"] {
+    width: 100%;
+    min-width: 80px;
+    padding: 0.35rem 0.5rem;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-size: 0.82rem;
+    min-height: 0;
+}
+#publish-modal .publish-entries-table input:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(56, 139, 253, 0.15);
+}
+.publish-source-item input[type="checkbox"] {
+    accent-color: var(--accent);
+}
+.publish-source-item {
+    padding: 0.25rem 0.35rem;
+}
+.pub-flag-item .switch {
+    width: 32px;
+    height: 18px;
+}
+.pub-flag-item .slider:before {
+    width: 12px;
+    height: 12px;
+    left: 2px;
+    bottom: 2px;
+}
+.pub-flag-item .switch input:checked + .slider:before {
+    transform: translateX(14px);
+}

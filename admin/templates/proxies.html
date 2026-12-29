@@ -1307,7 +1307,7 @@ window.addEventListener('scroll', () => {
 }, true);
 
 async function toggleGroup(name, enabled) {
-    const card = document.querySelector(`.group-card[data-group="${CSS.escape(name)}"]`);
+    const card = document.querySelector(`.group-row[data-group="${CSS.escape(name)}"], .group-card[data-group="${CSS.escape(name)}"]`);
     const checkbox = card ? card.querySelector('input[type="checkbox"]') : null;
     try {
         const res = await fetch(`./api/groups/${encodeURIComponent(name)}/toggle`, {
@@ -1335,97 +1335,80 @@ async function toggleGroup(name, enabled) {
 var groupMembersState = {};
 var expandedGroups = new Set();
 
-function getGroupCard(name) {
-    return document.querySelector(`.group-card[data-group="${CSS.escape(name)}"]`);
+function getGroupRow(name) {
+    return document.querySelector(`.group-row[data-group="${CSS.escape(name)}"]`);
 }
 
-function getGridColumns() {
-    const grid = document.querySelector('.groups-grid');
-    if (!grid) return 1;
-    const style = getComputedStyle(grid);
-    return style.gridTemplateColumns.split(' ').length;
+function getGroupDetail(name) {
+    return document.querySelector(`.group-row-detail[data-detail-group="${CSS.escape(name)}"]`);
+}
+
+function ensureGroupDetail(name) {
+    const detail = getGroupDetail(name);
+    if (!detail) return null;
+    if (detail.dataset.initialized === '1') return detail;
+    detail.dataset.initialized = '1';
+    detail.innerHTML = `
+        <div class="group-detail-panel" data-detail-group="${escapeHtml(name)}">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem;">
+                <h4 style="margin:0;font-size:0.95rem;">${escapeHtml(name)} <span class="type-badge" style="margin-left:0.5rem;">members</span></h4>
+                <button class="btn btn-sm btn-outline" onclick="toggleGroupExpand('${escapeHtml(name)}')">✕ Close</button>
+            </div>
+            <div class="detail-loading" style="color:var(--text-muted);font-size:0.85rem;">Loading...</div>
+            <div class="detail-table-wrap">
+            <table class="detail-table data-table" style="display:none;">
+                <thead>
+                    <tr>
+                        <th>Active</th>
+                        <th>Name</th>
+                        <th>Source</th>
+                        <th>Type</th>
+                        <th>Server</th>
+                        <th>Port</th>
+                        <th>Status</th>
+                        <th>Latency</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+            </div>
+        </div>`;
+    return detail;
 }
 
 function toggleGroupExpand(name) {
-    const card = getGroupCard(name);
-    if (!card) return;
-
+    const row = getGroupRow(name);
+    const detail = getGroupDetail(name);
+    if (!row || !detail) return;
     if (expandedGroups.has(name)) {
-        // Collapse
         expandedGroups.delete(name);
-        card.classList.remove('selected');
-        const panel = document.querySelector(`.group-detail-panel[data-detail-group="${CSS.escape(name)}"]`);
-        if (panel) panel.remove();
-    } else {
-        // Expand
-        expandedGroups.add(name);
-        card.classList.add('selected');
-        createDetailPanel(name);
-        loadGroupMembers(name);
+        row.classList.remove('selected');
+        detail.style.display = 'none';
+        detail.innerHTML = '';
+        detail.dataset.initialized = '';
+        return;
     }
+    expandedGroups.add(name);
+    row.classList.add('selected');
+    detail.style.display = '';
+    ensureGroupDetail(name);
+    loadGroupMembers(name);
 }
 
-function createDetailPanel(name) {
-    const card = getGroupCard(name);
-    const grid = document.querySelector('.groups-grid');
-    if (!card || !grid) return;
-
-    // Find the index of this card among all group cards
-    const cards = Array.from(grid.querySelectorAll('.group-card'));
-    const cardIndex = cards.indexOf(card);
-    const cols = getGridColumns();
-    // Find the last card in the same row
-    const rowIndex = Math.floor(cardIndex / cols);
-    const rowEndIndex = Math.min((rowIndex + 1) * cols, cards.length) - 1;
-    const insertAfter = cards[rowEndIndex];
-
-    // Create detail panel
-    const panel = document.createElement('div');
-    panel.className = 'group-detail-panel';
-    panel.dataset.detailGroup = name;
-    panel.innerHTML = `
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem;">
-            <h4 style="margin:0;font-size:0.95rem;">${escapeHtml(name)} <span class="type-badge" style="margin-left:0.5rem;">members</span></h4>
-            <button class="btn btn-sm btn-outline" onclick="toggleGroupExpand('${escapeHtml(name)}')">✕ Close</button>
-        </div>
-        <div class="detail-loading" style="color:var(--text-muted);font-size:0.85rem;">Loading...</div>
-        <div class="detail-table-wrap">
-        <table class="detail-table data-table" style="display:none;">
-            <thead>
-                <tr>
-                    <th>Active</th>
-                    <th>Name</th>
-                    <th>Source</th>
-                    <th>Type</th>
-                    <th>Server</th>
-                    <th>Port</th>
-                    <th>Status</th>
-                    <th>Latency</th>
-                    <th>Actions</th>
-                </tr>
-            </thead>
-            <tbody></tbody>
-        </table>
-        </div>
-    `;
-
-    // Insert after the last card in the row
-    insertAfter.after(panel);
-}
-
-// Re-expand groups after an SSE-driven htmx swap rebuilds the group cards.
+// Re-expand groups after an SSE-driven htmx swap rebuilds the group rows.
 window.restoreExpandedGroups = function() {
     Array.from(expandedGroups).forEach(name => {
-        const card = getGroupCard(name);
-        if (!card) {
+        const row = getGroupRow(name);
+        const detail = getGroupDetail(name);
+        if (!row || !detail) {
             expandedGroups.delete(name);
             return;
         }
-        card.classList.add('selected');
-        if (!document.querySelector(`.group-detail-panel[data-detail-group="${CSS.escape(name)}"]`)) {
-            createDetailPanel(name);
-            loadGroupMembers(name);
-        }
+        row.classList.add('selected');
+        detail.style.display = '';
+        ensureGroupDetail(name);
+        loadGroupMembers(name);
     });
 };
 
@@ -2166,31 +2149,35 @@ function toggleGroupsSection() {
 
 {{define "proxy-groups-section"}}
         {{if .Groups}}
-        <div class="groups-grid">
+        <div class="groups-list">
         {{range .Groups}}
         {{$stats := index $.GroupStats .Name}}
-        <div class="group-card {{if not (.Enabled | enabled)}}row-disabled{{end}}" data-group="{{.Name}}" onclick="toggleGroupExpand('{{.Name}}')">
-            <h4><span class="expand-chevron">▶</span> {{.Name}} <span class="type-badge">{{.Type}}</span></h4>
-            <p class="text-muted group-summary">
-                <span data-i18n="proxy.totalMembers">Total</span>: {{$stats.total}}
-                {{if $stats.active}} · <span data-i18n="proxy.activeMember">Active</span>: {{$stats.active}}{{end}}
-                {{if .Subscription}} · <span data-i18n="proxy.groupSub">Subscription</span>: {{.Subscription}}{{end}}
-            </p>
-            <div class="group-preview-tags">
-                {{range $i, $m := .GetMembers}}
-                {{if lt $i 5}}<span class="tag">{{$m.Name}}</span>{{end}}
-                {{end}}
+        <div class="group-row {{if not (.Enabled | enabled)}}row-disabled{{end}}" data-group="{{.Name}}">
+            <div class="group-row-header" onclick="toggleGroupExpand('{{.Name}}')">
+                <span class="expand-chevron">▶</span>
+                <h4>{{.Name}} <span class="type-badge">{{.Type}}</span></h4>
+                <span class="text-muted group-summary">
+                    <span data-i18n="proxy.totalMembers">Total</span>: {{$stats.total}}
+                    {{if $stats.active}} · <span data-i18n="proxy.activeMember">Active</span>: {{$stats.active}}{{end}}
+                    {{if .Subscription}} · <span data-i18n="proxy.groupSub">Subscription</span>: {{.Subscription}}{{end}}
+                </span>
+                <div class="group-preview-tags">
+                    {{range $i, $m := .GetMembers}}
+                    {{if lt $i 5}}<span class="tag">{{$m.Name}}</span>{{end}}
+                    {{end}}
+                </div>
+                <div class="group-actions" onclick="event.stopPropagation()">
+                    <button onclick="testGroup('{{.Name}}', this)" class="btn btn-sm btn-outline" data-i18n="proxy.btnTest">Test</button>
+                    <label class="switch" style="margin-right:0.25rem;" title="{{if .Enabled | enabled}}Enabled{{else}}Disabled{{end}}">
+                        <input type="checkbox" {{if .Enabled | enabled}}checked{{end}} onchange="toggleGroup('{{.Name}}', this.checked)">
+                        <span class="slider"></span>
+                    </label>
+                    <button onclick="editGroup('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="proxy.btnEdit">Edit</button>
+                    <button onclick="copyGroup('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
+                    <button onclick="deleteGroup('{{.Name}}')" class="btn btn-sm btn-danger" data-i18n="proxy.btnDelete">Delete</button>
+                </div>
             </div>
-            <div class="group-actions" onclick="event.stopPropagation()">
-                <button onclick="testGroup('{{.Name}}', this)" class="btn btn-sm btn-outline" data-i18n="proxy.btnTest">Test</button>
-                <label class="switch" style="margin-right:0.25rem;" title="{{if .Enabled | enabled}}Enabled{{else}}Disabled{{end}}">
-                    <input type="checkbox" {{if .Enabled | enabled}}checked{{end}} onchange="toggleGroup('{{.Name}}', this.checked)">
-                    <span class="slider"></span>
-                </label>
-                <button onclick="editGroup('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="proxy.btnEdit">Edit</button>
-                <button onclick="copyGroup('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
-                <button onclick="deleteGroup('{{.Name}}')" class="btn btn-sm btn-danger" data-i18n="proxy.btnDelete">Delete</button>
-            </div>
+            <div class="group-row-detail" data-detail-group="{{.Name}}" style="display:none;"></div>
         </div>
         {{end}}
         </div>

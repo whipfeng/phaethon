@@ -201,15 +201,17 @@ function publishSourceLabel(e) {
 
 // ===== Subscription inline detail =====
 function toggleSubExpand(name) {
+    const row = document.querySelector(`#sub-table tr[data-name="${CSS.escape(name)}"]`);
     const existing = document.querySelector(`.sub-detail-row[data-detail-sub="${CSS.escape(name)}"]`);
     if (existing) {
         existing.remove();
         expandedSubs.delete(name);
+        if (row) row.classList.remove('selected');
         return;
     }
-    const row = document.querySelector(`#sub-table tr[data-name="${CSS.escape(name)}"]`);
     if (!row) return;
     expandedSubs.add(name);
+    row.classList.add('selected');
     const tr = document.createElement('tr');
     tr.className = 'sub-detail-row';
     tr.dataset.detailSub = name;
@@ -327,6 +329,7 @@ window.restoreExpandedSubs = function() {
             expandedSubs.delete(name);
             return;
         }
+        row.classList.add('selected');
         if (document.querySelector(`.sub-detail-row[data-detail-sub="${CSS.escape(name)}"]`)) return;
         const tr = document.createElement('tr');
         tr.className = 'sub-detail-row';
@@ -371,15 +374,17 @@ function copyPublishPrefix(prefix) {
 }
 
 function togglePublishExpand(name) {
+    const row = document.querySelector(`#publish-table tr[data-name="${CSS.escape(name)}"]`);
     const existing = document.querySelector(`.publish-detail-row[data-detail-publish="${CSS.escape(name)}"]`);
     if (existing) {
         existing.remove();
         expandedPublish.delete(name);
+        if (row) row.classList.remove('selected');
         return;
     }
-    const row = document.querySelector(`#publish-table tr[data-name="${CSS.escape(name)}"]`);
     if (!row) return;
     expandedPublish.add(name);
+    row.classList.add('selected');
     const tr = document.createElement('tr');
     tr.className = 'publish-detail-row';
     tr.dataset.detailPublish = name;
@@ -484,6 +489,7 @@ window.restoreExpandedPublish = function() {
             expandedPublish.delete(name);
             return;
         }
+        row.classList.add('selected');
         if (document.querySelector(`.publish-detail-row[data-detail-publish="${CSS.escape(name)}"]`)) return;
         const tr = document.createElement('tr');
         tr.className = 'publish-detail-row';
@@ -840,19 +846,18 @@ onPageBusinessVersion('publish-tokens', () => refreshPublishSection(), 'publish-
 {{define "subscription-rows"}}
 {{range .Subscriptions}}
 {{$runtime := index $.SubData .Name}}
-<tr data-name="{{.Name}}" data-url="{{.URL}}" data-interval="{{if .Interval}}{{.Interval}}{{else}}3600{{end}}" data-user-agent="{{.UserAgent}}" class="{{if not (.Enabled | enabled)}}row-disabled{{end}}">
+<tr data-name="{{.Name}}" data-url="{{.URL}}" data-interval="{{if .Interval}}{{.Interval}}{{else}}3600{{end}}" data-user-agent="{{.UserAgent}}" class="expandable-row {{if not (.Enabled | enabled)}}row-disabled{{end}}" onclick="toggleSubExpand('{{.Name}}')">
     <td data-label="Name"><strong>{{.Name}}</strong></td>
     <td data-label="URL" class="text-muted text-small" style="max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{.URL}}</td>
     <td data-label="Interval">{{if .Interval}}{{.Interval}}{{else}}3600{{end}}s</td>
     <td data-label="Nodes">{{if $runtime}}{{len $runtime.nodes}}{{else}}0{{end}}</td>
-    <td data-label="Enabled">
+    <td data-label="Enabled" onclick="event.stopPropagation()">
         <label class="switch" title="{{if .Enabled | enabled}}Enabled{{else}}Disabled{{end}}">
             <input type="checkbox" {{if .Enabled | enabled}}checked{{end}} onchange="toggleSubscription('{{.Name}}', this.checked)">
             <span class="slider"></span>
         </label>
     </td>
-    <td data-label="Actions">
-        <button onclick="toggleSubExpand('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="sub.details">Details</button>
+    <td data-label="Actions" onclick="event.stopPropagation()">
         <button onclick="refreshSub('{{.Name}}', this)" class="btn btn-sm btn-outline" data-i18n="sub.refresh">🔄</button>
         <button onclick="editSub('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="sub.btnEdit">Edit</button>
         <button onclick="copySub('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
@@ -890,7 +895,7 @@ onPageBusinessVersion('publish-tokens', () => refreshPublishSection(), 'publish-
 
 {{define "publish-rows"}}
 {{range .Rows}}
-<tr data-name="{{.Name}}" class="{{if not .Enabled}}row-disabled{{end}}">
+<tr data-name="{{.Name}}" class="expandable-row {{if not .Enabled}}row-disabled{{end}}" onclick="togglePublishExpand('{{.Name}}')">
     <td data-label="Name"><strong>{{.Name}}</strong></td>
     <td data-label="Status">
         {{if .Expired}}<span class="badge badge-warn" data-i18n="publish.expired">Expired</span>
@@ -898,7 +903,7 @@ onPageBusinessVersion('publish-tokens', () => refreshPublishSection(), 'publish-
         {{else}}<span class="status-dot status-inactive"></span> <span data-i18n="common.disabled">Disabled</span>{{end}}
         {{if .ExpiresAt}}<div class="text-muted text-small"><span data-i18n="publish.expiresAt">Expires</span>: {{.ExpiresAt}}</div>{{end}}
     </td>
-    <td data-label="Enabled">
+    <td data-label="Enabled" onclick="event.stopPropagation()">
         <label class="switch" title="{{if .Enabled}}Enabled{{else}}Disabled{{end}}">
             <input type="checkbox" {{if .Enabled}}checked{{end}} onchange="togglePublish('{{.Name}}', this.checked)">
             <span class="slider"></span>
@@ -907,12 +912,11 @@ onPageBusinessVersion('publish-tokens', () => refreshPublishSection(), 'publish-
     <td data-label="Nodes">{{.EntryCount}}</td>
     <td data-label="Token Prefix">
         <code>{{.Prefix}}…</code>
-        <button type="button" class="btn-icon" onclick="copyPublishPrefix('{{.Prefix}}')" data-i18n-title="publish.copyPrefix" title="Copy prefix">📋</button>
+        <button type="button" class="btn-icon" onclick="event.stopPropagation(); copyPublishPrefix('{{.Prefix}}')" data-i18n-title="publish.copyPrefix" title="Copy prefix">📋</button>
     </td>
     <td data-label="Holder">{{if .Holder}}{{.Holder}}{{else}}-{{end}}</td>
     <td data-label="Last Used">{{.LastUsed}}</td>
-    <td data-label="Actions">
-        <button type="button" class="btn btn-sm btn-outline" onclick="togglePublishExpand('{{.Name}}')" data-i18n="publish.details">Details</button>
+    <td data-label="Actions" onclick="event.stopPropagation()">
         <button type="button" class="btn btn-sm btn-outline" onclick="editPublish('{{.Name}}')" data-i18n="proxy.btnEdit">Edit</button>
         <button type="button" class="btn btn-sm btn-outline" onclick="rotatePublish('{{.Name}}')" data-i18n="publish.rotate">Rotate</button>
         <button type="button" class="btn btn-sm btn-danger" onclick="deletePublish('{{.Name}}')" data-i18n="proxy.btnDelete">Delete</button>

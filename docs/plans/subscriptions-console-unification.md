@@ -47,3 +47,12 @@
 - `admin/proxy_fields_test.go`：h_tunnel URL/通用字段与 VLESS 协议字段、无密码泄漏。
 - `admin/publish_test.go`：订阅详情/节点 fields、发布预览 nodes、统一订阅页渲染与 `/publish` 重定向。
 - `admin/list_templates_test.go`：代理行协议字段列、发布区块行内展开按钮。
+
+## 7. 交互统一：整行选中展开 + 代理组行式布局（2026-12-29 追加）
+
+- 订阅源行、订阅发布行去掉单独的「详情」按钮：整行可点击（`expandable-row`），点击选中高亮并在本行下方展开详情，再点收起；启用开关、操作按钮、复制前缀按钮阻止冒泡，不误触发展开。
+- 代理组由网格卡片改为**一行一个组**（`.groups-list` / `.group-row`）：
+  - 行头包含展开箭头、组名/类型、成员统计、成员预览标签与操作按钮；
+  - 成员详情固定展开在**该组自己那一行内**（`.group-row-detail`），不再动态插入跨列面板；
+  - `expandedGroups` 在 htmx/SSE 局部刷新后由 `restoreExpandedGroups` 恢复展开与成员加载。
+- 订阅源/发布展开状态同样在刷新后恢复（`restoreExpandedSubs` / `restoreExpandedPublish`），三者统一在 `htmx:afterSwap` 中处理。

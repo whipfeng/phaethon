@@ -97,18 +97,13 @@ func NewHTunnelHTTPClient(proxy *config.Proxy) *http.Client {
 			MaxIdleConnsPerHost: 32,
 			IdleConnTimeout:     120 * time.Second,
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				nextType := "nil"
-				if proxy.Next != nil {
-					nextType = proxy.Next.Type
-				}
-				if proxy.Next != nil && proxy.Next.Type != config.ProxyDIRECT {
-					d := &HTunnelDialer{BaseDialer: BaseDialer{Proxy: proxy}}
-					server, port := d.ServerAddr()
-					util.LogModuleDebug("htunnel", "chaining via %s to %s:%d (URL addr=%s)", proxy.Name, nextType, server, port, addr)
-					return dialWithContext(ctx, NewDialer(proxy.Next), server, port)
-				}
-				util.LogModuleDebug("htunnel", "direct to URL addr=%s (server=%s:%d, next=%s)", proxy.Name, addr, proxy.Server, proxy.Port, nextType)
-				return DialRouteAwareContext(ctx, network, addr)
+				// Route the htunnel server dial through the same hop helper as
+				// every other proxy protocol so a subscription-scoped resolver
+				// (DoH/DoT/plain DNS) is honored on the direct path too.
+				d := &HTunnelDialer{BaseDialer: BaseDialer{Proxy: proxy}}
+				server, port := d.ServerAddr()
+				util.LogModuleDebug("htunnel", "dial server=%s:%d (URL addr=%s)", server, port, addr)
+				return dialProxyHop(ctx, proxy, server, port)
 			},
 		},
 	}

@@ -39,3 +39,13 @@
 
 - 该能力等价于 Clash 的 `proxy-server-nameserver`；但我们的基础仍是 `SubProxies` 池，未改变节点选择/健康模型。
 - 若订阅未提供 `dns:` 段，行为与旧版一致（系统解析）。
+
+## 2026-12-29 DoH 健壮性修复
+
+复查 DoH 实现时发现并修复以下问题（均由 2026-12-25 首版遗留，非后续 mesh/控制台改动引入）：
+
+- `queryDoH` 自定义 `DialContext` 会使 Go 自动禁用 HTTP/2（除非 `ForceAttemptHTTP2=true`），而 RFC 8484 要求 DoH 使用 HTTP/2；现已开启并共享单个 `http.Client`/`http.Transport`（原来每次查询新建 Transport 且不关闭，长期泄漏连接）。
+- `NewHTunnelHTTPClient` 直连路径原先直接 `DialRouteAwareContext(addr)`，绕过 `proxy.ServerResolver`；现统一走 `dialProxyHop`，订阅的 H_TUNNEL 节点也使用订阅级 DoH/DoT 解析。
+- 负缓存原先写入空 IP 但 `cacheGet` 直接判 miss，实际无效；现缓存错误并返回，避免失败时每次拨号都打 DoH。
+- 端点 scheme 支持补全：`udp://` 显式 UDP；新增 `tls://` DoT（RFC 7858，2 字节长度前缀，经 bootstrap 解析端点主机并校验 TLS）。
+- 测试补充：DoH Transport HTTP/2 设置、负缓存、DoT 本地 TLS 服务、`udp://` scheme、htunnel 直连走订阅 resolver。

@@ -2,7 +2,9 @@ package dialer
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -25,8 +27,16 @@ import (
 // with a blocked or sinkholed address; the provider's own resolver returns the
 // real addresses (this mirrors Clash's proxy-server-nameserver behavior).
 type ProxyResolver struct {
-	endpoints []string // DoH URLs (https://) or plain DNS servers (ip[:port])
-	bootstrap []string // plain DNS servers used to resolve DoH endpoint hosts
+	endpoints []string // DoH URLs (https://), DoT (tls://) or plain DNS servers (ip[:port])
+	bootstrap []string // plain DNS servers used to resolve DoH/DoT endpoint hosts
+
+	// dohClient is shared across lookups so HTTP/2 connections are pooled
+	// instead of leaking one Transport per query. DialContext resolves the
+	// endpoint host through bootstrap servers.
+	dohClient *http.Client
+	// tlsConfig overrides the DoT client TLS config (tests); nil verifies the
+	// endpoint certificate normally.
+	tlsConfig *tls.Config
 
 	mu    sync.Mutex
 	cache map[string]dnsCacheEntry
@@ -34,6 +44,7 @@ type ProxyResolver struct {
 
 type dnsCacheEntry struct {
 	ips     []string
+	err     error
 	expires time.Time
 }
 
@@ -53,11 +64,24 @@ func NewProxyResolver(endpoints, bootstrap []string) *ProxyResolver {
 	}
 	bootstrap = dedupeStrings(bootstrap)
 	util.LogModuleInfo("resolver", "proxy-server nameservers: %s", strings.Join(endpoints, ","))
-	return &ProxyResolver{
+	r := &ProxyResolver{
 		endpoints: endpoints,
 		bootstrap: bootstrap,
 		cache:     make(map[string]dnsCacheEntry),
 	}
+	r.dohClient = &http.Client{
+		Timeout: 8 * time.Second,
+		Transport: &http.Transport{
+			// Go disables HTTP/2 when a custom DialContext is set unless
+			// ForceAttemptHTTP2 is on; RFC 8484 requires HTTP/2 for DoH.
+			ForceAttemptHTTP2:   true,
+			DialContext:         r.dialDoHHost,
+			TLSHandshakeTimeout: 5 * time.Second,
+			IdleConnTimeout:     60 * time.Second,
+			MaxIdleConnsPerHost: 2,
+		},
+	}
+	return r
 }
 
 func dedupeStrings(in []string) []string {
@@ -100,7 +124,10 @@ func (r *ProxyResolver) LookupHost(ctx context.Context, host string) ([]string, 
 		return nil, fmt.Errorf("nil resolver")
 	}
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	if ips, ok := r.cacheGet(host); ok {
+	if ips, err, ok := r.cacheGet(host); ok {
+		if err != nil {
+			return nil, err
+		}
 		return ips, nil
 	}
 	if ctx == nil {
@@ -122,21 +149,18 @@ func (r *ProxyResolver) LookupHost(ctx context.Context, host string) ([]string, 
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no nameservers configured")
 	}
-	r.cachePut(host, nil, dnsNegTTL)
+	r.cachePutErr(host, lastErr, dnsNegTTL)
 	return nil, lastErr
 }
 
-func (r *ProxyResolver) cacheGet(host string) ([]string, bool) {
+func (r *ProxyResolver) cacheGet(host string) ([]string, error, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e, ok := r.cache[host]
 	if !ok || time.Now().After(e.expires) {
-		return nil, false
+		return nil, nil, false
 	}
-	if len(e.ips) == 0 {
-		return nil, false
-	}
-	return append([]string{}, e.ips...), true
+	return append([]string{}, e.ips...), e.err, true
 }
 
 func (r *ProxyResolver) cachePut(host string, ips []string, ttl time.Duration) {
@@ -151,11 +175,28 @@ func (r *ProxyResolver) cachePut(host string, ips []string, ttl time.Duration) {
 	r.mu.Unlock()
 }
 
-func (r *ProxyResolver) queryEndpoint(ctx context.Context, ep, host string) ([]string, time.Duration, error) {
-	if strings.HasPrefix(ep, "http://") || strings.HasPrefix(ep, "https://") {
-		return r.queryDoH(ctx, ep, host)
+// cachePutErr stores a short negative entry so a failing resolver is not hit
+// on every dial attempt (negative DNS caching).
+func (r *ProxyResolver) cachePutErr(host string, err error, ttl time.Duration) {
+	if ttl <= 0 {
+		ttl = dnsNegTTL
 	}
-	return r.queryUDP(ctx, ep, host)
+	r.mu.Lock()
+	r.cache[host] = dnsCacheEntry{err: err, expires: time.Now().Add(ttl)}
+	r.mu.Unlock()
+}
+
+func (r *ProxyResolver) queryEndpoint(ctx context.Context, ep, host string) ([]string, time.Duration, error) {
+	switch {
+	case strings.HasPrefix(ep, "https://") || strings.HasPrefix(ep, "http://"):
+		return r.queryDoH(ctx, ep, host)
+	case strings.HasPrefix(ep, "tls://"):
+		return r.queryDoT(ctx, ep, host)
+	case strings.HasPrefix(ep, "udp://"):
+		return r.queryUDP(ctx, strings.TrimPrefix(ep, "udp://"), host)
+	default:
+		return r.queryUDP(ctx, ep, host)
+	}
 }
 
 func buildAQuery(host string, id uint16) ([]byte, error) {
@@ -228,16 +269,12 @@ func (r *ProxyResolver) queryDoH(ctx context.Context, endpoint, host string) ([]
 	q.Set("dns", base64.RawURLEncoding.EncodeToString(raw))
 	u.RawQuery = q.Encode()
 
-	client := &http.Client{
-		Timeout:   8 * time.Second,
-		Transport: &http.Transport{DialContext: r.dialDoHHost(ctx)},
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, 0, err
 	}
 	req.Header.Set("Accept", "application/dns-message")
-	resp, err := client.Do(req)
+	resp, err := r.dohClient.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -288,37 +325,105 @@ func (r *ProxyResolver) queryUDP(ctx context.Context, server, host string) ([]st
 	return parseDNSResponse(resp)
 }
 
-// dialDoHHost dials the DoH endpoint. Endpoint hostnames are resolved through
+// dialDoHHost dials a DoH endpoint. Endpoint hostnames are resolved through
 // the bootstrap servers (plain DNS) to avoid depending on the very resolver we
 // are trying to reach.
-func (r *ProxyResolver) dialDoHHost(parent context.Context) func(context.Context, string, string) (net.Conn, error) {
-	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, err
-		}
-		if net.ParseIP(host) != nil {
-			return DialRouteAwareContext(ctx, network, address)
-		}
-		ips, err := r.bootstrapLookup(ctx, host)
-		if err != nil {
-			return nil, fmt.Errorf("bootstrap %s: %w", host, err)
-		}
-		var firstErr error
-		for _, ip := range ips {
-			conn, err := DialRouteAwareContext(ctx, network, net.JoinHostPort(ip, port))
-			if err == nil {
-				return conn, nil
-			}
-			if firstErr == nil {
-				firstErr = err
-			}
+func (r *ProxyResolver) dialDoHHost(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	return r.dialEndpoint(ctx, network, host, port)
+}
+
+// dialEndpoint connects to host:port, resolving host through the bootstrap
+// servers when it is not an IP literal.
+func (r *ProxyResolver) dialEndpoint(ctx context.Context, network, host, port string) (net.Conn, error) {
+	if net.ParseIP(host) != nil {
+		return DialRouteAwareContext(ctx, network, net.JoinHostPort(host, port))
+	}
+	ips, err := r.bootstrapLookup(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("bootstrap %s: %w", host, err)
+	}
+	var firstErr error
+	for _, ip := range ips {
+		conn, derr := DialRouteAwareContext(ctx, network, net.JoinHostPort(ip, port))
+		if derr == nil {
+			return conn, nil
 		}
 		if firstErr == nil {
-			firstErr = fmt.Errorf("no address for %s", host)
+			firstErr = derr
 		}
-		return nil, firstErr
 	}
+	if firstErr == nil {
+		firstErr = fmt.Errorf("no address for %s", host)
+	}
+	return nil, firstErr
+}
+
+// queryDoT resolves host over DNS-over-TLS (RFC 7858): DNS message framed by
+// a 2-byte big-endian length prefix inside a TLS connection to port 853.
+func (r *ProxyResolver) queryDoT(ctx context.Context, endpoint, host string) ([]string, time.Duration, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, 0, fmt.Errorf("bad dot url %q: %w", endpoint, err)
+	}
+	hostPort := u.Host
+	if hostPort == "" {
+		return nil, 0, fmt.Errorf("bad dot url %q: missing host", endpoint)
+	}
+	h, p, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		h = strings.Trim(hostPort, "[]")
+		p = "853"
+	}
+	raw, err := buildAQuery(host, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	base, err := r.dialEndpoint(ctx, "tcp", h, p)
+	if err != nil {
+		return nil, 0, err
+	}
+	cfg := r.tlsConfig
+	if cfg == nil {
+		cfg = &tls.Config{ServerName: h, MinVersion: tls.VersionTLS12}
+	} else if cfg.ServerName == "" {
+		c := cfg.Clone()
+		c.ServerName = h
+		cfg = c
+	}
+	tlsConn := tls.Client(base, cfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		base.Close()
+		return nil, 0, fmt.Errorf("dot handshake %s: %w", h, err)
+	}
+	defer tlsConn.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = tlsConn.SetDeadline(deadline)
+	msg := make([]byte, 2+len(raw))
+	binary.BigEndian.PutUint16(msg[:2], uint16(len(raw)))
+	copy(msg[2:], raw)
+	if _, err := tlsConn.Write(msg); err != nil {
+		return nil, 0, err
+	}
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(tlsConn, lenBuf[:]); err != nil {
+		return nil, 0, err
+	}
+	n := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if n <= 0 || n > 64*1024 {
+		return nil, 0, fmt.Errorf("dot %s: bad response length %d", h, n)
+	}
+	resp := make([]byte, n)
+	if _, err := io.ReadFull(tlsConn, resp); err != nil {
+		return nil, 0, err
+	}
+	return parseDNSResponse(resp)
 }
 
 func (r *ProxyResolver) bootstrapLookup(ctx context.Context, host string) ([]string, error) {

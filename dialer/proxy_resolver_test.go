@@ -2,8 +2,11 @@ package dialer
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -246,5 +249,183 @@ func TestParseDNSResponseCollectsA(t *testing.T) {
 	}
 	if ttl != 300*time.Second {
 		t.Fatalf("unexpected ttl: %v", ttl)
+	}
+}
+
+// TestProxyResolverDoHClientSettings: the shared DoH transport must keep
+// HTTP/2 enabled (RFC 8484) despite the custom DialContext.
+func TestProxyResolverDoHClientSettings(t *testing.T) {
+	r := NewProxyResolver([]string{"https://doh.example/dns-query"}, nil)
+	if r.dohClient == nil {
+		t.Fatal("dohClient not initialized")
+	}
+	tr, ok := r.dohClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("unexpected transport %T", r.dohClient.Transport)
+	}
+	if !tr.ForceAttemptHTTP2 {
+		t.Fatal("DoH transport must enable ForceAttemptHTTP2")
+	}
+}
+
+// TestProxyResolverNegativeCache: a failing lookup is cached briefly so every
+// dial attempt does not re-hit the DoH endpoint.
+func TestProxyResolverNegativeCache(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+	r := NewProxyResolver([]string{srv.URL + "/dns-query"}, nil)
+	if _, err := r.LookupHost(context.Background(), "neg.example.test"); err == nil {
+		t.Fatal("expected lookup error")
+	}
+	if _, err := r.LookupHost(context.Background(), "neg.example.test"); err == nil {
+		t.Fatal("expected cached negative error")
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("negative cache ineffective: %d DoH hits, want 1", got)
+	}
+}
+
+// TestProxyResolverLookupViaDoT: tls:// endpoints speak RFC 7858 DNS-over-TLS
+// with 2-byte length framing and resolve endpoint hosts via bootstrap.
+func TestProxyResolverLookupViaDoT(t *testing.T) {
+	certSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	cert := certSrv.TLS.Certificates[0]
+	certSrv.Close()
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatalf("tls listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				var lb [2]byte
+				if _, rerr := io.ReadFull(c, lb[:]); rerr != nil {
+					return
+				}
+				n := int(binary.BigEndian.Uint16(lb[:]))
+				query := make([]byte, n)
+				if _, rerr := io.ReadFull(c, query); rerr != nil {
+					return
+				}
+				answer, aerr := dnsAnswer(query, "198.51.100.77")
+				if aerr != nil {
+					return
+				}
+				out := make([]byte, 2+len(answer))
+				binary.BigEndian.PutUint16(out[:2], uint16(len(answer)))
+				copy(out[2:], answer)
+				_, _ = c.Write(out)
+			}(conn)
+		}
+	}()
+
+	r := NewProxyResolver([]string{"tls://" + ln.Addr().String()}, nil)
+	r.tlsConfig = &tls.Config{InsecureSkipVerify: true}
+	ips, err := r.LookupHost(context.Background(), "dot.example.test")
+	if err != nil {
+		t.Fatalf("DoT lookup: %v", err)
+	}
+	if len(ips) != 1 || ips[0] != "198.51.100.77" {
+		t.Fatalf("unexpected DoT ips: %v", ips)
+	}
+}
+
+// TestProxyResolverUDPURLScheme: udp://host:port endpoints are accepted.
+func TestProxyResolverUDPURLScheme(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, addr, rerr := pc.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			answer, aerr := dnsAnswer(buf[:n], "198.51.100.88")
+			if aerr != nil {
+				return
+			}
+			_, _ = pc.WriteTo(answer, addr)
+		}
+	}()
+	r := NewProxyResolver([]string{"udp://" + pc.LocalAddr().String()}, nil)
+	ips, err := r.LookupHost(context.Background(), "udpurl.example.test")
+	if err != nil {
+		t.Fatalf("udp:// lookup: %v", err)
+	}
+	if len(ips) != 1 || ips[0] != "198.51.100.88" {
+		t.Fatalf("unexpected ips: %v", ips)
+	}
+}
+
+// TestHTunnelHTTPClientUsesScopedResolver: the direct h_tunnel HTTP client must
+// resolve its server through the subscription resolver (not OS DNS).
+func TestHTunnelHTTPClientUsesScopedResolver(t *testing.T) {
+	doh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, derr := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+		if derr != nil {
+			http.Error(w, "bad dns", http.StatusBadRequest)
+			return
+		}
+		answer, aerr := dnsAnswer(raw, "127.0.0.1")
+		if aerr != nil {
+			http.Error(w, aerr.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(answer)
+	}))
+	defer doh.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 1024)
+				_, _ = c.Read(buf)
+				_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"))
+			}(conn)
+		}
+	}()
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	proxy := &config.Proxy{
+		Name:           "HT1",
+		Type:           config.ProxyH_TUNNEL,
+		Server:         "ht-only-in-doh.example.test",
+		Port:           port,
+		ServerResolver: NewProxyResolver([]string{doh.URL + "/dns-query"}, nil),
+	}
+	client := NewHTunnelHTTPClient(proxy)
+	resp, err := client.Get("http://" + proxy.Server + ":" + strconv.Itoa(port) + "/")
+	if err != nil {
+		t.Fatalf("htunnel client get: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
 	}
 }

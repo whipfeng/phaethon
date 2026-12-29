@@ -400,6 +400,11 @@ func (r *publishTokenRequest) normalize() (string, []config.PublishEntry, error)
 		e.Name = strings.TrimSpace(e.Name)
 		e.SourceRef = strings.TrimSpace(e.SourceRef)
 		e.NodeRef = strings.TrimSpace(e.NodeRef)
+		e.Type = strings.TrimSpace(e.Type)
+		e.URL = strings.TrimSpace(e.URL)
+		e.Server = strings.TrimSpace(e.Server)
+		e.Sni = strings.TrimSpace(e.Sni)
+		e.Username = strings.TrimSpace(e.Username)
 		switch e.SourceKind {
 		case config.PublishSourceMapping:
 			if e.SourceRef == "" {
@@ -408,6 +413,16 @@ func (r *publishTokenRequest) normalize() (string, []config.PublishEntry, error)
 		case config.PublishSourceSubscription:
 			if e.SourceRef == "" || e.NodeRef == "" {
 				return "", nil, errBadRequest("subscription entry needs source_ref and node_ref")
+			}
+		case config.PublishSourceProxy:
+			if e.Name == "" {
+				return "", nil, errBadRequest("proxy entry needs name")
+			}
+			if e.Type == "" {
+				return "", nil, errBadRequest("proxy entry needs type")
+			}
+			if e.URL == "" && (e.Server == "" || e.Port <= 0) {
+				return "", nil, errBadRequest("proxy entry needs server/port or url")
 			}
 		default:
 			return "", nil, errBadRequest("invalid source_kind: " + e.SourceKind)

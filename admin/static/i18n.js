@@ -235,6 +235,8 @@
             'mesh.disableRoute': '禁用',
             'mesh.routeEnabledToast': '路由已启用',
             'mesh.routeDisabledToast': '路由已禁用（保留配置，不再通告）',
+            'mesh.staticRouteEnabledToast': '静态路由已启用',
+            'mesh.staticRouteDisabledToast': '静态路由已禁用（保留配置，不再生效）',
             'mesh.ownAdvertise': '本节点通告（别人 → 我）',
             'mesh.ownAdvertiseHelp': '本节点对外声明的域名后缀与前缀，其他节点会把匹配流量送到本节点。这里只影响本节点自己的通告，不影响静态路由。',
             'mesh.ownDomainRoutes': '本节点域名通告',
@@ -630,6 +632,9 @@
             'publish.addSelected': '添加所选',
             'publish.editNode': '编辑发布节点',
             'publish.dead': '不可用',
+            'publish.sni': 'SNI',
+            'publish.addDirect': '添加自定义代理',
+            'publish.auth': '认证',
 
             // ===== Rules =====
             'rule.title': '规则',
@@ -1261,6 +1266,8 @@
             'mesh.disableRoute': 'Disable',
             'mesh.routeEnabledToast': 'Route enabled',
             'mesh.routeDisabledToast': 'Route disabled (config kept, no longer advertised)',
+            'mesh.staticRouteEnabledToast': 'Static route enabled',
+            'mesh.staticRouteDisabledToast': 'Static route disabled (config kept, no longer applied)',
             'mesh.ownAdvertise': 'This Node Advertises (others → me)',
             'mesh.ownAdvertiseHelp': 'Domain suffixes and prefixes this node declares; other nodes send matching traffic here. Only affects this node\'s own advertisements, never static routes.',
             'mesh.ownDomainRoutes': 'Domain Advertisements',
@@ -1656,6 +1663,9 @@
             'publish.addSelected': 'Add Selected',
             'publish.editNode': 'Edit Published Node',
             'publish.dead': 'dead',
+            'publish.sni': 'SNI',
+            'publish.addDirect': 'Add Custom Proxy',
+            'publish.auth': 'Auth',
 
             // ===== Rules =====
             'rule.title': 'Rules',

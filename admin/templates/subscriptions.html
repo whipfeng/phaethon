@@ -104,6 +104,7 @@
                     <div id="publish-source-list" class="publish-source-list"></div>
                     <div class="publish-picker-actions">
                         <button type="button" class="btn btn-outline btn-sm" onclick="addPublishEntry()" data-i18n="publish.addSelected">Add Selected</button>
+                        <button type="button" class="btn btn-outline btn-sm" onclick="addDirectPublishEntry()" data-i18n="publish.addDirect">Add Custom Proxy</button>
                     </div>
                 </div>
                 <div class="table-responsive">
@@ -149,6 +150,26 @@
                     <div class="form-group" style="flex: 1;">
                         <label data-i18n="publish.source">Source</label>
                         <input type="text" id="publish-entry-source" readonly>
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group" style="flex: 1;">
+                        <label data-i18n="proxy.type">Type</label>
+                        <input type="text" id="publish-entry-type" placeholder="trojan / h_tunnel">
+                    </div>
+                    <div class="form-group" style="flex: 1;">
+                        <label data-i18n="publish.sni">SNI</label>
+                        <input type="text" id="publish-entry-sni" placeholder="auto">
+                    </div>
+                </div>
+                <div class="form-row" id="publish-entry-auth-row">
+                    <div class="form-group" style="flex: 1;">
+                        <label data-i18n="proxy.username">Username</label>
+                        <input type="text" id="publish-entry-username" placeholder="user">
+                    </div>
+                    <div class="form-group" style="flex: 1;">
+                        <label data-i18n="proxy.password">Password</label>
+                        <input type="text" id="publish-entry-password" placeholder="password">
                     </div>
                 </div>
                 <div class="form-group">
@@ -252,6 +273,7 @@ function publishSourceLabel(e) {
         const m = (src.mappings || []).find(x => x.name === e.source_ref);
         return m ? `[mapping] ${m.name} (${m.type}:${m.port})` : `[mapping] ${e.source_ref}`;
     }
+    if (e.source_kind === 'proxy') return `[proxy] ${e.type || ''}`;
     return `[sub] ${e.source_ref} / ${e.node_ref}`;
 }
 
@@ -633,9 +655,17 @@ function renderPublishEntries() {
 function editPublishEntry(index) {
     const e = publishState.entries[index];
     if (!e) return;
+    const isProxy = e.source_kind === 'proxy';
     publishState.editingEntryIndex = index;
     document.getElementById('publish-entry-name').value = e.name || '';
     document.getElementById('publish-entry-source').value = publishSourceLabel(e);
+    const typeInput = document.getElementById('publish-entry-type');
+    typeInput.value = e.type || '';
+    typeInput.disabled = !isProxy;
+    document.getElementById('publish-entry-sni').value = e.sni || '';
+    document.getElementById('publish-entry-username').value = e.username || '';
+    document.getElementById('publish-entry-password').value = e.password || '';
+    document.getElementById('publish-entry-auth-row').style.display = isProxy ? '' : 'none';
     document.getElementById('publish-entry-p2p').checked = !!e.p2p;
     document.getElementById('publish-entry-p2p-udp').checked = !!e['p2p-udp'];
     document.getElementById('publish-entry-v2').checked = !!e.v2;
@@ -660,6 +690,12 @@ function savePublishEntry(event) {
         return;
     }
     e.name = document.getElementById('publish-entry-name').value.trim();
+    e.sni = document.getElementById('publish-entry-sni').value.trim();
+    if (e.source_kind === 'proxy') {
+        e.type = document.getElementById('publish-entry-type').value.trim();
+        e.username = document.getElementById('publish-entry-username').value.trim();
+        e.password = document.getElementById('publish-entry-password').value;
+    }
     e.p2p = document.getElementById('publish-entry-p2p').checked;
     e['p2p-udp'] = document.getElementById('publish-entry-p2p-udp').checked;
     e.v2 = document.getElementById('publish-entry-v2').checked;
@@ -802,12 +838,26 @@ function removePublishEntry(index) {
     renderPublishEntries();
 }
 
+function addDirectPublishEntry() {
+    publishState.entries.push({
+        name: '', source_kind: 'proxy', source_ref: '', node_ref: '',
+        type: 'trojan', server: '', port: 0, url: '', username: '', password: '', sni: '',
+        p2p: true, 'p2p-udp': false, v2: false, udp: true, 'skip-cert-verify': true,
+    });
+    renderPublishEntries();
+    editPublishEntry(publishState.entries.length - 1);
+}
+
 function collectPublishEntries() {
     return publishState.entries.map(e => ({
         name: e.name || '',
         source_kind: e.source_kind,
         source_ref: e.source_ref,
         node_ref: e.node_ref || '',
+        type: e.type || '',
+        url: e.url || '',
+        username: e.username || '',
+        password: e.password || '',
         p2p: !!e.p2p,
         'p2p-udp': !!e['p2p-udp'],
         v2: !!e.v2,
@@ -815,6 +865,7 @@ function collectPublishEntries() {
         'skip-cert-verify': !!e['skip-cert-verify'],
         server: e.server || '',
         port: e.port || 0,
+        sni: e.sni || '',
     }));
 }
 

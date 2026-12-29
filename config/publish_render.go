@@ -2,7 +2,10 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -73,6 +76,17 @@ func (o publishProxy) MarshalYAML() (interface{}, error) {
 	if node.Kind != yaml.MappingNode {
 		return &node, nil
 	}
+	// h_tunnel publishes a full URL; drop the empty server/port placeholders.
+	kept := node.Content[:0]
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		k := node.Content[i].Value
+		v := node.Content[i+1]
+		if (k == "server" && v.Value == "") || (k == "port" && v.Value == "0") {
+			continue
+		}
+		kept = append(kept, node.Content[i], v)
+	}
+	node.Content = kept
 	setBool := func(key string, val bool) {
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			if node.Content[i].Value == key {
@@ -127,7 +141,7 @@ func renderEntry(e PublishEntry, src PublishSources) *Proxy {
 		if name == "" {
 			name = m.Name
 		}
-		return &Proxy{
+		p := &Proxy{
 			Name:           name,
 			Type:           m.Type,
 			Server:         server,
@@ -137,6 +151,11 @@ func renderEntry(e PublishEntry, src PublishSources) *Proxy {
 			Sni:            m.Sni,
 			SkipCertVerify: e.SkipCertVerify,
 		}
+		if e.Sni != "" {
+			p.Sni = e.Sni
+		}
+		normalizePublishedHTunnel(p)
+		return p
 
 	case PublishSourceSubscription:
 		pool := src.NodesBySubscription[e.SourceRef]
@@ -145,20 +164,63 @@ func renderEntry(e PublishEntry, src PublishSources) *Proxy {
 			return nil
 		}
 		clone := *node
-		if e.Server != "" {
-			clone.Server = e.Server
-		}
-		if e.Port != 0 {
-			clone.Port = e.Port
+		if e.Server != "" || e.Port != 0 {
+			if strings.EqualFold(clone.Type, ProxyH_TUNNEL) {
+				host, port := hTunnelHostPort(&clone)
+				if e.Server != "" {
+					host = e.Server
+				}
+				if e.Port != 0 {
+					port = e.Port
+				}
+				clone.Server, clone.Port, clone.URL = host, port, ""
+			} else {
+				if e.Server != "" {
+					clone.Server = e.Server
+				}
+				if e.Port != 0 {
+					clone.Port = e.Port
+				}
+			}
 		}
 		if e.Name != "" {
 			clone.Name = e.Name
+		}
+		if e.Sni != "" {
+			clone.Sni = e.Sni
 		}
 		// Keep the source node's value unless the entry explicitly opts in.
 		if e.SkipCertVerify {
 			clone.SkipCertVerify = true
 		}
+		normalizePublishedHTunnel(&clone)
 		return &clone
+
+	case PublishSourceProxy:
+		typ := strings.TrimSpace(e.Type)
+		if typ == "" {
+			return nil
+		}
+		p := &Proxy{
+			Name:           e.Name,
+			Type:           typ,
+			Server:         e.Server,
+			Port:           e.Port,
+			URL:            e.URL,
+			Username:       e.Username,
+			Password:       e.Password,
+			Sni:            e.Sni,
+			SkipCertVerify: e.SkipCertVerify,
+		}
+		if strings.EqualFold(typ, ProxyH_TUNNEL) {
+			if p.URL == "" && (p.Server == "" || p.Port <= 0) {
+				return nil
+			}
+		} else if p.Server == "" || p.Port <= 0 {
+			return nil
+		}
+		normalizePublishedHTunnel(p)
+		return p
 	}
 	return nil
 }
@@ -170,6 +232,52 @@ func findMapping(mappings []*Mapping, name string) *Mapping {
 		}
 	}
 	return nil
+}
+
+// normalizePublishedHTunnel renders h_tunnel proxies the way the dialer and
+// existing configs expect: a full HTTP endpoint URL, not server/port fields.
+func normalizePublishedHTunnel(p *Proxy) {
+	if p == nil || !strings.EqualFold(p.Type, ProxyH_TUNNEL) {
+		return
+	}
+	if p.URL == "" && p.Server != "" && p.Port > 0 {
+		p.URL = hTunnelURL(p.Server, p.Port)
+	}
+	if p.URL != "" {
+		p.Server = ""
+		p.Port = 0
+	}
+}
+
+func hTunnelURL(host string, port int) string {
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(port)) + "/ui/resdata/"
+}
+
+// hTunnelHostPort extracts the dial target from an existing h_tunnel proxy so
+// console server/port overrides can rebuild its URL.
+func hTunnelHostPort(p *Proxy) (string, int) {
+	if p == nil {
+		return "", 0
+	}
+	if p.Server != "" && p.Port > 0 {
+		return p.Server, p.Port
+	}
+	if p.URL != "" {
+		if u, err := url.Parse(p.URL); err == nil && u.Hostname() != "" {
+			port := p.Port
+			if ps := u.Port(); ps != "" {
+				if n, err := strconv.Atoi(ps); err == nil {
+					port = n
+				}
+			} else if u.Scheme == "https" {
+				port = 443
+			} else {
+				port = 80
+			}
+			return u.Hostname(), port
+		}
+	}
+	return p.Server, p.Port
 }
 
 func uniqueNodeName(base, sourceRef string, used map[string]bool) string {

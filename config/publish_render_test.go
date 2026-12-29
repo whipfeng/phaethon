@@ -185,3 +185,136 @@ func TestRenderPublishYAMLMappingPortOverride(t *testing.T) {
 		t.Fatalf("name should fall back to mapping name: %+v", p)
 	}
 }
+
+func TestRenderPublishYAMLHTunnelMappingUsesURL(t *testing.T) {
+	src := PublishSources{
+		NodeID: "jf",
+		Mappings: []*Mapping{{
+			Name: "htunnel-32457", Type: "h_tunnel", Port: 32457, Password: "pw",
+		}},
+	}
+	tok := &PublishToken{Entries: []PublishEntry{{
+		Name: "jf", SourceKind: PublishSourceMapping, SourceRef: "htunnel-32457",
+		P2P: true, V2: true, UDP: true,
+	}}}
+	data, err := RenderPublishYAML(tok, src)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	p := parsePublishYAML(t, data)[0]
+	if p["url"] != "http://jf.phn:32457/ui/resdata/" {
+		t.Fatalf("h_tunnel url = %v, want http://jf.phn:32457/ui/resdata/\n%s", p["url"], data)
+	}
+	if _, ok := p["server"]; ok {
+		t.Fatalf("h_tunnel must not publish server field\n%s", data)
+	}
+	if _, ok := p["port"]; ok {
+		t.Fatalf("h_tunnel must not publish port field\n%s", data)
+	}
+	if p["type"] != "h_tunnel" || p["password"] != "pw" {
+		t.Fatalf("h_tunnel fields lost: %+v", p)
+	}
+}
+
+func TestRenderPublishYAMLHTunnelSubscriptionNormalizesURL(t *testing.T) {
+	src := PublishSources{
+		NodesBySubscription: map[string]map[string]*Proxy{
+			"sub": {"jf": {Name: "jf", Type: "h_tunnel", Server: "203.0.113.20", Port: 32457, Password: "pw"}},
+		},
+	}
+	tok := &PublishToken{Entries: []PublishEntry{{
+		Name: "jf", SourceKind: PublishSourceSubscription, SourceRef: "sub", NodeRef: "jf",
+	}}}
+	data, err := RenderPublishYAML(tok, src)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	p := parsePublishYAML(t, data)[0]
+	if p["url"] != "http://203.0.113.20:32457/ui/resdata/" {
+		t.Fatalf("h_tunnel url = %v, want normalized URL\n%s", p["url"], data)
+	}
+	if _, ok := p["server"]; ok {
+		t.Fatalf("h_tunnel must not publish server field\n%s", data)
+	}
+}
+
+func TestRenderPublishYAMLHTunnelOverrideRebuildsURL(t *testing.T) {
+	src := PublishSources{
+		NodesBySubscription: map[string]map[string]*Proxy{
+			"sub": {"jf": {Name: "jf", Type: "h_tunnel", URL: "http://jf.phn:32457/ui/resdata/", Password: "pw"}},
+		},
+	}
+	tok := &PublishToken{Entries: []PublishEntry{{
+		Name: "jf", SourceKind: PublishSourceSubscription, SourceRef: "sub", NodeRef: "jf",
+		Server: "203.0.113.30", Port: 18080,
+	}}}
+	data, err := RenderPublishYAML(tok, src)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	p := parsePublishYAML(t, data)[0]
+	if p["url"] != "http://203.0.113.30:18080/ui/resdata/" {
+		t.Fatalf("override url = %v, want rebuilt URL\n%s", p["url"], data)
+	}
+}
+
+func TestRenderPublishYAMLEntrySniOverride(t *testing.T) {
+	src := PublishSources{
+		NodeID:   "vm",
+		Mappings: []*Mapping{{Name: "VM_MB_TJ", Type: "trojan", Port: 39981, Password: "pw"}},
+	}
+	tok := &PublishToken{Entries: []PublishEntry{{
+		Name: "vm", SourceKind: PublishSourceMapping, SourceRef: "VM_MB_TJ",
+		Server: "203.0.113.10", Port: 39981, Sni: "sni.example.com", SkipCertVerify: true,
+	}}}
+	data, err := RenderPublishYAML(tok, src)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	p := parsePublishYAML(t, data)[0]
+	if p["sni"] != "sni.example.com" || p["server"] != "203.0.113.10" || p["port"] != 39981 {
+		t.Fatalf("entry sni/server override lost: %+v\n%s", p, data)
+	}
+}
+
+func TestRenderPublishYAMLDirectProxyEntries(t *testing.T) {
+	tok := &PublishToken{Entries: []PublishEntry{
+		{
+			Name: "vm", SourceKind: PublishSourceProxy, Type: "trojan",
+			Server: "203.0.113.10", Port: 39981, Password: "pw1", Sni: "sni.example.com",
+			SkipCertVerify: true, P2P: true, P2PUDP: true, UDP: true,
+		},
+		{
+			Name: "jf", SourceKind: PublishSourceProxy, Type: "h_tunnel",
+			Server: "203.0.113.30", Port: 18080, Password: "pw2", P2P: true, UDP: true,
+		},
+		{
+			Name: "ylaio", SourceKind: PublishSourceProxy, Type: "trojan",
+			Server: "203.0.113.40", Port: 20501, Password: "pw3", Sni: "sni.example.com",
+			SkipCertVerify: true, P2P: true, UDP: true,
+		},
+	}}
+	data, err := RenderPublishYAML(tok, PublishSources{})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	proxies := parsePublishYAML(t, data)
+	if len(proxies) != 3 {
+		t.Fatalf("proxies = %d, want 3\n%s", len(proxies), data)
+	}
+	if proxies[0]["name"] != "vm" || proxies[0]["server"] != "203.0.113.10" || proxies[0]["port"] != 39981 ||
+		proxies[0]["sni"] != "sni.example.com" || proxies[0]["skip-cert-verify"] != true ||
+		proxies[0]["p2p"] != true || proxies[0]["p2p-udp"] != true || proxies[0]["v2"] != false {
+		t.Fatalf("vm direct proxy wrong: %+v", proxies[0])
+	}
+	if proxies[1]["type"] != "h_tunnel" || proxies[1]["url"] != "http://203.0.113.30:18080/ui/resdata/" {
+		t.Fatalf("jf direct h_tunnel wrong: %+v\n%s", proxies[1], data)
+	}
+	if _, ok := proxies[1]["server"]; ok {
+		t.Fatalf("jf h_tunnel must not publish server field\n%s", data)
+	}
+	if proxies[2]["name"] != "ylaio" || proxies[2]["server"] != "203.0.113.40" || proxies[2]["port"] != 20501 ||
+		proxies[2]["sni"] != "sni.example.com" || proxies[2]["skip-cert-verify"] != true {
+		t.Fatalf("ylaio direct proxy wrong: %+v", proxies[2])
+	}
+}

@@ -168,7 +168,7 @@
                         <input type="text" id="publish-entry-username" placeholder="user">
                     </div>
                     <div class="form-group" style="flex: 1;">
-                        <label data-i18n="proxy.password">Password</label>
+                        <label data-i18n="proxy.passwordLabel">Password</label>
                         <input type="text" id="publish-entry-password" placeholder="password">
                     </div>
                 </div>
@@ -261,7 +261,7 @@ function protoFieldChips(fields) {
     return '<div class="proto-fields">' + fields.map(f => {
         const key = `<span class="proto-key">${escapeHtml(f.key)}</span>`;
         if (f.sensitive) {
-            return `<span class="proto-field proto-field-secret">${key}<span class="proto-val"><span class="proto-secret-text">••••••</span><span class="proto-secret-actual" style="display:none">${escapeHtml(f.value)}</span><button type="button" class="btn-icon proto-eye" onclick="toggleProtoSecret(this)" title="Show/Hide">👁️</button></span></span>`;
+            return `<span class="proto-field proto-field-secret">${key}<span class="proto-val"><span class="proto-secret-text">••••••</span><span class="proto-secret-actual" style="display:none">${escapeHtml(f.value)}</span><button type="button" class="btn-icon proto-eye" onclick="toggleProtoSecret(this)" title="Show/Hide" data-i18n-title="common.showHide">👁️</button></span></span>`;
         }
         return `<span class="proto-field">${key}<span class="proto-val">${escapeHtml(f.value)}</span></span>`;
     }).join('') + '</div>';
@@ -325,7 +325,7 @@ function subDnsSummary(dns) {
 }
 
 function subHealthBadge(node) {
-    if (node.alive) return '<span class="status-dot status-active"></span> alive';
+    if (node.alive) return '<span class="status-dot status-active"></span> ' + escapeHtml(pubT('sub.alive', 'alive'));
     const checked = node.lastCheck && new Date(node.lastCheck).getFullYear() >= 2000;
     if (!checked) return '<span class="text-muted">-</span>';
     return `<span class="status-dot status-inactive"></span> ${escapeHtml(pubT('publish.dead', 'dead'))}`;
@@ -1010,7 +1010,7 @@ onPageBusinessVersion('publish-tokens', () => refreshPublishSection(), 'publish-
     <td data-label="Actions" onclick="event.stopPropagation()">
         <button onclick="refreshSub('{{.Name}}', this)" class="btn btn-sm btn-outline" data-i18n="sub.refresh">🔄</button>
         <button onclick="editSub('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="sub.btnEdit">Edit</button>
-        <button onclick="copySub('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
+        <button onclick="copySub('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy" data-i18n-title="common.copy">📋</button>
         <button onclick="deleteSub('{{.Name}}')" class="btn btn-sm btn-danger" data-i18n="sub.btnDelete">Delete</button>
     </td>
 </tr>

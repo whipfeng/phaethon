@@ -122,17 +122,17 @@
             <!-- Auth fields -->
             <div id="row-password" class="form-row">
                 <div class="form-group">
-                    <label id="lbl-password" data-i18n="proxy.password">Password / UUID</label>
+                    <label id="lbl-password" data-i18n="proxy.passwordLabel">Password</label>
                     <div class="input-with-toggle">
                         <input type="password" id="f-password" placeholder="••••••••">
-                        <button type="button" class="toggle-visibility-btn" onclick="toggleFieldVisibility('f-password', this)" title="Show/Hide">
+                        <button type="button" class="toggle-visibility-btn" onclick="toggleFieldVisibility('f-password', this)" title="Show/Hide" data-i18n-title="common.showHide">
                             <span class="eye-icon">👁</span>
                         </button>
                     </div>
                 </div>
                 <div class="form-group" id="col-username">
                     <label data-i18n="proxy.username">Username</label>
-                    <input type="text" id="f-username" placeholder="(optional)">
+                    <input type="text" id="f-username" placeholder="(optional)" data-i18n-placeholder="common.optionalPlaceholder">
                 </div>
             </div>
             <!-- H_TUNNEL URL -->
@@ -165,8 +165,8 @@
                 <div class="form-group">
                     <label data-i18n="proxy.privateKeyPassphrase">Key Passphrase</label>
                     <div class="input-with-toggle">
-                        <input type="password" id="f-private-key-passphrase" placeholder="(optional)">
-                        <button type="button" class="toggle-visibility-btn" onclick="toggleFieldVisibility('f-private-key-passphrase', this)" title="Show/Hide">
+                        <input type="password" id="f-private-key-passphrase" placeholder="(optional)" data-i18n-placeholder="common.optionalPlaceholder">
+                        <button type="button" class="toggle-visibility-btn" onclick="toggleFieldVisibility('f-private-key-passphrase', this)" title="Show/Hide" data-i18n-title="common.showHide">
                             <span class="eye-icon">👁</span>
                         </button>
                     </div>
@@ -291,7 +291,7 @@
                         <div class="picker-pane">
                             <h4><span data-i18n="proxy.availableProxies">Available Proxies</span> <span id="manual-available-count" class="count">0</span></h4>
                             <div class="picker-controls">
-                                <input type="text" id="manual-filter" class="picker-filter" placeholder="Filter..." oninput="renderManualPicker()" style="flex:1;">
+                                <input type="text" id="manual-filter" class="picker-filter" placeholder="Filter..." data-i18n-placeholder="proxy.filterPlaceholder" oninput="renderManualPicker()" style="flex:1;">
                                 <button type="button" id="manual-test-all-btn" onclick="testAllManualNodes()" class="btn btn-sm btn-outline" data-i18n="sub.testAll">Test All</button>
                             </div>
                             <div id="manual-available-list" class="picker-list"></div>
@@ -440,7 +440,7 @@ async function pasteProxy() {
         if (proxyVal && !proxyFound) {
             const opt = document.createElement('option');
             opt.value = proxyVal;
-            opt.textContent = proxyVal + ' (missing)';
+            opt.textContent = proxyVal + (typeof i18n !== 'undefined' ? i18n.t('common.missingSuffix', ' (missing)') : ' (missing)');
             proxySelect.appendChild(opt);
             proxySelect.value = proxyVal;
         }
@@ -1005,7 +1005,7 @@ async function doSaveGroup() {
         await fetchProxies();
         closeModal();
     } catch (err) {
-        showToast('Error: ' + err.message, 'error');
+        showToast((typeof i18n !== 'undefined' ? i18n.t('common.errorPrefix') : 'Error: ') + err.message, 'error');
     }
 }
 
@@ -1021,7 +1021,7 @@ async function deleteGroup(name) {
             }
             if (!res.ok) throw new Error(await res.text());
         } catch (err) {
-            showToast('Error: ' + err.message, 'error');
+            showToast((typeof i18n !== 'undefined' ? i18n.t('common.errorPrefix') : 'Error: ') + err.message, 'error');
         }
     });
 }
@@ -1048,7 +1048,7 @@ async function toggleProxyEnabled(name, enabled) {
         if (row) row.classList.toggle('row-disabled', !enabled);
     } catch (err) {
         if (checkbox) checkbox.checked = !enabled;
-        showToast('Error: ' + err.message, 'error');
+        showToast((typeof i18n !== 'undefined' ? i18n.t('common.errorPrefix') : 'Error: ') + err.message, 'error');
     }
 }
 
@@ -1091,7 +1091,7 @@ async function toggleUDP(name, currentValue) {
         if (cell) cell.textContent = (updated && updated.udp === true) ? '✅' : '❌';
         if (_p2pPopName === name) renderP2PPopover(p2pAnchorFor(name));
     } catch (err) {
-        showToast('Error: ' + err.message, 'error');
+        showToast((typeof i18n !== 'undefined' ? i18n.t('common.errorPrefix') : 'Error: ') + err.message, 'error');
     }
 }
 
@@ -1229,7 +1229,7 @@ async function applyLinkPatch(name, patch) {
             if (idx >= 0) proxies[idx] = Object.assign({}, proxies[idx], updated);
         }
     } catch (err) {
-        showToast('Error: ' + err.message, 'error');
+        showToast((typeof i18n !== 'undefined' ? i18n.t('common.errorPrefix') : 'Error: ') + err.message, 'error');
     }
     refreshP2PCell(name);
     if (_p2pPopName === name) {
@@ -1326,7 +1326,7 @@ async function toggleGroup(name, enabled) {
         if (card) card.classList.toggle('row-disabled', !enabled);
     } catch (err) {
         if (checkbox) checkbox.checked = !enabled;
-        showToast('Error: ' + err.message, 'error');
+        showToast((typeof i18n !== 'undefined' ? i18n.t('common.errorPrefix') : 'Error: ') + err.message, 'error');
     }
 }
 
@@ -1425,7 +1425,7 @@ async function loadGroupMembers(name) {
         if (table) table.style.display = '';
         renderGroupMembers(name);
     } catch (err) {
-        if (loading) loading.textContent = 'Error: ' + err.message;
+        if (loading) loading.textContent = (typeof i18n !== 'undefined' ? i18n.t('common.errorPrefix') : 'Error: ') + err.message;
     }
 }
 
@@ -1544,7 +1544,7 @@ async function setActiveMember(groupName, member) {
         if (!res.ok) throw new Error(await res.text());
         await loadGroupMembers(groupName);
     } catch (err) {
-        showToast('Error: ' + err.message, 'error');
+        showToast((typeof i18n !== 'undefined' ? i18n.t('common.errorPrefix') : 'Error: ') + err.message, 'error');
     }
 }
 
@@ -1562,9 +1562,11 @@ async function testGroup(name, btn) {
         const members = (groupMembersState[name] && groupMembersState[name].members) || [];
         const alive = members.filter(m => m.alive).length;
         const dead = members.length - alive;
-        showToast(`${name}: ${alive} alive / ${dead} dead`, dead ? 'error' : 'success');
+        const summary = (typeof i18n !== 'undefined' ? i18n.t('proxy.groupTestSummary', '{alive} alive / {dead} dead') : '{alive} alive / {dead} dead')
+            .replace('{alive}', alive).replace('{dead}', dead);
+        showToast(`${name}: ${summary}`, dead ? 'error' : 'success');
     } catch (err) {
-        showToast('Error: ' + err.message, 'error');
+        showToast((typeof i18n !== 'undefined' ? i18n.t('common.errorPrefix') : 'Error: ') + err.message, 'error');
     } finally {
         btn.disabled = false;
         btn.innerHTML = originalHTML;
@@ -1597,7 +1599,7 @@ async function testGroupMember(groupName, member, btn) {
     } catch (err) {
         member.alive = false;
         member.lastError = err.message;
-        showToast('Error: ' + err.message, 'error');
+        showToast((typeof i18n !== 'undefined' ? i18n.t('common.errorPrefix') : 'Error: ') + err.message, 'error');
     } finally {
         btn.disabled = false;
         btn.innerHTML = originalHTML;
@@ -1957,7 +1959,9 @@ function toggleFields() {
     setVisible('row-sni', needSni);
 
     setVisible('row-password', showPwd || needUuid || needUser);
-    setLabel('lbl-password', needUuid ? 'UUID *' : (needPwd ? 'Password *' : 'Password'));
+    const uuidLabel = typeof i18n !== 'undefined' ? i18n.t('proxy.uuidLabel', 'UUID') : 'UUID';
+    const pwdLabel = typeof i18n !== 'undefined' ? i18n.t('proxy.passwordLabel', 'Password') : 'Password';
+    setLabel('lbl-password', needUuid ? uuidLabel + ' *' : (needPwd ? pwdLabel + ' *' : pwdLabel));
     setRequired('f-password', needPwd || needUuid);
     setVisible('col-username', needUser);
 
@@ -2024,7 +2028,7 @@ async function selectGroupNodes(name) {
             notice: notice,
         });
     } catch (err) {
-        showToast('Error: ' + err.message, 'error');
+        showToast((typeof i18n !== 'undefined' ? i18n.t('common.errorPrefix') : 'Error: ') + err.message, 'error');
     }
 }
 
@@ -2077,7 +2081,7 @@ function toggleGroupsSection() {
                             <td data-label="Actions" class="sub-actions-cell">
                                 <button onclick="refreshSub('{{.Name}}', this)" class="btn btn-sm btn-outline" data-i18n="sub.refresh">🔄</button>
                                 <button onclick="editSub('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="sub.btnEdit">Edit</button>
-                                <button onclick="copySub('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
+                                <button onclick="copySub('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy" data-i18n-title="common.copy">📋</button>
                                 <button onclick="deleteSub('{{.Name}}')" class="btn btn-sm btn-danger" data-i18n="sub.btnDelete">Delete</button>
                             </td>
                         </tr>
@@ -2126,7 +2130,7 @@ function toggleGroupsSection() {
                         <td data-label="Actions">
                             <button onclick="editProxy('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="proxy.btnEdit">Edit</button>
                             <button onclick="testProxy('{{.Name}}', this)" class="btn btn-sm btn-outline" data-i18n="proxy.btnTest">Test</button>
-                            <button onclick="copyProxy('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
+                            <button onclick="copyProxy('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy" data-i18n-title="common.copy">📋</button>
                             <button onclick="deleteProxy('{{.Name}}')" class="btn btn-sm btn-danger" data-i18n="proxy.btnDelete">Delete</button>
                         </td>
                     </tr>
@@ -2172,7 +2176,7 @@ function toggleGroupsSection() {
                     <td data-label="Actions" onclick="event.stopPropagation()">
                         <button onclick="testGroup('{{.Name}}', this)" class="btn btn-sm btn-outline" data-i18n="proxy.btnTest">Test</button>
                         <button onclick="editGroup('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="proxy.btnEdit">Edit</button>
-                        <button onclick="copyGroup('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
+                        <button onclick="copyGroup('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy" data-i18n-title="common.copy">📋</button>
                         <button onclick="deleteGroup('{{.Name}}')" class="btn btn-sm btn-danger" data-i18n="proxy.btnDelete">Delete</button>
                     </td>
                 </tr>

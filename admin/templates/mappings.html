@@ -40,7 +40,7 @@
                         </td>
                         <td data-label="Actions">
                             <button onclick="editMapping('{{.Name}}')" class="btn btn-sm btn-outline" data-i18n="proxy.btnEdit">Edit</button>
-                            <button onclick="copyMapping('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy">📋</button>
+                            <button onclick="copyMapping('{{.Name}}')" class="btn btn-sm btn-outline" title="Copy" data-i18n-title="common.copy">📋</button>
                             <button onclick="deleteMapping('{{.Name}}')" class="btn btn-sm btn-danger" data-i18n="proxy.btnDelete">Delete</button>
                         </td>
                     </tr>
@@ -128,11 +128,11 @@
                 <div class="form-row" id="m-sni-bind-row">
                     <div class="form-group">
                         <label data-i18n="proxy.sni">SNI</label>
-                        <input type="text" id="m-sni" placeholder="(for TLS types)">
+                        <input type="text" id="m-sni" placeholder="(for TLS types)" data-i18n-placeholder="map.sniPh">
                     </div>
                     <div class="form-group">
                         <label data-i18n="map.bind">Bind Address</label>
-                        <input type="text" id="m-bind" placeholder="127.0.0.1 (optional)">
+                        <input type="text" id="m-bind" placeholder="127.0.0.1 (optional)" data-i18n-placeholder="map.bindPh">
                     </div>
                 </div>
                 <details id="m-advanced">
@@ -142,11 +142,11 @@
                         <div class="form-row" id="m-reverse-row">
                             <div class="form-group">
                                 <label data-i18n="map.reverseAddr">Reverse Address</label>
-                                <input type="text" id="m-reverse-addr" placeholder="(for reverse mode)">
+                                <input type="text" id="m-reverse-addr" placeholder="(for reverse mode)" data-i18n-placeholder="map.reverseAddrPh">
                             </div>
                             <div class="form-group">
                                 <label data-i18n="map.reverseProxy">Reverse Proxy</label>
-                                <input type="text" id="m-reverse-proxy" placeholder="(proxy name)">
+                                <input type="text" id="m-reverse-proxy" placeholder="(proxy name)" data-i18n-placeholder="map.reverseProxyPh">
                             </div>
                         </div>
                         <div class="form-row" id="m-reverse-opts-row">
@@ -164,22 +164,22 @@
                             <div class="form-group">
                                 <label data-i18n="map.password">Password (optional)</label>
                                 <div class="input-with-toggle">
-                                    <input type="password" id="m-password" placeholder="(advanced, optional)">
-                                    <button type="button" class="toggle-visibility-btn" onclick="toggleFieldVisibility('m-password', this)" title="Show/Hide">
+                                    <input type="password" id="m-password" placeholder="(advanced, optional)" data-i18n-placeholder="map.passwordPh">
+                                    <button type="button" class="toggle-visibility-btn" onclick="toggleFieldVisibility('m-password', this)" title="Show/Hide" data-i18n-title="common.showHide">
                                         <span class="eye-icon">👁</span>
                                     </button>
                                 </div>
                             </div>
                             <div class="form-group">
                                 <label data-i18n="map.username">Username</label>
-                                <input type="text" id="m-username" placeholder="(optional)">
+                                <input type="text" id="m-username" placeholder="(optional)" data-i18n-placeholder="common.optionalPlaceholder">
                             </div>
                         </div>
                         <!-- Direct destination -->
                         <div class="form-row" id="m-dst-row">
                             <div class="form-group">
                                 <label data-i18n="map.dstHost">Destination Host</label>
-                                <input type="text" id="m-dst-host" placeholder="target host">
+                                <input type="text" id="m-dst-host" placeholder="target host" data-i18n-placeholder="map.dstHostPh">
                             </div>
                             <div class="form-group">
                                 <label data-i18n="map.dstPort">Destination Port</label>

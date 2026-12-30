@@ -33,7 +33,7 @@
             <h3><span class="collapse-icon" style="transform:rotate(90deg);">▶</span> <span data-i18n="admin.portRangeTitle">网络端口范围</span></h3>
             <button onclick="openPortRangeModal()" class="btn btn-primary btn-sm" data-i18n="common.edit">编辑</button>
         </div>
-        <p class="text-muted" style="margin-bottom:1rem;" data-i18n="admin.portRangeHelp">
+        <p class="text-muted" style="margin-bottom:1rem;" data-i18n-html="admin.portRangeHelp">
             格式 <code>min-max</code>（如 <code>39001-39999</code>）。留空表示使用默认行为。保存后立即生效。
         </p>
 
@@ -57,7 +57,7 @@
                 <button onclick="openSSHConfigModal()" class="btn btn-primary btn-sm" data-i18n="common.edit">编辑</button>
             </div>
         </div>
-        <p class="text-muted" style="margin-bottom:1rem;" data-i18n="admin.sshHelp">
+        <p class="text-muted" style="margin-bottom:1rem;" data-i18n-html="admin.sshHelp">
             通过 <code>ssh nodeid.phn</code>（22 端口）直达本节点，连接在 netstack 内终止、不经 OS 监听端口。
             首次连接请比对 host key 指纹。注意：登录后可执行任意命令（等价于 phaethon 进程权限），仅添加信任的公钥。
         </p>
@@ -102,7 +102,7 @@
             <h3><span class="collapse-icon" style="transform:rotate(90deg);">▶</span> <span data-i18n="admin.apiKeysTitle">API 密钥</span></h3>
             <button onclick="openAPIKeyModal()" class="btn btn-primary btn-sm" data-i18n="admin.apiKeysCreateBtn">生成</button>
         </div>
-        <p class="text-muted" style="margin-bottom:1rem;" data-i18n="admin.apiKeysHelp">
+        <p class="text-muted" style="margin-bottom:1rem;" data-i18n-html="admin.apiKeysHelp">
             供程序化访问控制台 API。请求头携带 <code>Authorization: Bearer &lt;key&gt;</code> 或 <code>X-Admin-Token: &lt;key&gt;</code>，
             不再支持 URL 参数。明文仅在创建时显示一次，服务端只保存哈希。
         </p>
@@ -159,8 +159,8 @@
                     <div class="form-group">
                         <label data-i18n="admin.password">Password</label>
                         <div class="input-with-toggle">
-                            <input type="password" id="admin-password" class="form-control" placeholder="Leave empty to keep current" autocomplete="new-password">
-                            <button type="button" class="toggle-visibility-btn" onclick="toggleFieldVisibility('admin-password', this)" title="Show/Hide">
+                            <input type="password" id="admin-password" class="form-control" placeholder="Leave empty to keep current" data-i18n-placeholder="admin.passwordPh" autocomplete="new-password">
+                            <button type="button" class="toggle-visibility-btn" onclick="toggleFieldVisibility('admin-password', this)" title="Show/Hide" data-i18n-title="admin.toggleVisibility">
                                 <span class="eye-icon">👁</span>
                             </button>
                         </div>
@@ -339,16 +339,16 @@
             return;
         }
         const labels = {
-            conpty: 'PTY: ConPTY',
-            winpty: 'PTY: winpty',
-            pty: 'PTY: 系统 PTY',
-            unavailable: 'PTY 不可用（缺少 winpty 资产 / 探针失败）'
+            conpty: T('admin.sshPtyConpty', 'PTY: ConPTY'),
+            winpty: T('admin.sshPtyWinpty', 'PTY: winpty'),
+            pty: T('admin.sshPtySystem', 'PTY: 系统 PTY'),
+            unavailable: T('admin.sshPtyUnavailable', 'PTY 不可用（缺少 winpty 资产 / 探针失败）')
         };
         el.textContent = labels[pty.mode] || pty.mode;
         el.style.color = pty.mode === 'unavailable' ? 'var(--warning)' : 'var(--success)';
         if (!detailEl) return;
         if (pty.mode === 'unavailable') {
-            detailEl.textContent = (pty.detail || '') + '（补资产后需重启 worker 生效）';
+            detailEl.textContent = (pty.detail || '') + T('admin.sshPtyRestartHint', '（补资产后需重启 worker 生效）');
             detailEl.style.display = '';
         } else {
             detailEl.style.display = 'none';
@@ -376,7 +376,7 @@
             renderSSHPTY(data.pty);
             renderSSHKeys(data.keys || []);
         } catch (err) {
-            sshStatus('Failed to load SSH settings: ' + err.message, true);
+            sshStatus(T('admin.sshLoadFailed', 'Failed to load SSH settings: {error}').replace('{error}', err.message), true);
         }
     }
 
@@ -400,7 +400,7 @@
         const L = (k, fb) => (typeof i18n !== 'undefined' ? i18n.t(k, fb) : fb);
         sshKeysCache = keys || [];
         if (!keys.length) {
-            tbody.innerHTML = '<tr><td colspan="4" class="text-muted">（无）</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="4" class="text-muted">' + L('common.noData', '（无）') + '</td></tr>';
             return;
         }
         tbody.innerHTML = keys.map((k, i) => {
@@ -462,16 +462,16 @@
         const shell = document.getElementById('ssh-shell').value;
         try {
             const data = await saveSSHConfig(enabled, shell);
-            const base = shell.trim() ? 'Shell 已保存，对新会话生效' : '已恢复自动探测';
+            const base = shell.trim() ? T('admin.sshSaved', 'Shell 已保存，对新会话生效') : T('admin.sshAutoRestored', '已恢复自动探测');
             if (data && data.warning) {
-                sshStatus(base + '（警告：' + data.warning + '）', true);
+                sshStatus(base + T('admin.sshWarning', '（警告：{warning}）').replace('{warning}', data.warning), true);
             } else {
                 sshStatus(base);
             }
             closeSSHConfigModal();
             await loadSSH();
         } catch (err) {
-            sshStatus('Save failed: ' + err.message, true);
+            sshStatus(T('admin.sshSaveFailed', 'Save failed: {error}').replace('{error}', err.message), true);
         }
     };
 
@@ -538,6 +538,7 @@
 
 <script>
 (function() {
+    const T = (k, fb) => (typeof i18n !== 'undefined' && i18n.t ? i18n.t(k, fb) : fb);
     async function loadPortRange() {
         try {
             const res = await fetch('./api/config/port-range');
@@ -545,8 +546,8 @@
             const d = await res.json();
             document.getElementById('port-range-udp').value = d.udp || '';
             document.getElementById('port-range-tcp').value = d.tcp || '';
-            document.getElementById('port-range-udp-view').textContent = d.udp || '（不限制）';
-            document.getElementById('port-range-tcp-view').textContent = d.tcp || '（不限制）';
+            document.getElementById('port-range-udp-view').textContent = d.udp || T('admin.portRangeUnlimited', '（不限制）');
+            document.getElementById('port-range-tcp-view').textContent = d.tcp || T('admin.portRangeUnlimited', '（不限制）');
         } catch (err) {
             console.error('Failed to load port range:', err);
         }
@@ -573,17 +574,19 @@
             });
             const data = await res.json().catch(function() { return {}; });
             if (!res.ok) {
-                status.textContent = data.error || ('保存失败: HTTP ' + res.status);
+                status.textContent = data.error || T('admin.portRangeSaveFailed', '保存失败: {error}').replace('{error}', 'HTTP ' + res.status);
                 status.style.color = '#d9534f';
                 return;
             }
-            status.textContent = data.warning ? ('已保存。' + data.warning) : '已保存并生效';
+            status.textContent = data.warning
+                ? T('admin.portRangeSavedWithWarning', '已保存。{warning}').replace('{warning}', data.warning)
+                : T('admin.portRangeSaved', '已保存并生效');
             status.style.color = '';
-            document.getElementById('port-range-udp-view').textContent = udp || '（不限制）';
-            document.getElementById('port-range-tcp-view').textContent = tcp || '（不限制）';
+            document.getElementById('port-range-udp-view').textContent = udp || T('admin.portRangeUnlimited', '（不限制）');
+            document.getElementById('port-range-tcp-view').textContent = tcp || T('admin.portRangeUnlimited', '（不限制）');
             closePortRangeModal();
         } catch (err) {
-            status.textContent = '保存失败: ' + err;
+            status.textContent = T('admin.portRangeSaveFailed', '保存失败: {error}').replace('{error}', err);
             status.style.color = '#d9534f';
         }
     };
@@ -595,6 +598,7 @@
 
 <script>
 (function() {
+    const T = (k, fb) => (typeof i18n !== 'undefined' && i18n.t ? i18n.t(k, fb) : fb);
     async function loadAdminSettings() {
         try {
             const res = await fetch('./api/config/admin');
@@ -609,7 +613,7 @@
                 ? (typeof i18n !== 'undefined' ? i18n.t('admin.meshOnlyOn') : 'Mesh only')
                 : (typeof i18n !== 'undefined' ? i18n.t('admin.meshOnlyOff') : 'OS + Mesh');
             const authView = document.getElementById('admin-auth-view');
-            authView.textContent = admin.AuthEnabled ? '已启用' : '已关闭';
+            authView.textContent = admin.AuthEnabled ? T('admin.authOn', '已启用') : T('admin.authOff', '已关闭');
             authView.style.color = admin.AuthEnabled ? 'var(--success)' : 'var(--danger)';
             document.getElementById('admin-username-view').textContent = admin.Username || '-';
             updateAuthFieldsVisibility();
@@ -689,7 +693,7 @@
                 ? (typeof i18n !== 'undefined' ? i18n.t('admin.meshOnlyOn') : 'Mesh only')
                 : (typeof i18n !== 'undefined' ? i18n.t('admin.meshOnlyOff') : 'OS + Mesh');
             const authView = document.getElementById('admin-auth-view');
-            authView.textContent = authEnabled ? '已启用' : '已关闭';
+            authView.textContent = authEnabled ? T('admin.authOn', '已启用') : T('admin.authOff', '已关闭');
             authView.style.color = authEnabled ? 'var(--success)' : 'var(--danger)';
             document.getElementById('admin-username-view').textContent = username || '-';
             closeAdminModal();
@@ -713,6 +717,7 @@
 </script>
 <script>
 (function() {
+    const T = (k, fb) => (typeof i18n !== 'undefined' && i18n.t ? i18n.t(k, fb) : fb);
     function apiKeyStatus(msg, isErr) {
         const el = document.getElementById('api-keys-status');
         el.textContent = msg || '';
@@ -728,19 +733,19 @@
         const esc = s => (s || '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
         const L = (k, fb) => (typeof i18n !== 'undefined' ? i18n.t(k, fb) : fb);
         if (!keys || !keys.length) {
-            tbody.innerHTML = '<tr><td colspan="6" class="text-muted">（无）</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="6" class="text-muted">' + L('common.noData', '（无）') + '</td></tr>';
             return;
         }
         const now = Date.now();
         tbody.innerHTML = keys.map(k => {
             const expired = k.expires_at && new Date(k.expires_at).getTime() <= now;
-            const nameCell = esc(k.name) + (expired ? ' <span class="text-muted" style="font-size:.8em;">(已过期)</span>' : '');
+            const nameCell = esc(k.name) + (expired ? ' <span class="text-muted" style="font-size:.8em;">(' + esc(L('admin.apiKeysExpired', '已过期')) + ')</span>' : '');
             return '<tr>' +
                 '<td data-label="' + esc(L('admin.apiKeysName', '名称')) + '">' + nameCell + '</td>' +
                 '<td data-label="' + esc(L('admin.apiKeysPrefix', '前缀')) + '"><code>' + esc(k.prefix) + '…</code></td>' +
                 '<td data-label="' + esc(L('admin.apiKeysCreated', '创建时间')) + '">' + fmtTime(k.created_at) + '</td>' +
                 '<td data-label="' + esc(L('admin.apiKeysLastUsed', '最后使用')) + '">' + fmtTime(k.last_used_at) + '</td>' +
-                '<td data-label="' + esc(L('admin.apiKeysExpires', '过期时间')) + '">' + (k.expires_at ? fmtTime(k.expires_at) : '永久') + '</td>' +
+                '<td data-label="' + esc(L('admin.apiKeysExpires', '过期时间')) + '">' + (k.expires_at ? fmtTime(k.expires_at) : esc(L('admin.neverExpires', '永久'))) + '</td>' +
                 '<td style="white-space:nowrap;">' +
                 '<button class="btn btn-danger btn-sm" onclick="deleteAPIKey(\'' + encodeURIComponent(k.id) + '\')">✕</button>' +
                 '</td></tr>';
@@ -753,7 +758,7 @@
             if (!res.ok) throw new Error('HTTP ' + res.status);
             renderAPIKeys(await res.json());
         } catch (err) {
-            apiKeyStatus('加载失败: ' + err.message, true);
+            apiKeyStatus(T('admin.apiKeysLoadFailed', '加载失败: {error}').replace('{error}', err.message), true);
         }
     }
 
@@ -776,9 +781,9 @@
         document.getElementById('api-key-result-pane').style.display = result ? '' : 'none';
         const title = document.getElementById('api-key-modal-title');
         if (result) {
-            title.textContent = (typeof i18n !== 'undefined') ? i18n.t('admin.apiKeysCreatedTitle', '密钥已生成') : '密钥已生成';
+            title.textContent = T('admin.apiKeysCreatedTitle', '密钥已生成');
         } else {
-            title.textContent = (typeof i18n !== 'undefined') ? i18n.t('admin.apiKeysCreate', '新建密钥') : '新建密钥';
+            title.textContent = T('admin.apiKeysCreate', '新建密钥');
         }
     }
 
@@ -804,7 +809,7 @@
         if (document.getElementById('api-key-result-pane').style.display !== 'none') return;
         const name = document.getElementById('api-key-name').value.trim();
         const days = document.getElementById('api-key-expires').value.trim();
-        if (!name) { apiKeyError('名称不能为空'); return; }
+        if (!name) { apiKeyError(T('admin.apiKeysNameRequired', '名称不能为空')); return; }
         apiKeyError('');
         try {
             const res = await fetch('./api/api-keys', {
@@ -822,7 +827,7 @@
             document.getElementById('api-key-secret').value = data.key || '';
             setAPIKeyMode(true);
         } catch (err) {
-            apiKeyError('创建失败: ' + err.message);
+            apiKeyError(T('admin.apiKeysCreateFailed', '创建失败: {error}').replace('{error}', err.message));
         }
     };
 
@@ -837,21 +842,21 @@
                 el.select();
                 document.execCommand('copy');
             }
-            apiKeyToast('密钥已复制到剪贴板', 'success');
+            apiKeyToast(T('admin.apiKeysCopied', '密钥已复制到剪贴板'), 'success');
         } catch (err) {
-            apiKeyToast('复制失败，请手动选择文本：' + err.message, 'error');
+            apiKeyToast(T('admin.apiKeysCopyFailed', '复制失败，请手动选择文本：{error}').replace('{error}', err.message), 'error');
         }
     };
 
     window.deleteAPIKey = async function(idEnc) {
-        openConfirmModal('删除后使用该密钥的调用方将立即失效，确认删除？', async function() {
+        openConfirmModal(T('admin.apiKeysDeleteConfirm', '删除后使用该密钥的调用方将立即失效，确认删除？'), async function() {
             try {
                 const res = await fetch('./api/api-keys/' + idEnc, {method: 'DELETE'});
                 if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'delete fail');
-                apiKeyToast('密钥已删除', 'success');
+                apiKeyToast(T('admin.apiKeysDeleted', '密钥已删除'), 'success');
                 // List refresh rides the 'api-keys' version notification.
             } catch (err) {
-                apiKeyToast('删除失败: ' + err.message, 'error');
+                apiKeyToast(T('admin.apiKeysDeleteFailed', '删除失败: {error}').replace('{error}', err.message), 'error');
             }
         });
     };

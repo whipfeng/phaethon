@@ -110,7 +110,7 @@
                 <div class="mesh-topo-tooltip hidden" id="mesh-topo-tooltip"></div>
                 <!-- 交互门禁：未选中图块时拦截拖动/滚轮，外层页面正常滚动；点击启用 -->
                 <div class="mesh-topo-gate" id="mesh-topo-gate">
-                    <span>点击图块启用拖动 / 缩放</span>
+                    <span data-i18n="mesh.dragHint">点击图块启用拖动 / 缩放</span>
                 </div>
             </div>
             <table class="mesh-peer-table">
@@ -617,6 +617,7 @@
             const tbody = document.getElementById('domain-suffixes-tbody');
             if (!items || items.length === 0) {
                 tbody.innerHTML = '<tr><td colspan="3" class="text-muted" data-i18n="common.noData">No data</td></tr>';
+                if (typeof i18n !== 'undefined' && i18n.applyTranslations) i18n.applyTranslations(tbody);
                 return;
             }
             // Rows carry a stable ID; sorting is display-only.
@@ -631,6 +632,7 @@
                         <button onclick="deleteDomainSuffix(${id})" class="btn btn-sm btn-danger" data-i18n="common.delete">Delete</button>
                     </td>
                 </tr>`).join('');
+            if (typeof i18n !== 'undefined' && i18n.applyTranslations) i18n.applyTranslations(tbody);
         } catch (err) {
             console.error('loadDomainSuffixes error:', err);
         }
@@ -836,6 +838,7 @@
             const tbody = document.getElementById('advertise-tbody');
             if (!items || items.length === 0) {
                 tbody.innerHTML = '<tr><td colspan="3" class="text-muted" data-i18n="common.noData">No data</td></tr>';
+                if (typeof i18n !== 'undefined' && i18n.applyTranslations) i18n.applyTranslations(tbody);
                 return;
             }
             // Rows carry a stable ID; sorting is display-only.
@@ -851,6 +854,7 @@
                     </td>
                 </tr>
             `).join('');
+            if (typeof i18n !== 'undefined' && i18n.applyTranslations) i18n.applyTranslations(tbody);
         } catch (err) {
             console.error('loadAdvertise error:', err);
         }
@@ -988,6 +992,7 @@
             if (!tbody) return;
             if (!items || items.length === 0) {
                 tbody.innerHTML = '<tr><td colspan="4" class="text-muted" data-i18n="common.noData">No data</td></tr>';
+                if (typeof i18n !== 'undefined' && i18n.applyTranslations) i18n.applyTranslations(tbody);
                 return;
             }
             tbody.innerHTML = items.map(rt => `
@@ -1001,6 +1006,7 @@
                         <button onclick="deleteStaticRoute(${rt.id})" class="btn btn-sm btn-danger" data-i18n="common.delete">Delete</button>
                     </td>
                 </tr>`).join('');
+            if (typeof i18n !== 'undefined' && i18n.applyTranslations) i18n.applyTranslations(tbody);
         } catch (err) {
             console.error('loadStaticRoutes error:', err);
         }
@@ -1102,6 +1108,7 @@
             if (!tbody) return;
             if (!items || items.length === 0) {
                 tbody.innerHTML = '<tr><td colspan="4" class="text-muted" data-i18n="common.noData">No data</td></tr>';
+                if (typeof i18n !== 'undefined' && i18n.applyTranslations) i18n.applyTranslations(tbody);
                 return;
             }
             tbody.innerHTML = items.map(rt => `
@@ -1115,6 +1122,7 @@
                         <button onclick="deleteStaticDomainSuffix(${rt.id})" class="btn btn-sm btn-danger" data-i18n="common.delete">Delete</button>
                     </td>
                 </tr>`).join('');
+            if (typeof i18n !== 'undefined' && i18n.applyTranslations) i18n.applyTranslations(tbody);
         } catch (err) {
             console.error('loadStaticDomainSuffixes error:', err);
         }

@@ -235,7 +235,7 @@ async function pasteRule() {
         if (targetSel.value !== target && target) {
             const opt = document.createElement('option');
             opt.value = target;
-            opt.textContent = target + ' (custom)';
+            opt.textContent = target + (typeof i18n !== 'undefined' ? i18n.t('common.customSuffix', ' (custom)') : ' (custom)');
             targetSel.appendChild(opt);
             targetSel.value = target;
         }
@@ -472,7 +472,7 @@ function editRule(id) {
     if (targetSel.value !== target && target) {
         const opt = document.createElement('option');
         opt.value = target;
-        opt.textContent = target + ' (custom)';
+        opt.textContent = target + (typeof i18n !== 'undefined' ? i18n.t('common.customSuffix', ' (custom)') : ' (custom)');
         targetSel.appendChild(opt);
         targetSel.value = target;
     }
@@ -623,7 +623,8 @@ async function testRule() {
     const mapping = mappingSel ? mappingSel.value : '';
     const resultDiv = document.getElementById('rule-test-result');
     resultDiv.classList.remove('hidden');
-    resultDiv.innerHTML = '<p>Testing: <code>' + escapeHtml(input) + '</code>' +
+    const tr = (k, fb) => (typeof i18n !== 'undefined' ? i18n.t(k, fb) : fb);
+    resultDiv.innerHTML = '<p>' + tr('rule.testing', 'Testing: ') + '<code>' + escapeHtml(input) + '</code>' +
         (mapping ? ' <span class="text-muted">[' + escapeHtml(mapping) + ']</span>' : '') + '</p>';
 
     try {
@@ -634,35 +635,35 @@ async function testRule() {
         });
         const data = await resp.json();
         if (!resp.ok) {
-            resultDiv.innerHTML += '<p class="text-danger">Error: ' + escapeHtml(data.error || ('HTTP ' + resp.status)) + '</p>';
+            resultDiv.innerHTML += '<p class="text-danger">' + tr('common.errorPrefix', 'Error: ') + escapeHtml(data.error || ('HTTP ' + resp.status)) + '</p>';
             return;
         }
         let html = '';
         if (data.matched) {
-            html += '<p class="text-success">→ ' + escapeHtml(data.rule || 'matched') + '</p>';
+            html += '<p class="text-success">→ ' + escapeHtml(data.rule || tr('rule.matchedFallback', 'matched')) + '</p>';
         } else {
-            const noMatch = typeof i18n !== 'undefined' ? i18n.t('rule.noMatch') : 'No explicit match found';
+            const noMatch = tr('rule.noMatch', 'No explicit match found');
             html += '<p class="text-muted">' + noMatch + '</p>';
         }
         if (data.warning) {
             html += '<p class="text-danger">⚠ ' + escapeHtml(data.warning) + '</p>';
         }
         if (data.proxy) {
-            let proxyLine = 'Proxy: <code>' + escapeHtml(data.proxy) + '</code>';
+            let proxyLine = tr('rule.proxy', 'Proxy: ') + '<code>' + escapeHtml(data.proxy) + '</code>';
             if (data.actualProxy && data.actualProxy !== data.proxy) {
                 proxyLine += ' → <code>' + escapeHtml(data.actualProxy) + '</code>';
             }
             html += '<p>' + proxyLine + '</p>';
         }
         if (data.resolved && data.resolved !== input) {
-            html += '<p class="text-muted">Resolved: <code>' + escapeHtml(data.resolved) + '</code></p>';
+            html += '<p class="text-muted">' + tr('rule.resolved', 'Resolved: ') + '<code>' + escapeHtml(data.resolved) + '</code></p>';
         }
         if (data.timeRange) {
-            html += '<p class="text-muted">Time range: ' + escapeHtml(data.timeRange) + '</p>';
+            html += '<p class="text-muted">' + tr('rule.timeRangeResult', 'Time range: ') + escapeHtml(data.timeRange) + '</p>';
         }
         resultDiv.innerHTML += html;
     } catch (err) {
-        resultDiv.innerHTML += '<p class="text-danger">Request failed: ' + escapeHtml(err.message) + '</p>';
+        resultDiv.innerHTML += '<p class="text-danger">' + tr('rule.requestFailed', 'Request failed: {error}').replace('{error}', escapeHtml(err.message)) + '</p>';
     }
 }
 
@@ -692,9 +693,9 @@ async function testRule() {
         {{end}}
         <button onclick="insertRuleAt({{.ID}}, 'above')" class="btn btn-sm btn-outline" data-i18n="rule.insertAbove">⬆ 上方插入</button>
         <button onclick="insertRuleAt({{.ID}}, 'below')" class="btn btn-sm btn-outline" data-i18n="rule.insertBelow">⬇ 下方插入</button>
-        <button onclick="editRule({{.ID}})" class="btn btn-sm btn-outline">Edit</button>
-        <button onclick="copyRule({{.ID}})" class="btn btn-sm btn-outline" title="Copy">📋</button>
-        <button onclick="deleteRule({{.ID}})" class="btn btn-sm btn-danger">Delete</button>
+        <button onclick="editRule({{.ID}})" class="btn btn-sm btn-outline" data-i18n="common.edit">Edit</button>
+        <button onclick="copyRule({{.ID}})" class="btn btn-sm btn-outline" title="Copy" data-i18n-title="common.copy">📋</button>
+        <button onclick="deleteRule({{.ID}})" class="btn btn-sm btn-danger" data-i18n="common.delete">Delete</button>
     </td>
 </tr>
 {{end}}

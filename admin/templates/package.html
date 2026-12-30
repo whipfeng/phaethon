@@ -4,7 +4,7 @@
     <!-- Self-upgrade status (activate request / applying / rolled back) -->
     <div id="package-pin-banner" style="display:none; margin-bottom:1rem; padding:0.75rem; border-radius:6px; background:rgba(248,81,73,0.12); align-items:center; justify-content:space-between; gap:0.75rem;">
         <span id="package-pin-text"></span>
-        <button id="package-pin-action" class="btn btn-sm btn-primary" onclick="PackagePage.unpin()">取消升级</button>
+        <button id="package-pin-action" class="btn btn-sm btn-primary" onclick="PackagePage.unpin()" data-i18n="package.pin.cancel">取消升级</button>
     </div>
     <!-- Upload -->
     <div class="card" id="package-upload-card">
@@ -32,17 +32,17 @@
 
     <!-- 批量包操作：网络清单 / 节点凭据 / 批量拉取与激活 -->
     <div class="card" id="batch-ops-card">
-        <h3 data-collapse><span class="collapse-icon" style="transform:rotate(90deg);">▶</span> 批量包操作（全网）</h3>
+        <h3 data-collapse><span class="collapse-icon" style="transform:rotate(90deg);">▶</span> <span data-i18n="package.batch.title">批量包操作（全网）</span></h3>
         <div style="padding:0.5rem 0;">
             <div style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap; margin-bottom:0.75rem;">
-                <button class="btn btn-sm btn-outline" onclick="BatchOps.openTokenModal()">节点凭据管理</button>
-                <button class="btn btn-sm btn-primary" onclick="BatchOps.loadInventory()">刷新全网包清单</button>
+                <button class="btn btn-sm btn-outline" onclick="BatchOps.openTokenModal()" data-i18n="package.batch.tokensBtn">节点凭据管理</button>
+                <button class="btn btn-sm btn-primary" onclick="BatchOps.loadInventory()" data-i18n="package.batch.refreshBtn">刷新全网包清单</button>
                 <span class="text-muted" id="peer-tokens-status"></span>
             </div>
-            <p class="text-muted" style="font-size:0.85rem; margin-bottom:0.75rem;">语义：录入某节点的 token = 该节点管理员授权本节点操作它；mesh 连通不构成授权。凭据一次配置长期有效。</p>
+            <p class="text-muted" style="font-size:0.85rem; margin-bottom:0.75rem;" data-i18n="package.batch.help">语义：录入某节点的 token = 该节点管理员授权本节点操作它；mesh 连通不构成授权。凭据一次配置长期有效。</p>
             <div style="display:flex; gap:0.5rem; margin-bottom:0.5rem;">
-                <button id="tab-pull" class="btn btn-sm btn-primary" onclick="BatchOps.switchBatchTab('pull')">批量拉取</button>
-                <button id="tab-activate" class="btn btn-sm btn-outline" onclick="BatchOps.switchBatchTab('activate')">批量激活</button>
+                <button id="tab-pull" class="btn btn-sm btn-primary" onclick="BatchOps.switchBatchTab('pull')" data-i18n="package.batch.pullTab">批量拉取</button>
+                <button id="tab-activate" class="btn btn-sm btn-outline" onclick="BatchOps.switchBatchTab('activate')" data-i18n="package.batch.activateTab">批量激活</button>
             </div>
             <div id="pull-inventory"></div>
             <div id="activate-inventory" style="display:none;"></div>
@@ -54,24 +54,24 @@
     <div id="batch-token-modal" class="modal hidden">
         <div class="modal-content">
             <div class="modal-header">
-                <h3>节点凭据管理</h3>
+                <h3 data-i18n="package.batch.tokenModalTitle">节点凭据管理</h3>
                 <button onclick="closeBatchModal()" class="close-btn">×</button>
             </div>
             <div class="form-group">
-                <label>已授权节点（token 掩码）</label>
+                <label data-i18n="package.batch.authorizedNodes">已授权节点（token 掩码）</label>
                 <div id="peer-tokens-list"></div>
             </div>
             <div class="form-group">
-                <label>录入新凭据</label>
+                <label data-i18n="package.batch.addToken">录入新凭据</label>
                 <div class="form-row">
-                    <input type="text" id="peer-token-node" placeholder="nodeId（如 jf）" style="width:10rem;">
-                    <input type="text" id="peer-token-value" placeholder="该节点控制台生成的 API 密钥明文" style="flex:1;">
+                    <input type="text" id="peer-token-node" placeholder="nodeId（如 jf）" data-i18n-placeholder="package.batch.tokenNodePh" style="width:10rem;">
+                    <input type="text" id="peer-token-value" placeholder="该节点控制台生成的 API 密钥明文" data-i18n-placeholder="package.batch.tokenValuePh" style="flex:1;">
                 </div>
-                <small class="form-help" style="display:block;margin-top:0.35rem;color:var(--text-secondary);">在目标节点控制台的 API 密钥页生成，明文仅显示一次。</small>
+                <small class="form-help" style="display:block;margin-top:0.35rem;color:var(--text-secondary);" data-i18n="package.batch.tokenHelp">在目标节点控制台的 API 密钥页生成，明文仅显示一次。</small>
             </div>
             <div style="text-align:right;">
-                <button class="btn btn-sm btn-outline" onclick="closeBatchModal()">关闭</button>
-                <button class="btn btn-sm btn-primary" onclick="BatchOps.addToken()">录入凭据</button>
+                <button class="btn btn-sm btn-outline" onclick="closeBatchModal()" data-i18n="package.batch.close">关闭</button>
+                <button class="btn btn-sm btn-primary" onclick="BatchOps.addToken()" data-i18n="package.batch.addToken">录入凭据</button>
             </div>
         </div>
     </div>
@@ -80,27 +80,27 @@
     <div id="batch-pull-modal" class="modal hidden">
         <div class="modal-content">
             <div class="modal-header">
-                <h3 id="batch-pull-title">批量拉取</h3>
+                <h3 id="batch-pull-title" data-i18n="package.batch.pullTab">批量拉取</h3>
                 <button onclick="closeBatchModal()" class="close-btn">×</button>
             </div>
             <div class="form-group">
-                <label>包</label>
+                <label data-i18n="package.batch.pkgLabel">包</label>
                 <input type="text" id="pull-pkg-label" readonly>
             </div>
             <div class="form-group">
-                <label>源节点（持有者）</label>
+                <label data-i18n="package.batch.sourceLabel">源节点（持有者）</label>
                 <select id="pull-source"></select>
             </div>
             <div class="form-group">
-                <label>缺失节点（勾选要拉取的目标）</label>
+                <label data-i18n="package.batch.missingLabel">缺失节点（勾选要拉取的目标）</label>
                 <div id="pull-targets"></div>
             </div>
             <div class="form-group">
-                <label>已持有 token 的目标才会被驱动（未授权节点标记为未授权，不会触碰）</label>
+                <label data-i18n="package.batch.tokenRequiredNote">已持有 token 的目标才会被驱动（未授权节点标记为未授权，不会触碰）</label>
             </div>
             <div style="text-align:right;">
-                <button class="btn btn-sm btn-outline" onclick="closeBatchModal()">取消</button>
-                <button class="btn btn-sm btn-primary" onclick="BatchOps.savePull()">开始拉取</button>
+                <button class="btn btn-sm btn-outline" onclick="closeBatchModal()" data-i18n="package.batch.cancel">取消</button>
+                <button class="btn btn-sm btn-primary" onclick="BatchOps.savePull()" data-i18n="package.batch.startPull">开始拉取</button>
             </div>
         </div>
     </div>
@@ -109,25 +109,25 @@
     <div id="batch-activate-modal" class="modal hidden">
         <div class="modal-content">
             <div class="modal-header">
-                <h3 id="batch-activate-title">批量激活</h3>
+                <h3 id="batch-activate-title" data-i18n="package.batch.activateTab">批量激活</h3>
                 <button onclick="closeBatchModal()" class="close-btn">×</button>
             </div>
             <div class="form-group">
-                <label>包</label>
+                <label data-i18n="package.batch.pkgLabel">包</label>
                 <input type="text" id="activate-pkg-label" readonly>
             </div>
             <div class="form-group">
-                <label>各平台工件覆盖（目标激活的是它自己平台的同版本包；某平台无工件时其目标预检会投 no）</label>
+                <label data-i18n="package.batch.coverageLabel">各平台工件覆盖（目标激活的是它自己平台的同版本包；某平台无工件时其目标预检会投 no）</label>
                 <div id="activate-coverage" style="font-size:0.9rem;"></div>
             </div>
             <div class="form-group">
-                <label>波次（先边缘后核心；每波一个重启批次，竖线分隔）</label>
+                <label data-i18n="package.batch.wavesLabel">波次（先边缘后核心；每波一个重启批次，竖线分隔）</label>
                 <input type="text" id="activate-waves" placeholder="desk-b,desk-c | jf,edge-c | qg">
-                <small class="form-help" style="display:block;margin-top:0.35rem;color:var(--text-secondary);">P1 预检有否决票时整批暂停待裁决；波内并行、波间串行。</small>
+                <small class="form-help" style="display:block;margin-top:0.35rem;color:var(--text-secondary);" data-i18n="package.batch.wavesHelp">P1 预检有否决票时整批暂停待裁决；波内并行、波间串行。</small>
             </div>
             <div style="text-align:right;">
-                <button class="btn btn-sm btn-outline" onclick="closeBatchModal()">取消</button>
-                <button class="btn btn-sm btn-primary" onclick="BatchOps.saveActivate()">发起批量激活</button>
+                <button class="btn btn-sm btn-outline" onclick="closeBatchModal()" data-i18n="package.batch.cancel">取消</button>
+                <button class="btn btn-sm btn-primary" onclick="BatchOps.saveActivate()" data-i18n="package.batch.startActivate">发起批量激活</button>
             </div>
         </div>
     </div>
@@ -135,6 +135,13 @@
 
 <script>
 (function() {
+    const T = (key, fallback) => (typeof i18n !== 'undefined' && i18n.t ? i18n.t(key, fallback) : fallback);
+    const fmt = (key, fallback, vars) => {
+        let s = T(key, fallback);
+        Object.keys(vars || {}).forEach(k => { s = s.replace('{' + k + '}', vars[k]); });
+        return s;
+    };
+    const errPrefix = () => T('common.errorPrefix', 'Error: ');
     const PackagePage = {
         data: null,
 
@@ -181,15 +188,20 @@
 
                     let text = '';
                     let canCancel = false;
+                    const unknown = this.t('package.pin.unknown', '未知');
                     if (status === 'applying') {
-                        text = '正在应用 ' + requested + '（当前 ' + (current || '未知') + '），服务将短暂重启…';
+                        text = this.t('package.pin.applying', '正在应用 {version}（当前 {current}），服务将短暂重启…')
+                            .replace('{version}', requested).replace('{current}', current || unknown);
                     } else if (status === 'failed-rolled-back') {
-                        text = '升级 ' + requested + ' 失败，已回滚到 ' + (current || '未知') +
-                            (lastError ? '：' + lastError : '');
+                        text = this.t('package.pin.failed', '升级 {version} 失败，已回滚到 {current}{error}')
+                            .replace('{version}', requested).replace('{current}', current || unknown)
+                            .replace('{error}', lastError ? ': ' + lastError : '');
                     } else if (status === 'succeeded') {
-                        text = '已升级到 ' + (current || requested) + '（最近一次升级成功）';
+                        text = this.t('package.pin.succeeded', '已升级到 {current}（最近一次升级成功）')
+                            .replace('{current}', current || requested);
                     } else if (requested) {
-                        text = '已请求升级到 ' + requested + '，等待 watchdog 应用…';
+                        text = this.t('package.pin.requested', '已请求升级到 {version}，等待 watchdog 应用…')
+                            .replace('{version}', requested);
                         canCancel = true;
                     }
                     textEl.textContent = text;
@@ -200,18 +212,18 @@
         },
 
         unpin() {
-            openConfirmModal('取消待应用的升级请求？', () => {
+            openConfirmModal(this.t('package.pin.confirmCancel', '取消待应用的升级请求？'), () => {
                 fetch('./api/packages/pin', { method: 'DELETE' })
                     .then(r => r.json().then(d => ({ ok: r.ok, d })))
                     .then(({ ok, d }) => {
                         if (!ok) {
-                            showToast((d && d.error) || '取消失败', 'error');
+                            showToast((d && d.error) || this.t('package.pin.cancelFailed', '取消失败'), 'error');
                             return;
                         }
-                        showToast('已取消升级请求', 'success');
+                        showToast(this.t('package.pin.cancelled', '已取消升级请求'), 'success');
                         this.refreshPin();
                     })
-                    .catch(() => showToast('取消失败', 'error'));
+                    .catch(() => showToast(this.t('package.pin.cancelFailed', '取消失败'), 'error'));
             });
         },
 
@@ -397,6 +409,7 @@
                 card.appendChild(tableWrap);
                 container.appendChild(card);
             });
+            if (typeof i18n !== 'undefined' && i18n.applyTranslations) i18n.applyTranslations(container);
         },
 
         compareVersions(a, b) {
@@ -416,12 +429,12 @@
         },
 
         activate(id) {
-            openConfirmModal('启用该版本？watchdog 将在数秒内自替换并重启 worker（服务短暂中断）。', () => {
+            openConfirmModal(this.t('package.pin.activateConfirm', '启用该版本？watchdog 将在数秒内自替换并重启 worker（服务短暂中断）。'), () => {
                 fetch('./api/packages/' + id + '/activate', { method: 'POST' })
                     .then(r => r.json().then(d => ({ ok: r.ok, d })))
                     .then(({ ok, d }) => {
                         if (!ok) {
-                            showToast((d && d.error) || 'activate failed', 'error');
+                            showToast((d && d.error) || this.t('package.pin.activateFailed', '启用失败'), 'error');
                             return;
                         }
                         if (d && d.localUpgrade === false) {
@@ -480,29 +493,29 @@
                 this.tokens = await res.json();
                 const el = document.getElementById('peer-tokens-list');
                 el.innerHTML = this.tokens.length === 0
-                    ? '<span class="text-muted">尚未录入任何节点凭据——在目标节点控制台生成 API 密钥后在此录入。</span>'
+                    ? '<span class="text-muted">' + T('package.batch.noTokens', '尚未录入任何节点凭据——在目标节点控制台生成 API 密钥后在此录入。') + '</span>'
                     : this.tokens.map(x => `<div style="display:flex; justify-content:space-between; align-items:center; padding:0.3rem 0;">
                         <span>${x.node} <span class="text-muted">(${x.token})</span></span>
-                        <button class="btn btn-sm btn-danger" onclick="BatchOps.delToken('${x.node}')">收回</button></div>`).join('');
-                document.getElementById('peer-tokens-status').textContent = `已授权 ${this.tokens.length} 个节点`;
-            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+                        <button class="btn btn-sm btn-danger" onclick="BatchOps.delToken('${x.node}')">${T('package.batch.revoke', '收回')}</button></div>`).join('');
+                document.getElementById('peer-tokens-status').textContent = fmt('package.batch.tokensStatus', '已授权 {count} 个节点', {count: this.tokens.length});
+            } catch (e) { showToast(errPrefix() + e.message, 'error'); }
         },
 
         async addToken() {
             const node = document.getElementById('peer-token-node').value.trim();
             const token = document.getElementById('peer-token-value').value.trim();
-            if (!node || !token) { showToast('需要 nodeId 和 token', 'error'); return; }
+            if (!node || !token) { showToast(T('package.batch.tokenRequired', '需要 nodeId 和 token'), 'error'); return; }
             try {
                 const res = await fetch(`./api/peer-tokens/${encodeURIComponent(node)}`, {
                     method: 'PUT', headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({token: token})
                 });
                 if (!res.ok) throw new Error(await res.text());
-                showToast(node + ' 凭据已录入', 'success');
+                showToast(fmt('package.batch.tokenAdded', '{node} 凭据已录入', {node: node}), 'success');
                 document.getElementById('peer-token-node').value = '';
                 document.getElementById('peer-token-value').value = '';
                 this.loadTokens();
-            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+            } catch (e) { showToast(errPrefix() + e.message, 'error'); }
         },
 
         async delToken(node) {
@@ -510,7 +523,7 @@
                 const res = await fetch(`./api/peer-tokens/${encodeURIComponent(node)}`, {method: 'DELETE'});
                 if (!res.ok) throw new Error('status ' + res.status);
                 this.loadTokens();
-            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+            } catch (e) { showToast(errPrefix() + e.message, 'error'); }
         },
 
         hasToken(node) { return this.tokens.some(x => x.node === node); },
@@ -553,12 +566,14 @@
                 this.pullSel = {}; this.actSel = {};
                 this.renderPullTab();
                 this.renderActivateTab();
-            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+            } catch (e) { showToast(errPrefix() + e.message, 'error'); }
         },
 
         renderPullTab() {
             const el = document.getElementById('pull-inventory');
-            el.innerHTML = this.versions.length === 0 ? '<span class="text-muted">全网无包。</span>' : this.versions.map(ver => {
+            const un = T('package.batch.unauthorized', '未授权');
+            const missing = T('package.batch.missing', '缺失');
+            el.innerHTML = this.versions.length === 0 ? '<span class="text-muted">' + T('package.batch.noPackages', '全网无包。') + '</span>' : this.versions.map(ver => {
                 const v = this.verMap[ver];
                 const groups = Object.keys(v.platforms).map(pk => {
                     const g = v.platforms[pk];
@@ -566,15 +581,15 @@
                     const non = g.nonHolders.map(m => {
                         const dis = this.hasToken(m) ? '' : 'disabled';
                         const chk = this.pullSel[ver] && this.pullSel[ver].includes(m) ? 'checked' : '';
-                        return `<label style="display:inline-block; margin:0.15rem 0.5rem 0.15rem 0;"><input type="checkbox" class="pull-sel" data-ver="${ver}" data-node="${m}" ${chk} ${dis}> ${m}${dis ? '（未授权）' : ''}</label>`;
+                        return `<label style="display:inline-block; margin:0.15rem 0.5rem 0.15rem 0;"><input type="checkbox" class="pull-sel" data-ver="${ver}" data-node="${m}" ${chk} ${dis}> ${m}${dis ? ' (' + un + ')' : ''}</label>`;
                     }).join('');
-                    return `<div style="margin-left:0.75rem;"><span class="text-muted">${pk}:</span> ${holders || '—'}<br>缺失: ${non || '—'}</div>`;
+                    return `<div style="margin-left:0.75rem;"><span class="text-muted">${pk}:</span> ${holders || '—'}<br>${missing}: ${non || '—'}</div>`;
                 }).join('');
                 const cnt = (this.pullSel[ver] || []).length;
                 return `<div style="margin-bottom:0.75rem; padding-bottom:0.5rem; border-bottom:1px solid var(--border-color, #ddd);">
                     <strong>${ver}</strong>${groups}
                     <div style="margin-top:0.4rem;">
-                        <button class="btn btn-sm btn-primary" onclick="BatchOps.doBatchPull('${ver}')" ${cnt === 0 ? 'disabled' : ''}>批量拉取选中（${cnt}）</button>
+                        <button class="btn btn-sm btn-primary" onclick="BatchOps.doBatchPull('${ver}')" ${cnt === 0 ? 'disabled' : ''}>${fmt('package.batch.pullSelected', '批量拉取选中（{count}）', {count: cnt})}</button>
                     </div>
                 </div>`;
             }).join('');
@@ -582,11 +597,11 @@
 
         renderActivateTab() {
             const el = document.getElementById('activate-inventory');
-            el.innerHTML = this.versions.length === 0 ? '<span class="text-muted">全网无包。</span>' : this.versions.map(ver => {
+            el.innerHTML = this.versions.length === 0 ? '<span class="text-muted">' + T('package.batch.noPackages', '全网无包。') + '</span>' : this.versions.map(ver => {
                 const v = this.verMap[ver];
                 const groups = Object.keys(v.platforms).map(pk => {
                     const holders = v.platforms[pk].holders;
-                    if (holders.length === 0) return `<div style="margin-left:0.75rem;"><span class="text-muted">${pk}: 无持有节点（先批量拉取）</span></div>`;
+                    if (holders.length === 0) return `<div style="margin-left:0.75rem;"><span class="text-muted">${pk}: ${T('package.batch.noHolders', '无持有节点（先批量拉取）')}</span></div>`;
                     const boxes = holders.map(h => {
                         const chk = this.actSel[ver] && this.actSel[ver].includes(h) ? 'checked' : '';
                         return `<label style="display:inline-block; margin:0.15rem 0.5rem 0.15rem 0;"><input type="checkbox" class="act-sel" data-ver="${ver}" data-node="${h}" ${chk}> ${h}</label>`;
@@ -597,9 +612,9 @@
                 return `<div style="margin-bottom:0.75rem; padding-bottom:0.5rem; border-bottom:1px solid var(--border-color, #ddd);">
                     <strong>${ver}</strong>${groups}
                     <div style="margin-top:0.4rem;">
-                        <button class="btn btn-sm btn-danger" onclick="BatchOps.doBatchActivate('${ver}')" ${cnt === 0 ? 'disabled' : ''}>批量激活选中（${cnt}）</button>
-                        <span class="text-muted" style="font-size:0.85rem;">默认单波执行；多波格式：node1,node2 | node3</span>
-                        <input type="text" id="act-waves-${ver}" placeholder="留空=单波" style="width:12rem; margin-left:0.5rem;">
+                        <button class="btn btn-sm btn-danger" onclick="BatchOps.doBatchActivate('${ver}')" ${cnt === 0 ? 'disabled' : ''}>${fmt('package.batch.activateSelected', '批量激活选中（{count}）', {count: cnt})}</button>
+                        <span class="text-muted" style="font-size:0.85rem;">${T('package.batch.defaultWavesHint', '默认单波执行；多波格式：node1,node2 | node3')}</span>
+                        <input type="text" id="act-waves-${ver}" placeholder="${T('package.batch.wavesPlaceholder', '留空=单波')}" style="width:12rem; margin-left:0.5rem;">
                     </div>
                 </div>`;
             }).join('');
@@ -631,22 +646,22 @@
 
         async doBatchPull(ver) {
             const targets = this.pullSel[ver] || [];
-            if (targets.length === 0) { showToast('未勾选目标', 'error'); return; }
+            if (targets.length === 0) { showToast(T('package.batch.noTargets', '未勾选目标'), 'error'); return; }
             const unauth = targets.filter(t => !this.hasToken(t));
-            if (unauth.length > 0) { showToast('未授权节点无法驱动: ' + unauth.join(', '), 'error'); return; }
+            if (unauth.length > 0) { showToast(fmt('package.batch.unauthorizedTargets', '未授权节点无法驱动: {nodes}', {nodes: unauth.join(', ')}), 'error'); return; }
             try {
                 const res = await fetchWithTimeout('./api/batch/pull', {method: 'POST', headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({version: ver, source: 'mb', targets: targets})});
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok) throw new Error(data.error || ('status ' + res.status));
-                showToast('批量拉取 Job 已创建: ' + data.id, 'success');
+                showToast(fmt('package.batch.pullJobCreated', '批量拉取 Job 已创建: {id}', {id: data.id}), 'success');
                 this.watchJob(data.id);
-            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+            } catch (e) { showToast(errPrefix() + e.message, 'error'); }
         },
 
         async doBatchActivate(ver) {
             const targets = this.actSel[ver] || [];
-            if (targets.length === 0) { showToast('未勾选目标', 'error'); return; }
+            if (targets.length === 0) { showToast(T('package.batch.noTargets', '未勾选目标'), 'error'); return; }
             const wavesRaw = (document.getElementById('act-waves-' + ver)?.value || '').trim();
             let waves = [targets];
             if (wavesRaw) {
@@ -657,17 +672,17 @@
                     body: JSON.stringify({version: ver, waves: waves})});
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok) throw new Error(data.error || ('status ' + res.status));
-                showToast('批量激活 Job 已创建: ' + data.id, 'success');
+                showToast(fmt('package.batch.activateJobCreated', '批量激活 Job 已创建: {id}', {id: data.id}), 'success');
                 this.watchJob(data.id);
-            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+            } catch (e) { showToast(errPrefix() + e.message, 'error'); }
         },
 
         renderJob(job) {
             const rows = (job.targets || []).map(t => `<tr><td>${t.node}</td><td>${t.state}</td><td>${t.reason || ''}</td></tr>`).join('');
-            const actions = (job.phase === 'partial') ? `<button class="btn btn-sm btn-outline" onclick="BatchOps.retryFailed('${job.id}')">重试失败节点</button>` : '';
+            const actions = (job.phase === 'partial') ? `<button class="btn btn-sm btn-outline" onclick="BatchOps.retryFailed('${job.id}')">${T('package.batch.retryFailed', '重试失败节点')}</button>` : '';
             const el = document.getElementById('batch-job-progress');
-            if (el) el.innerHTML = `<p>Job ${job.id} — 阶段: <strong>${job.phase}</strong></p>
-                <table><thead><tr><th>节点</th><th>状态</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table>${actions}`;
+            if (el) el.innerHTML = `<p>${fmt('package.batch.jobPhase', 'Job {id} — 阶段: {phase}', {id: job.id, phase: '<strong>' + job.phase + '</strong>'})}</p>
+                <table><thead><tr><th>${T('package.batch.colNode', '节点')}</th><th>${T('package.batch.colState', '状态')}</th><th>${T('package.batch.colReason', '说明')}</th></tr></thead><tbody>${rows}</tbody></table>${actions}`;
         },
 
         watchJob(jobId) {
@@ -695,26 +710,26 @@
                 const res = await fetchWithTimeout(`./api/batch/${encodeURIComponent(jobId)}/commit`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({targets: targets})});
                 if (!res.ok) throw new Error(await res.text());
                 this.currentJobId = jobId;
-            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+            } catch (e) { showToast(errPrefix() + e.message, 'error'); }
         },
 
         async abortJob(jobId) {
             try {
                 await fetchWithTimeout(`./api/batch/${encodeURIComponent(jobId)}/abort`, {method: 'POST'});
                 this.currentJobId = jobId;
-            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+            } catch (e) { showToast(errPrefix() + e.message, 'error'); }
         },
 
         async retryFailed(jobId) {
             const targets = Array.from(document.querySelectorAll('#batch-job-progress tbody tr'))
                 .filter(tr => tr.cells[1].textContent === 'failed')
                 .map(tr => tr.cells[0].textContent);
-            if (targets.length === 0) { showToast('无可重试节点', 'error'); return; }
+            if (targets.length === 0) { showToast(T('package.batch.noRetryTargets', '无可重试节点'), 'error'); return; }
             try {
                 const res = await fetchWithTimeout(`./api/batch/${encodeURIComponent(jobId)}/retry`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({targets: targets})});
                 if (!res.ok) throw new Error(await res.text());
                 this.currentJobId = jobId;
-            } catch (e) { showToast('Error: ' + e.message, 'error'); }
+            } catch (e) { showToast(errPrefix() + e.message, 'error'); }
         },
 
         init() {

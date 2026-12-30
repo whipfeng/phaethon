@@ -320,5 +320,5 @@
 {{end}}
 
 {{define "proto-fields"}}
-{{if .}}<div class="proto-fields">{{range .}}<span class="proto-field{{if .Sensitive}} proto-field-secret{{end}}"><span class="proto-key">{{.Key}}</span><span class="proto-val">{{if .Sensitive}}<span class="proto-secret-text">••••••</span><span class="proto-secret-actual" style="display:none">{{.Value}}</span><button type="button" class="btn-icon proto-eye" onclick="toggleProtoSecret(this)" title="Show/Hide">👁️</button>{{else}}{{.Value}}{{end}}</span></span>{{end}}</div>{{else}}<span class="text-muted">-</span>{{end}}
+{{if .}}<div class="proto-fields">{{range .}}<span class="proto-field{{if .Sensitive}} proto-field-secret{{end}}"><span class="proto-key">{{.Key}}</span><span class="proto-val">{{if .Sensitive}}<span class="proto-secret-text">••••••</span><span class="proto-secret-actual" style="display:none">{{.Value}}</span><button type="button" class="btn-icon proto-eye" onclick="toggleProtoSecret(this)" title="Show/Hide" data-i18n-title="common.showHide">👁️</button>{{else}}{{.Value}}{{end}}</span></span>{{end}}</div>{{else}}<span class="text-muted">-</span>{{end}}
 {{end}}

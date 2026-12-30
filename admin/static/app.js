@@ -1264,12 +1264,12 @@ async function toggleProxy(name, enabled) {
         });
         if (!resp.ok) {
             const err = await resp.json().catch(() => ({}));
-            alert(err.error || `Toggle failed: ${resp.status}`);
+            alert(err.error || (i18n.t('proxy.toggleFailed', 'Toggle failed') + ': ' + resp.status));
             return;
         }
         if (typeof loadProxies === 'function') loadProxies();
     } catch (e) {
-        alert('Toggle error: ' + e.message);
+        alert(i18n.t('proxy.toggleFailed', 'Toggle failed') + ': ' + e.message);
     }
 }
 
@@ -3669,7 +3669,9 @@ function connLogRenderAll(el) {
     const visible = connLogLines.filter(connLogLineVisible);
     el.textContent = '';
     if (visible.length === 0) {
-        el.textContent = (connLogFilterQuery || connLogErrorsOnly) ? 'No matching logs' : 'No logs yet';
+        el.textContent = (connLogFilterQuery || connLogErrorsOnly)
+            ? i18n.t('logs.noMatch', 'No matching logs')
+            : i18n.t('logs.noLogs', 'No logs yet');
         return;
     }
     const frag = document.createDocumentFragment();
@@ -3831,7 +3833,9 @@ async function fetchConnections(incremental) {
         return true;
     } catch (err) {
         const aborted = err && err.name === 'AbortError';
-        if (!incremental) el.textContent = aborted ? 'Timed out loading logs (retrying…)' : ('Failed to load: ' + err.message);
+        if (!incremental) el.textContent = aborted
+            ? i18n.t('logs.timeoutRetrying', 'Timed out loading logs (retrying…)')
+            : i18n.t('logs.failed', 'Failed to load: {error}').replace('{error}', err.message);
         updateConnLogStatus(aborted ? 'timeout' : 'error');
         return false;
     } finally {
@@ -4126,7 +4130,7 @@ async function openLogsPopup() {
                     setTimeout(() => scrollToBottom(), 50);
                 } catch (err) {
                     console.error('PiP fetch error:', err);
-                    if (full) logsEl.textContent = 'Failed: ' + err.message;
+                    if (full) logsEl.textContent = i18n.t('logs.failed', 'Failed to load: {error}').replace('{error}', err.message);
                 }
             }
 

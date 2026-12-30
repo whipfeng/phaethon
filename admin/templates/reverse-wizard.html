@@ -48,7 +48,7 @@
                             <span class="waiting" data-i18n="rv.waitingForPort">等待分配端口</span>
                             {{end}}
                             <div class="rv-last-error" style="{{if not .LastError}}display:none{{end}}; background: var(--danger-bg, #fff0f0); color: var(--danger, #c00); border: 1px solid var(--danger, #c00); border-radius: 6px; padding: 0.5rem 0.75rem; margin-top: 0.5rem; font-size: 0.9rem;">
-                                <strong>错误：</strong> <span class="rv-last-error-text">{{.LastError}}</span>
+                                <strong data-i18n="rv.errorLabel">错误</strong>： <span class="rv-last-error-text">{{.LastError}}</span>
                             </div>
                         </td>
                         <td class="rv-target">
@@ -117,7 +117,7 @@
                         <th data-i18n="rv.bindingSourceAddress">来源地址</th>
                         <th data-i18n="rv.bindingRegistryAddr">注册地址</th>
                         <th data-i18n="rv.bindingTarget">固定目标</th>
-                        <th data-i18n="rv.bindingEndpoint">访问地址 <small class="text-muted" title="根据实际入口地址调整，此处仅作为参考">(根据实际入口调整)</small></th>
+                        <th><span data-i18n="rv.bindingEndpoint">访问地址</span> <small class="text-muted" title="根据实际入口地址调整，此处仅作为参考" data-i18n-title="rv.bindingEndpointHintTitle" data-i18n="rv.bindingEndpointHint">(根据实际入口调整)</small></th>
                         <th data-i18n="rv.bindingUpdated">更新时间</th>
                         <th data-i18n="rv.bindingStatus">状态</th>
                         <th data-i18n="rv.summaryOther">操作</th>
@@ -323,7 +323,7 @@ async function pasteReverse() {
         if (proxySelect.value !== (d['registry-proxy'] || '') && d['registry-proxy']) {
             const opt = document.createElement('option');
             opt.value = d['registry-proxy'];
-            opt.textContent = d['registry-proxy'] + ' (missing)';
+            opt.textContent = d['registry-proxy'] + (typeof i18n !== 'undefined' ? i18n.t('common.missingSuffix', ' (missing)') : ' (missing)');
             proxySelect.appendChild(opt);
             proxySelect.value = d['registry-proxy'];
         }
@@ -518,14 +518,16 @@ async function pollReverseBindings(force, expectedVersion) {
         res = await fetch('./api/reverse/bindings', { signal: ctrl.signal });
         clearTimeout(timer);
     } catch (e) {
-        const msg = e.name === 'AbortError' ? '请求超时（8s）' : (e.message || '网络错误');
+        const msg = e.name === 'AbortError'
+            ? i18n.t('rv.timeout8s', '请求超时（8s）')
+            : (e.message || i18n.t('toast.networkError', '网络错误'));
         renderReverseBindings(null, msg);
         throw e;
     }
     if (!res.ok) {
         const msg = (res.status === 404)
-            ? '非注册端实例（无绑定数据）'
-            : '加载失败 (' + res.status + ')';
+            ? i18n.t('rv.nonRegistry', '非注册端实例（无绑定数据）')
+            : i18n.t('rv.loadFailedStatus', '加载失败 ({status})').replace('{status}', res.status);
         renderReverseBindings(null, msg);
         if (res.status === 404) return; // expected for non-registry instances
         throw new Error(msg);
@@ -570,6 +572,7 @@ function renderReverseBindings(bindings, errorMsg) {
                 empty.innerHTML = '<p style="color: var(--danger, #f85149);">' + escapeHtml(errorMsg) + '</p>';
             } else {
                 empty.innerHTML = '<p data-i18n="rv.noDynamicBindings">暂无动态注册客户端</p>';
+                if (typeof i18n !== 'undefined' && i18n.applyTranslations) i18n.applyTranslations(empty);
             }
         }
         return;
@@ -647,6 +650,7 @@ function renderReverseBindings(bindings, errorMsg) {
         });
     });
     tbody.innerHTML = html;
+    if (typeof i18n !== 'undefined' && i18n.applyTranslations) i18n.applyTranslations(tbody);
 }
 
 async function forceDeleteBinding(reverseID, seq) {

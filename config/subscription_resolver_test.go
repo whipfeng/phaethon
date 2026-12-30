@@ -31,3 +31,18 @@ func TestSetNodesWithoutResolverLeavesSystemDNS(t *testing.T) {
 		t.Fatal("expected nil resolver")
 	}
 }
+
+func TestSubscriptionsKeepDistinctResolvers(t *testing.T) {
+	r1 := &stubResolver{}
+	r2 := &stubResolver{}
+	s1 := &Subscription{Name: "s1", Resolver: r1}
+	s2 := &Subscription{Name: "s2", Resolver: r2}
+	s1.SetNodes([]*Proxy{{Name: "node", Server: "a.example.test", Port: 443}})
+	s2.SetNodes([]*Proxy{{Name: "node", Server: "b.example.test", Port: 443}})
+	if s1.SubProxies["node"].ServerResolver != r1 {
+		t.Fatalf("s1 node got wrong resolver: %#v", s1.SubProxies["node"].ServerResolver)
+	}
+	if s2.SubProxies["node"].ServerResolver != r2 {
+		t.Fatalf("s2 node got wrong resolver: %#v", s2.SubProxies["node"].ServerResolver)
+	}
+}

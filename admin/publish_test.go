@@ -285,6 +285,46 @@ func TestPublishDetailAndPreviewAPI(t *testing.T) {
 	}
 }
 
+func TestEditSubscriptionPreservesDNSAndOverrides(t *testing.T) {
+	initPublishTestDB(t)
+	p2pOn := true
+	if err := db.PutSubscription(&config.Subscription{
+		Name: "s1", URL: "https://example.com/sub", UserAgent: "ua/1",
+		DNS:       &config.ClashDNS{ProxyServerNameserver: []string{"https://doh.example/dns-query"}},
+		Overrides: map[string]config.LinkOverride{"H1": {P2P: &p2pOn}},
+	}); err != nil {
+		t.Fatalf("put sub: %v", err)
+	}
+	if err := db.PutSubscriptionNodes("s1", map[string]*config.Proxy{
+		"H1": {Name: "H1", Type: config.ProxyH_TUNNEL, Server: "h.example", Port: 443},
+	}); err != nil {
+		t.Fatalf("put nodes: %v", err)
+	}
+
+	s := &AdminServer{}
+	body := `{"name":"s1","url":"https://example.com/sub","interval":7200,"user-agent":"ua/2"}`
+	rec := httptest.NewRecorder()
+	s.apiSubscriptions(rec, httptest.NewRequest(http.MethodPost, "/api/subscriptions", strings.NewReader(body)))
+	if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
+		t.Fatalf("save status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	got, err := db.GetSubscription("s1")
+	if err != nil || got == nil {
+		t.Fatalf("reload subscription: %v", err)
+	}
+	if got.DNS == nil || len(got.DNS.ProxyServerNameserver) != 1 || got.DNS.ProxyServerNameserver[0] != "https://doh.example/dns-query" {
+		t.Fatalf("editing subscription dropped DNS: %+v", got.DNS)
+	}
+	ov, ok := got.Overrides["H1"]
+	if !ok || ov.P2P == nil || !*ov.P2P {
+		t.Fatalf("editing subscription dropped overrides: %+v", got.Overrides)
+	}
+	if got.UserAgent != "ua/2" {
+		t.Fatalf("user-agent = %q, want ua/2", got.UserAgent)
+	}
+}
+
 func TestSubscriptionsPageRendersBothSections(t *testing.T) {
 	initPublishTestDB(t)
 	if err := db.PutSubscription(&config.Subscription{Name: "S1", URL: "https://example.com/sub"}); err != nil {

@@ -3496,6 +3496,15 @@ func refreshSubscription(sub *config.Subscription) error {
 			if perr := db.PutSubscription(sub); perr != nil {
 				util.LogModuleWarn("system", "persist subscription dns %s failed: %v", sub.Name, perr)
 			}
+		} else if sub.DNS != nil || sub.Resolver != nil {
+			// The provider stopped declaring dns (or switched to a URI-only
+			// subscription): drop the stale resolver so this subscription falls
+			// back to system DNS instead of keeping a previous provider's DoH.
+			sub.Resolver = nil
+			sub.DNS = nil
+			if perr := db.PutSubscription(sub); perr != nil {
+				util.LogModuleWarn("system", "clear subscription dns %s failed: %v", sub.Name, perr)
+			}
 		}
 		proxies = p
 	}

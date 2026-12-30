@@ -98,6 +98,51 @@ func TestProxyResolverLookupViaDoHAndCache(t *testing.T) {
 	}
 }
 
+func TestProxyResolverInstancesDoNotShareCache(t *testing.T) {
+	newDoH := func(ip string, hits *int32) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(hits, 1)
+			raw, err := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+			if err != nil {
+				http.Error(w, "bad dns param", http.StatusBadRequest)
+				return
+			}
+			answer, err := dnsAnswer(raw, ip)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/dns-message")
+			_, _ = w.Write(answer)
+		}))
+	}
+	var hitsA, hitsB int32
+	srvA := newDoH("203.0.113.10", &hitsA)
+	defer srvA.Close()
+	srvB := newDoH("203.0.113.20", &hitsB)
+	defer srvB.Close()
+
+	rA := NewProxyResolver([]string{srvA.URL + "/dns-query"}, nil)
+	rB := NewProxyResolver([]string{srvB.URL + "/dns-query"}, nil)
+	ipsA, err := rA.LookupHost(context.Background(), "same-name.example.test")
+	if err != nil {
+		t.Fatalf("lookup A: %v", err)
+	}
+	ipsB, err := rB.LookupHost(context.Background(), "same-name.example.test")
+	if err != nil {
+		t.Fatalf("lookup B: %v", err)
+	}
+	if len(ipsA) != 1 || ipsA[0] != "203.0.113.10" {
+		t.Fatalf("A ips = %v", ipsA)
+	}
+	if len(ipsB) != 1 || ipsB[0] != "203.0.113.20" {
+		t.Fatalf("B ips = %v", ipsB)
+	}
+	if atomic.LoadInt32(&hitsA) != 1 || atomic.LoadInt32(&hitsB) != 1 {
+		t.Fatalf("expected one query per resolver, hits A=%d B=%d", hitsA, hitsB)
+	}
+}
+
 func TestProxyResolverLookupViaPlainUDP(t *testing.T) {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {

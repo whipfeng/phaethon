@@ -1,6 +1,10 @@
 package main
 
 import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
@@ -30,6 +34,56 @@ func TestProxyEndpointKey(t *testing.T) {
 	}
 	if got := proxyEndpointKey(&config.Proxy{Type: "socks5"}); got != "" {
 		t.Fatalf("server-less proxy must have no endpoint key, got %q", got)
+	}
+}
+
+type refreshStubResolver struct{}
+
+func (refreshStubResolver) LookupHost(context.Context, string) ([]string, error) {
+	return []string{"203.0.113.1"}, nil
+}
+
+func TestRefreshSubscriptionClearsStaleResolverWhenDNSRemoved(t *testing.T) {
+	initPeerTestDB(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "trojan://pw@node.example.test:443#n1\n")
+	}))
+	defer srv.Close()
+
+	sub := &config.Subscription{
+		Name:     "s",
+		URL:      srv.URL,
+		DNS:      &config.ClashDNS{ProxyServerNameserver: []string{"https://doh.example/dns-query"}},
+		Resolver: refreshStubResolver{},
+	}
+	if err := db.PutSubscription(sub); err != nil {
+		t.Fatalf("put subscription: %v", err)
+	}
+	if err := db.PutSubscriptionNodes("s", map[string]*config.Proxy{
+		"n1": {Name: "n1", Type: config.ProxyTROJAN, Server: "node.example.test", Port: 443},
+	}); err != nil {
+		t.Fatalf("put nodes: %v", err)
+	}
+
+	if err := refreshSubscription(sub); err != nil {
+		t.Fatalf("refreshSubscription: %v", err)
+	}
+	if sub.DNS != nil || sub.Resolver != nil {
+		t.Fatalf("stale DNS/resolver kept after provider removed dns: dns=%+v resolver=%#v", sub.DNS, sub.Resolver)
+	}
+	got, err := db.GetSubscription("s")
+	if err != nil || got == nil {
+		t.Fatalf("reload subscription: %v", err)
+	}
+	if got.DNS != nil {
+		t.Fatalf("stale DNS persisted in DB: %+v", got.DNS)
+	}
+	p := sub.SubProxies["n1"]
+	if p == nil {
+		t.Fatalf("refreshed node missing: %+v", sub.SubProxies)
+	}
+	if p.ServerResolver != nil {
+		t.Fatalf("refreshed node kept stale resolver: %#v", p.ServerResolver)
 	}
 }
 

@@ -4615,9 +4615,13 @@ func (s *AdminServer) apiSubscriptions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// Preserve the node pool from database if the URL did not change
+		// Preserve the node pool and provider DNS section from database if the
+		// URL did not change. Editing interval/user-agent must not silently drop
+		// the subscription-scoped DoH resolver.
 		sub.SubProxies = make(map[string]*config.Proxy)
 		if existing != nil && existing.URL == sub.URL {
+			sub.DNS = existing.DNS
+			sub.Overrides = existing.Overrides
 			existingProxies, _ := db.GetSubscriptionNodes(sub.Name)
 			if existingProxies != nil {
 				sub.SubProxies = existingProxies

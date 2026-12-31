@@ -2260,6 +2260,22 @@ func (n *Netstack) handleWriteLoopPacket(pkt *stack.PacketBuffer) bool {
 		return true
 	}
 
+	// VIP is the SNAT/conntrack transit address only; it is not bound to any
+	// NIC. A packet still addressed to VIP after reverse NAT has no valid
+	// egress and must be dropped, otherwise it would be written to the TUN
+	// and (with TUN forwarding enabled) fed back into the stack.
+	if n.meshSubnet != nil {
+		if vip := CalculateVIP(n.meshSubnet); vip != nil && dstIP.Equal(vip) {
+			if pktNum < 50 || pktNum%1000 == 0 {
+				util.LogModuleWarn("netstack", "[WRITELOOP] dropped unmatched VIP-destined pkt#%d on TUN egress: %s -> %s",
+					pktNum, srcIP, dstIP)
+			}
+			n.TunWriteDrops.Add(1)
+			pkt.DecRef()
+			return true
+		}
+	}
+
 	// Everything else is host-facing: forwarder replies (dst=hostIP/fakeIP
 	// inside the own subnet), bypass-gateway DNAT returns (dst=LAN client),
 	// DNS hijacker replies. Write to the TUN device.

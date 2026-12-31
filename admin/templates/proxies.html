@@ -1349,8 +1349,8 @@ function ensureGroupDetail(name) {
     const host = detail.querySelector('td') || detail;
     host.innerHTML = `
         <div class="group-detail-panel" data-detail-group="${escapeHtml(name)}">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem;">
-                <h4 style="margin:0;font-size:0.95rem;">${escapeHtml(name)} <span class="type-badge" style="margin-left:0.5rem;">members</span></h4>
+            <div class="detail-panel-header">
+                <div class="detail-panel-title">${escapeHtml(name)} <span class="type-badge" style="margin-left:0.5rem;">members</span></div>
                 <button class="btn btn-sm btn-outline" onclick="toggleGroupExpand('${escapeHtml(name)}')">✕ Close</button>
             </div>
             <div class="detail-loading" style="color:var(--text-muted);font-size:0.85rem;">Loading...</div>

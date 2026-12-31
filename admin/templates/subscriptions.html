@@ -363,14 +363,14 @@ function renderSubDetail(host, meta, nodes) {
     } else {
         nodes.forEach(n => {
             html += `<tr data-node="${escapeHtml(n.name)}">
-                <td><strong>${escapeHtml(n.name)}</strong></td>
-                <td><code class="type-badge type-${escapeHtml(String(n.type || '').toLowerCase())}">${escapeHtml(n.type || '-')}</code></td>
-                <td>${escapeHtml(n.server || '-')}</td>
-                <td>${escapeHtml(String(n.port || '-'))}</td>
-                <td class="proto-fields-cell">${protoFieldChips(n.fields)}</td>
-                <td class="sub-node-status">${subHealthBadge(n)}</td>
-                <td class="sub-node-latency">${n.alive && n.latencyMs ? escapeHtml(String(n.latencyMs)) + ' ms' : '-'}</td>
-                <td><button type="button" class="btn btn-sm btn-outline" onclick="testSubNode('${escapeHtml(meta.name)}', '${escapeHtml(n.name)}', this)">${escapeHtml(pubT('proxy.btnTest', 'Test'))}</button></td>
+                <td data-label="${escapeHtml(pubT('publish.nodeName', 'Node Name'))}"><strong>${escapeHtml(n.name)}</strong></td>
+                <td data-label="${escapeHtml(pubT('proxy.type', 'Type'))}"><code class="type-badge type-${escapeHtml(String(n.type || '').toLowerCase())}">${escapeHtml(n.type || '-')}</code></td>
+                <td data-label="${escapeHtml(pubT('proxy.server', 'Server'))}">${escapeHtml(n.server || '-')}</td>
+                <td data-label="${escapeHtml(pubT('proxy.port', 'Port'))}">${escapeHtml(String(n.port || '-'))}</td>
+                <td data-label="${escapeHtml(pubT('proxy.protocolFields', 'Protocol'))}" class="proto-fields-cell">${protoFieldChips(n.fields)}</td>
+                <td data-label="${escapeHtml(pubT('publish.status', 'Status'))}" class="sub-node-status">${subHealthBadge(n)}</td>
+                <td data-label="${escapeHtml(pubT('nodeViewer.latency', 'Latency'))}" class="sub-node-latency">${n.alive && n.latencyMs ? escapeHtml(String(n.latencyMs)) + ' ms' : '-'}</td>
+                <td data-label="${escapeHtml(pubT('proxy.actions', 'Actions'))}"><button type="button" class="btn btn-sm btn-outline" onclick="testSubNode('${escapeHtml(meta.name)}', '${escapeHtml(n.name)}', this)">${escapeHtml(pubT('proxy.btnTest', 'Test'))}</button></td>
             </tr>`;
         });
     }
@@ -489,13 +489,13 @@ function renderPublishNodesTable(nodes) {
         const flags = publishFlagBadge(n.p2p, 'P2P') + publishFlagBadge(n['p2p-udp'], 'P2P UDP') +
             publishFlagBadge(n.v2, 'V2') + publishFlagBadge(n.udp, 'UDP');
         html += `<tr>
-            <td><strong>${escapeHtml(n.name || '-')}</strong></td>
-            <td class="text-small">${escapeHtml(publishSourceLabel(n))}</td>
-            <td><code class="type-badge type-${escapeHtml(String(n.type || '').toLowerCase())}">${escapeHtml(n.type || '-')}</code></td>
-            <td>${escapeHtml(n.server || '-')}</td>
-            <td>${escapeHtml(String(n.port || '-'))}</td>
-            <td class="proto-fields-cell">${protoFieldChips(n.fields)}</td>
-            <td>${flags || '<span class="text-muted">-</span>'}</td>
+            <td data-label="${escapeHtml(pubT('publish.nodeName', 'Node Name'))}"><strong>${escapeHtml(n.name || '-')}</strong></td>
+            <td data-label="${escapeHtml(pubT('publish.source', 'Source'))}" class="text-small">${escapeHtml(publishSourceLabel(n))}</td>
+            <td data-label="${escapeHtml(pubT('proxy.type', 'Type'))}"><code class="type-badge type-${escapeHtml(String(n.type || '').toLowerCase())}">${escapeHtml(n.type || '-')}</code></td>
+            <td data-label="${escapeHtml(pubT('proxy.server', 'Server'))}">${escapeHtml(n.server || '-')}</td>
+            <td data-label="${escapeHtml(pubT('proxy.port', 'Port'))}">${escapeHtml(String(n.port || '-'))}</td>
+            <td data-label="${escapeHtml(pubT('proxy.protocolFields', 'Protocol'))}" class="proto-fields-cell">${protoFieldChips(n.fields)}</td>
+            <td data-label="${escapeHtml(pubT('publish.linkOptions', 'Link Options'))}">${flags || '<span class="text-muted">-</span>'}</td>
         </tr>`;
     });
     html += `</tbody></table></div>`;

@@ -303,7 +303,39 @@ func getIpInterfaceEntryAPI(luid uint64, index uint32) (*windows.MibIpInterfaceR
 	return &row, nil
 }
 
+// preserveIpInterfaceConfig copies the existing configuration fields into a
+// freshly initialized row. SetIpInterfaceEntry writes the whole row; setting a
+// single field on a zero/default row silently resets unrelated properties such
+// as weak-host flags and MTU.
+func preserveIpInterfaceConfig(row, cur *windows.MibIpInterfaceRow) {
+	row.MaxReassemblySize = cur.MaxReassemblySize
+	row.MinRouterAdvertisementInterval = cur.MinRouterAdvertisementInterval
+	row.MaxRouterAdvertisementInterval = cur.MaxRouterAdvertisementInterval
+	row.AdvertisingEnabled = cur.AdvertisingEnabled
+	row.ForwardingEnabled = cur.ForwardingEnabled
+	row.WeakHostSend = cur.WeakHostSend
+	row.WeakHostReceive = cur.WeakHostReceive
+	row.UseAutomaticMetric = cur.UseAutomaticMetric
+	row.UseNeighborUnreachabilityDetection = cur.UseNeighborUnreachabilityDetection
+	row.ManagedAddressConfigurationSupported = cur.ManagedAddressConfigurationSupported
+	row.OtherStatefulConfigurationSupported = cur.OtherStatefulConfigurationSupported
+	row.AdvertiseDefaultRoute = cur.AdvertiseDefaultRoute
+	row.RouterDiscoveryBehavior = cur.RouterDiscoveryBehavior
+	row.DadTransmits = cur.DadTransmits
+	row.BaseReachableTime = cur.BaseReachableTime
+	row.RetransmitTime = cur.RetransmitTime
+	row.PathMtuDiscoveryTimeout = cur.PathMtuDiscoveryTimeout
+	row.LinkLocalAddressBehavior = cur.LinkLocalAddressBehavior
+	row.LinkLocalAddressTimeout = cur.LinkLocalAddressTimeout
+	row.ZoneIndices = cur.ZoneIndices
+	row.SitePrefixLength = cur.SitePrefixLength
+	row.Metric = cur.Metric
+	row.NlMtu = cur.NlMtu
+	row.DisableDefaultRoutes = cur.DisableDefaultRoutes
+}
+
 // setIpInterfaceEntryAPI calls SetIpInterfaceEntry to write interface settings.
+// It performs a read-modify-write so unrelated interface properties are kept.
 //
 // On Windows 11 24H2 (build 26200+), SetIpInterfaceEntry with Family=AF_INET
 // always returns ERROR_INVALID_PARAMETER (0x57) regardless of the row contents.
@@ -312,12 +344,17 @@ func getIpInterfaceEntryAPI(luid uint64, index uint32) (*windows.MibIpInterfaceR
 // flags are per-interface (not per-family), so this correctly sets IPv4
 // weak-host state.
 func setIpInterfaceEntryAPI(luid uint64, index uint32, modify func(*windows.MibIpInterfaceRow)) error {
+	cur, err := getIpInterfaceEntryAPI(luid, index)
+	if err != nil {
+		return err
+	}
 	var row windows.MibIpInterfaceRow
 	row.Family = windows.AF_INET6
 	ret, _, _ := procInitializeIpInterfaceEntry.Call(uintptr(unsafe.Pointer(&row)))
 	if ret != 0 {
 		return fmt.Errorf("InitializeIpInterfaceEntry: 0x%x", ret)
 	}
+	preserveIpInterfaceConfig(&row, cur)
 	row.Family = windows.AF_INET
 	row.InterfaceLuid = luid
 	row.InterfaceIndex = index
@@ -340,6 +377,41 @@ func getWeakHostStateAPI(name string) (send, recv bool, err error) {
 		return false, false, err
 	}
 	return row.WeakHostSend != 0, row.WeakHostReceive != 0, nil
+}
+
+// getForwardingEnabledAPI returns whether IPv4 forwarding is enabled on the named interface.
+func getForwardingEnabledAPI(name string) (bool, error) {
+	luid, index, err := getInterfaceLUID(name)
+	if err != nil {
+		return false, err
+	}
+	row, err := getIpInterfaceEntryAPI(luid, index)
+	if err != nil {
+		return false, err
+	}
+	return row.ForwardingEnabled != 0, nil
+}
+
+// setForwardingEnabledAPI enables or disables IPv4 forwarding on the named interface.
+func setForwardingEnabledAPI(name string, v bool) error {
+	luid, index, err := getInterfaceLUID(name)
+	if err != nil {
+		return err
+	}
+	cur, err := getIpInterfaceEntryAPI(luid, index)
+	if err != nil {
+		return err
+	}
+	want := uint8(0)
+	if v {
+		want = 1
+	}
+	if cur.ForwardingEnabled == want {
+		return nil
+	}
+	return setIpInterfaceEntryAPI(luid, index, func(row *windows.MibIpInterfaceRow) {
+		row.ForwardingEnabled = want
+	})
 }
 
 // setWeakHostSendAPI sets weak-host send on the named interface.

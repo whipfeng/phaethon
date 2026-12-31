@@ -79,6 +79,12 @@ type RouteManager struct {
 	// Used to restore the original setting during teardown.
 	originalPhysicalWeakHostReceive bool
 
+	// originalPhysicalForwarding records IPv4 forwarding on the physical default
+	// interface before bypass-gateway TUN setup (Windows only). Used to restore
+	// it during teardown.
+	originalPhysicalForwarding    bool
+	hasOriginalPhysicalForwarding bool
+
 	// originalRpFilter stores the original rp_filter value of the physical
 	// default interface before TUN setup (Linux only). Used to restore the
 	// original setting during teardown.

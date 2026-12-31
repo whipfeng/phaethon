@@ -16,10 +16,11 @@ const windowsTunStatePath = "data/state/windows-tun.json"
 // windowsTunState persists the physical interface state changed by TUN setup,
 // so a crash can restore it on the next start (D19).
 type windowsTunState struct {
-	PhysicalIface string   `json:"physical_iface"`
-	TunIP         string   `json:"tun_ip"`
-	DNSServers    []string `json:"dns_servers,omitempty"`
-	WeakHostRecv  *bool    `json:"weak_host_recv,omitempty"`
+	PhysicalIface      string   `json:"physical_iface"`
+	TunIP              string   `json:"tun_ip"`
+	DNSServers         []string `json:"dns_servers,omitempty"`
+	WeakHostRecv       *bool    `json:"weak_host_recv,omitempty"`
+	PhysicalForwarding *bool    `json:"physical_forwarding,omitempty"`
 }
 
 var windowsTunStateMu sync.Mutex

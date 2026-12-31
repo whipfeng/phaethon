@@ -125,6 +125,13 @@ func CleanupResidual() {
 			util.LogModuleInfo("cleanup", "restored weak-host receive on %s to %v", st.PhysicalIface, *st.WeakHostRecv)
 		}
 	}
+	if hasState && st.PhysicalForwarding != nil && st.PhysicalIface != "" {
+		if err := setForwardingEnabledAPI(st.PhysicalIface, *st.PhysicalForwarding); err != nil {
+			util.LogModuleWarn("cleanup", "restore IPv4 forwarding on %s fail: %v", st.PhysicalIface, err)
+		} else {
+			util.LogModuleInfo("cleanup", "restored IPv4 forwarding on %s to %v", st.PhysicalIface, *st.PhysicalForwarding)
+		}
+	}
 
 	// Restore the original physical DNS instead of blindly resetting to DHCP.
 	// Only when a residual TUN adapter was found: otherwise TUN never ran and

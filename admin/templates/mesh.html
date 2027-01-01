@@ -51,9 +51,8 @@
             <div class="mesh-section-header" data-collapse data-collapsed="1" data-collapse-load="loadMeshIdentity">
                 <span class="collapse-icon" style="transform:rotate(90deg);">▶</span>
                 <h4 data-i18n="mesh.nodeIdentity">Node Identity</h4>
-                <button onclick="openMeshIdentityModal()" class="btn btn-primary btn-sm" data-i18n="common.edit">编辑</button>
             </div>
-            <p class="text-muted" style="margin-bottom:1rem;" data-i18n="mesh.nodeIdentityHelp">Changing node-id will change this node's identity in the mesh network. Other nodes will need to rediscover this node.</p>
+            <p class="text-muted" style="margin-bottom:1rem;" data-i18n="mesh.nodeIdentityHelp">Node identity is determined by the identity/ certificate CN and authorization policy; read-only here. Changes require certificate rotation or a policy update.</p>
             <div class="form-group">
                 <label data-i18n="mesh.nodeId">Node ID</label>
                 <div class="text-muted" style="font-family:monospace;" id="mesh-identity-nodeid-view">-</div>
@@ -330,31 +329,6 @@
         </div>
     </div>
 
-    <!-- Node Identity Modal -->
-    <div id="mesh-identity-modal" class="modal hidden">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h3 data-i18n="mesh.nodeIdentity">Node Identity</h3>
-                <button onclick="closeMeshIdentityModal()" class="close-btn">&times;</button>
-            </div>
-            <form id="mesh-identity-form" onsubmit="saveMeshIdentity(event)">
-                <div class="form-group">
-                    <label data-i18n="mesh.nodeId">Node ID</label>
-                    <input type="text" id="mesh-identity-nodeid" class="form-control" placeholder="e.g., my-node-001">
-                </div>
-                <div class="form-group">
-                    <label data-i18n="mesh.subnet">Subnet</label>
-                    <input type="text" id="mesh-identity-subnet" class="form-control" placeholder="e.g., 100.75.0.0/16">
-                </div>
-                <p class="text-muted" data-i18n="mesh.nodeIdentityHelp">Changing node-id will change this node's identity in the mesh network. Other nodes will need to rediscover this node.</p>
-                <div class="form-actions">
-                    <button type="button" onclick="closeMeshIdentityModal()" class="btn btn-outline" data-i18n="common.cancel">取消</button>
-                    <button type="submit" class="btn btn-primary" data-i18n="common.save">保存</button>
-                </div>
-            </form>
-        </div>
-    </div>
-
     <!-- TCP Keepalive Modal -->
     <div id="mesh-keepalive-modal" class="modal hidden">
         <div class="modal-content">
@@ -396,11 +370,10 @@
         fetchMeshStatus();
     }
 
-    // Mesh Identity (Foundational Settings)
-    // Tracks the identity last loaded from the server; saveMeshIdentity uses it
-    // to detect node-id/subnet edits and gate them behind a restart confirm.
+    // Mesh Identity (Foundational Settings) — read-only: nodeID comes from
+    // identity/node.crt CN and subnet is pinned by the signed authorization
+    // policy. Changes go through certificate rotation / policy issuance.
     var currentMeshIdentity = { nodeID: '', subnet: '' };
-    var meshIdentityLoaded = false;
 
     async function loadMeshIdentity() {
         try {
@@ -409,121 +382,12 @@
             const mesh = await res.json();
             currentMeshIdentity.nodeID = mesh['node-id'] || '';
             currentMeshIdentity.subnet = mesh.subnet || '';
-            document.getElementById('mesh-identity-nodeid').value = currentMeshIdentity.nodeID;
-            document.getElementById('mesh-identity-subnet').value = currentMeshIdentity.subnet;
             document.getElementById('mesh-identity-nodeid-view').textContent = currentMeshIdentity.nodeID || '-';
             document.getElementById('mesh-identity-subnet-view').textContent = currentMeshIdentity.subnet || '-';
-            meshIdentityLoaded = true;
         } catch (err) {
             console.error('Failed to load mesh identity:', err);
         }
     }
-
-    window.openMeshIdentityModal = async function() {
-        // The section is lazy-loaded on expand; opening Edit directly must still
-        // show current values, so fetch on first open if never loaded.
-        if (!meshIdentityLoaded) await loadMeshIdentity();
-        document.getElementById('mesh-identity-nodeid').value = currentMeshIdentity.nodeID;
-        document.getElementById('mesh-identity-subnet').value = currentMeshIdentity.subnet;
-        document.getElementById('mesh-identity-modal').classList.remove('hidden');
-    };
-
-    window.closeMeshIdentityModal = function() {
-        document.getElementById('mesh-identity-modal').classList.add('hidden');
-    };
-
-    window.saveMeshIdentity = async function(event) {
-        if (event) event.preventDefault();
-        const form = document.getElementById('mesh-identity-form');
-        const btn = form ? form.querySelector('button[type="submit"]') : null;
-        const originalText = btn ? btn.textContent : '';
-        const originalDisabled = btn ? btn.disabled : false;
-
-        const nodeid = document.getElementById('mesh-identity-nodeid').value.trim();
-        const subnet = document.getElementById('mesh-identity-subnet').value.trim();
-        const statusEl = document.getElementById('mesh-identity-status');
-
-        if (!nodeid) {
-            statusEl.textContent = typeof i18n !== 'undefined' ? i18n.t('mesh.nodeIdRequired') : 'Node ID is required';
-            statusEl.style.color = 'var(--danger)';
-            return;
-        }
-
-        if (btn) {
-            btn.disabled = true;
-            btn.textContent = i18n.t('common.processing') || 'Processing...';
-        }
-
-        const doSave = async () => {
-            statusEl.textContent = typeof i18n !== 'undefined' ? i18n.t('common.saving') : 'Saving...';
-            statusEl.style.color = 'var(--text-muted)';
-            try {
-                const res = await fetch('./api/config/mesh', {
-                    method: 'PUT',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({'node-id': nodeid, subnet: subnet})
-                });
-                const data = await res.json();
-                if (!res.ok) {
-                    throw new Error(data.error || 'Save failed');
-                }
-                closeMeshIdentityModal();
-
-                // Check if restart is required
-                if (data.restart_required) {
-                    statusEl.textContent = (typeof i18n !== 'undefined' ? i18n.t('mesh.restartScheduled') : 'Saved, node restarting to apply new identity') + ': ' + data.restart_required;
-                    statusEl.style.color = 'var(--warning)';
-                    // The node exits ~2s after this response and the watchdog
-                    // restarts it; reload status a bit later to catch the new identity.
-                    setTimeout(() => {
-                        fetchMeshStatus();
-                        loadMeshIdentity();
-                        statusEl.textContent = '';
-                    }, 8000);
-                } else {
-                    statusEl.textContent = typeof i18n !== 'undefined' ? i18n.t('common.saved') : 'Saved';
-                    statusEl.style.color = 'var(--success)';
-                    setTimeout(() => {
-                        fetchMeshStatus();
-                        loadMeshIdentity();
-                        statusEl.textContent = '';
-                    }, 3000);
-                }
-            } catch (err) {
-                statusEl.textContent = (typeof i18n !== 'undefined' ? i18n.t('common.saveFailed') : 'Save failed') + ': ' + err.message;
-                statusEl.style.color = 'var(--danger)';
-            } finally {
-                if (btn) {
-                    btn.disabled = originalDisabled;
-                    btn.textContent = originalText;
-                }
-            }
-        };
-
-        // Identity edits (node-id / subnet) restart the node after save
-        // (design §3.3). Confirm via the styled modal; cancel aborts
-        // without saving.
-        const identityChanged = nodeid !== currentMeshIdentity.nodeID || subnet !== currentMeshIdentity.subnet;
-        if (identityChanged) {
-            showConfirm(
-                (typeof i18n !== 'undefined' ? i18n.t('mesh.identityRestartConfirm') : null) ||
-                'Node ID / subnet change requires a node restart.\nThe node will restart automatically a few seconds after saving.\n\nSave and restart now?',
-                doSave,
-                () => {
-                    statusEl.textContent = typeof i18n !== 'undefined' ? i18n.t('common.cancelled') : 'Cancelled, not saved';
-                    statusEl.style.color = 'var(--text-muted)';
-                    if (btn) {
-                        btn.disabled = originalDisabled;
-                        btn.textContent = originalText;
-                    }
-                }
-            );
-        } else {
-            await doSave();
-        }
-    };
 
     // TCP Keepalive Settings
     var currentKeepalive = { idle: 30, interval: 10, count: 3 };

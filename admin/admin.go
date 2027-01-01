@@ -2463,6 +2463,12 @@ func (s *AdminServer) apiConfigMesh(w http.ResponseWriter, r *http.Request) {
 				httpError(w, err.Error(), http.StatusBadRequest)
 				return
 			}
+			// 身份已部署：subnet 由签名授权策略绑定，本地改名会被邻居拒收。
+			if id := identity.Current(); id != nil &&
+				identity.CanonicalCIDR(meshCfg.Subnet) != identity.CanonicalCIDR(subnet) {
+				httpError(w, "identity/ 已部署：subnet 由授权策略决定，修改请走 policy/换证流程", http.StatusBadRequest)
+				return
+			}
 			meshCfg.Subnet = subnet
 		}
 		if network, ok := updates["network"].(string); ok && network != "" {

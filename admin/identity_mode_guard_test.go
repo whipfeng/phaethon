@@ -94,10 +94,18 @@ func TestMeshConfigNodeIDGuard(t *testing.T) {
 		t.Fatalf("persisted policy-mode = %+v, err=%v", persisted, err)
 	}
 
-	// 节点网段可任意规划：不在 network 池内（100.0.0.0/8）也应接受。
+	// identity/ 已部署时 subnet 由授权策略绑定：修改 → 400。
 	body, _ = json.Marshal(map[string]interface{}{
 		"subnet": "10.0.0.0/16",
 	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/config/mesh", bytes.NewReader(body)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT subnet change with identity: status %d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+
+	// 未部署 identity 时节点网段可任意规划：不在 network 池内（100.0.0.0/8）也应接受。
+	identity.SetCurrent(nil)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/config/mesh", bytes.NewReader(body)))
 	if rec.Code != http.StatusOK {

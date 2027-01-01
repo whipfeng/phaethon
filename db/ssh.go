@@ -50,14 +50,12 @@ func PutSSHConfig(cfg *SSHConfig) error {
 
 // GetSSHHostKey 读取 PEM 编码的 SSH host private key。
 func GetSSHHostKey() ([]byte, error) {
-	var pemBytes []byte
-	err := Get(BucketSSH, sshHostKeyItem, &pemBytes)
-	return pemBytes, err
+	return getSecretBytes(BucketSSH, sshHostKeyItem)
 }
 
 // PutSSHHostKey 保存 PEM 编码的 SSH host private key。
 func PutSSHHostKey(pemBytes []byte) error {
-	return Put(BucketSSH, sshHostKeyItem, pemBytes)
+	return putSecretBytes(BucketSSH, sshHostKeyItem, pemBytes)
 }
 
 // ListSSHKeys 列出全部 authorized 公钥。

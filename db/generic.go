@@ -15,13 +15,13 @@ func ListBucketKeys(bucket string) ([]string, error) {
 		if b == nil {
 			return fmt.Errorf("bucket %s not found", bucket)
 		}
-		
+
 		return b.ForEach(func(k, v []byte) error {
 			keys = append(keys, string(k))
 			return nil
 		})
 	})
-	
+
 	return keys, err
 }
 
@@ -33,28 +33,34 @@ func GetRawKeyValue(bucket, key string) ([]byte, error) {
 		if b == nil {
 			return fmt.Errorf("bucket %s not found", bucket)
 		}
-		
+
 		v := b.Get([]byte(key))
 		if v == nil {
 			return ErrNotFound
 		}
-		
+
 		value = make([]byte, len(v))
 		copy(value, v)
 		return nil
 	})
-	
-	return value, err
+	if err != nil {
+		return nil, err
+	}
+	return openRecord([]byte(bucket), []byte(key), value)
 }
 
 // PutRawKeyValue sets a raw key-value pair in a bucket
 func PutRawKeyValue(bucket, key string, value []byte) error {
+	sealed, err := sealRecord([]byte(bucket), []byte(key), value)
+	if err != nil {
+		return err
+	}
 	return Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(bucket))
 		if err != nil {
 			return err
 		}
-		return b.Put([]byte(key), value)
+		return b.Put([]byte(key), sealed)
 	})
 }
 

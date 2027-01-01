@@ -33,19 +33,12 @@ type PortBinding struct {
 
 // GetSessionSecret 获取 admin 会话密钥
 func GetSessionSecret() ([]byte, error) {
-	secret, err := getView[[]byte](BucketRuntimeState, []byte("session-secret"))
-	if err != nil {
-		return nil, err
-	}
-	if secret == nil {
-		return nil, nil
-	}
-	return *secret, nil
+	return getSecretBytes(BucketRuntimeState, []byte("session-secret"))
 }
 
 // PutSessionSecret 存储 admin 会话密钥
 func PutSessionSecret(secret []byte) error {
-	return Put(BucketRuntimeState, []byte("session-secret"), secret)
+	return putSecretBytes(BucketRuntimeState, []byte("session-secret"), secret)
 }
 
 // GetTLSCertificate 获取自动生成的 TLS 证书
@@ -67,19 +60,12 @@ func PutTLSCertificate(cert []byte) error {
 
 // GetTLSKey 获取自动生成的 TLS 私钥
 func GetTLSKey() ([]byte, error) {
-	key, err := getView[[]byte](BucketRuntimeState, []byte("tls-key"))
-	if err != nil {
-		return nil, err
-	}
-	if key == nil {
-		return nil, nil
-	}
-	return *key, nil
+	return getSecretBytes(BucketRuntimeState, []byte("tls-key"))
 }
 
 // PutTLSKey 存储自动生成的 TLS 私钥
 func PutTLSKey(key []byte) error {
-	return Put(BucketRuntimeState, []byte("tls-key"), key)
+	return putSecretBytes(BucketRuntimeState, []byte("tls-key"), key)
 }
 
 // GetDHCPLenses 获取所有 DHCP 租约

@@ -247,10 +247,10 @@ func readPasswordSilent(reader *bufio.Reader, out io.Writer, silentPassword bool
 // InitConfigs 在单个事务中写入 Admin 与 Mesh 初始配置。
 func InitConfigs(admin *config.AdminConfig, mesh *config.MeshConfig) error {
 	return Update(func(tx *bolt.Tx) error {
-		if err := putJSON(tx.Bucket(BucketAdminConfig), keyAdmin, admin); err != nil {
+		if err := putJSON(tx.Bucket(BucketAdminConfig), BucketAdminConfig, keyAdmin, admin); err != nil {
 			return err
 		}
-		return putJSON(tx.Bucket(BucketMeshConfig), keyMesh, mesh)
+		return putJSON(tx.Bucket(BucketMeshConfig), BucketMeshConfig, keyMesh, mesh)
 	})
 }
 

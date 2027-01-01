@@ -1052,6 +1052,14 @@ func main() {
 	}
 	defer db.Close()
 
+	// 首次携带数据库密钥启动：把存量明文敏感字段重写为密文并压缩清除
+	// 旧明文页残留（docs/plans/db-field-encryption-design.md）。
+	if err := db.EnsureEncryptedAtRest(); err != nil {
+		util.LogModuleError("system", " 数据库字段加密迁移失败: %v", err)
+		fmt.Fprintf(os.Stderr, "数据库字段加密迁移失败: %v\n", err)
+		os.Exit(1)
+	}
+
 	// Sensitive-at-rest check: the DB and legacy config may contain proxy
 	// private keys/passwords. The data directory is the boundary; do not leave
 	// these files group/world readable on Unix. Windows ACLs are deployment-side.

@@ -15,12 +15,16 @@ var BucketPeerTokens = []byte("peer-tokens")
 // base64 字符串，读回的 token 与明文不符导致认证 401（2026-11-30 实锤）。
 // 这里直接用 bolt 原生写原始字节。
 func PutPeerToken(node, token string) error {
+	stored, err := sealRawBytes(BucketPeerTokens, []byte(node), []byte(token))
+	if err != nil {
+		return err
+	}
 	return globalDB.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists(BucketPeerTokens)
 		if err != nil {
 			return err
 		}
-		return b.Put([]byte(node), []byte(token))
+		return b.Put([]byte(node), stored)
 	})
 }
 
@@ -33,7 +37,14 @@ func GetPeerToken(node string) (string, error) {
 			return nil
 		}
 		v := b.Get([]byte(node))
-		token = string(v)
+		if v == nil {
+			return nil
+		}
+		plain, derr := openRawBytes(BucketPeerTokens, []byte(node), v)
+		if derr != nil {
+			return derr
+		}
+		token = string(plain)
 		return nil
 	})
 	return token, err
@@ -53,7 +64,11 @@ func ListPeerTokens() (map[string]string, error) {
 			return nil
 		}
 		return b.ForEach(func(k, v []byte) error {
-			result[string(k)] = string(v)
+			plain, err := openRawBytes(BucketPeerTokens, k, v)
+			if err != nil {
+				return err
+			}
+			result[string(k)] = string(plain)
 			return nil
 		})
 	})

@@ -82,13 +82,17 @@ func configBuckets() [][]byte {
 
 // Init 初始化数据库
 func Init(dbPath string) error {
-	var err error
-
 	// 检查数据库是否存在
-	_, err = os.Stat(dbPath)
+	_, err := os.Stat(dbPath)
 	dbExists = !os.IsNotExist(err)
+	currentDBPath = dbPath
+	return openDBFile(dbPath)
+}
 
-	// 打开数据库
+// openDBFile 打开数据库、确保 bucket 存在并初始化字段加密状态。
+// 供 Init 与压缩清理后的重新打开复用。
+func openDBFile(dbPath string) error {
+	var err error
 	globalDB, err = bolt.Open(dbPath, 0600, &bolt.Options{
 		Timeout: 1 * time.Second,
 	})
@@ -110,19 +114,25 @@ func Init(dbPath string) error {
 		}
 		return nil
 	})
-
 	if err != nil {
-		globalDB.Close()
+		_ = globalDB.Close()
 		return err
 	}
 
+	if err := initCrypto(globalDB); err != nil {
+		_ = globalDB.Close()
+		setCryptoState(nil, "")
+		return err
+	}
 	return nil
 }
 
 // Close 关闭数据库
 func Close() error {
 	if globalDB != nil {
-		return globalDB.Close()
+		err := globalDB.Close()
+		setCryptoState(nil, "")
+		return err
 	}
 	return nil
 }
@@ -144,6 +154,10 @@ func Put(bucket, key []byte, value interface{}) error {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return fmt.Errorf("序列化失败: %w", err)
+	}
+	data, err = sealRecord(bucket, key, data)
+	if err != nil {
+		return err
 	}
 
 	err = globalDB.Update(func(tx *bolt.Tx) error {
@@ -172,6 +186,10 @@ func Get(bucket, key []byte, dest interface{}) error {
 		data := b.Get(key)
 		if data == nil {
 			return ErrNotFound
+		}
+		data, err := openRecord(bucket, key, data)
+		if err != nil {
+			return err
 		}
 
 		return json.Unmarshal(data, dest)
@@ -206,7 +224,7 @@ func Delete(bucket, key []byte) error {
 	return nil
 }
 
-// ForEach 遍历 bucket 中的所有键值对
+// ForEach 遍历 bucket 中的所有键值对（值已按加密策略解密）。
 func ForEach(bucket []byte, fn func(k, v []byte) error) error {
 	return globalDB.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucket)
@@ -214,6 +232,12 @@ func ForEach(bucket []byte, fn func(k, v []byte) error) error {
 			return fmt.Errorf("bucket %s 不存在", string(bucket))
 		}
 
-		return b.ForEach(fn)
+		return b.ForEach(func(k, v []byte) error {
+			opened, err := openRecord(bucket, k, v)
+			if err != nil {
+				return err
+			}
+			return fn(k, opened)
+		})
 	})
 }

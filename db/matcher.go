@@ -195,7 +195,7 @@ func BuildRuleMatcher() (*RuleMatcher, error) {
 		cb := tx.Bucket(BucketMeshConfig)
 		if cb != nil {
 			var mesh config.MeshConfig
-			if present, err := readScalarInto(cb, keyMesh, &mesh); err != nil {
+			if present, err := readScalarInto(cb, BucketMeshConfig, keyMesh, &mesh); err != nil {
 				return err
 			} else if present {
 				m.mesh = &mesh

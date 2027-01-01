@@ -24,10 +24,14 @@ const KeyRebuilt = "__rebuilt__"
 
 // ===== 事务内 JSON 读写（调用方负责事务生命周期）=====
 
-func putJSON(b *bolt.Bucket, key []byte, v interface{}) error {
+func putJSON(b *bolt.Bucket, bucket, key []byte, v interface{}) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("序列化 %s 失败: %w", key, err)
+	}
+	data, err = sealRecord(bucket, key, data)
+	if err != nil {
+		return err
 	}
 	return b.Put(key, data)
 }
@@ -43,6 +47,10 @@ func getTx[T any](tx *bolt.Tx, bucket, key []byte) (*T, error) {
 	if data == nil {
 		return nil, ErrNotFound
 	}
+	data, err := openRecord(bucket, key, data)
+	if err != nil {
+		return nil, err
+	}
 	var v T
 	if err := json.Unmarshal(data, &v); err != nil {
 		return nil, fmt.Errorf("解析 %s/%s 失败: %w", string(bucket), key, err)
@@ -57,8 +65,12 @@ func listTx[T any](tx *bolt.Tx, bucket []byte) ([]*T, error) {
 	}
 	var out []*T
 	err := b.ForEach(func(k, v []byte) error {
+		opened, err := openRecord(bucket, k, v)
+		if err != nil {
+			return err
+		}
 		var e T
-		if err := json.Unmarshal(v, &e); err != nil {
+		if err := json.Unmarshal(opened, &e); err != nil {
 			return fmt.Errorf("解析 %s/%s 失败: %w", string(bucket), k, err)
 		}
 		out = append(out, &e)
@@ -426,7 +438,7 @@ func putNextIDTx(tx *bolt.Tx, id uint64) error {
 	if b == nil {
 		return fmt.Errorf("bucket %s 不存在", string(BucketRules))
 	}
-	return putJSON(b, KeyNextID, id)
+	return putJSON(b, BucketRules, KeyNextID, id)
 }
 
 // getOrderTx 读取规则顺序列表（事务内）
@@ -452,7 +464,7 @@ func putOrderTx(tx *bolt.Tx, order []uint64) error {
 	if b == nil {
 		return fmt.Errorf("bucket %s 不存在", string(BucketRules))
 	}
-	return putJSON(b, KeyOrder, order)
+	return putJSON(b, BucketRules, KeyOrder, order)
 }
 
 // getRuleByIDTx 读取单条规则（事务内）
@@ -478,7 +490,7 @@ func putRuleByIDTx(tx *bolt.Tx, id uint64, rule string) error {
 	if b == nil {
 		return fmt.Errorf("bucket %s 不存在", string(BucketRules))
 	}
-	return putJSON(b, ruleKey(id), rule)
+	return putJSON(b, BucketRules, ruleKey(id), rule)
 }
 
 // deleteRuleByIDTx 删除单条规则（事务内）
@@ -706,10 +718,14 @@ func listRules() ([]string, error) {
 }
 
 // readScalarInto 读取标量配置节。key 不存在返回 (false, nil) 且不改 dest。
-func readScalarInto(cb *bolt.Bucket, key []byte, dest interface{}) (bool, error) {
+func readScalarInto(cb *bolt.Bucket, bucket, key []byte, dest interface{}) (bool, error) {
 	data := cb.Get(key)
 	if data == nil {
 		return false, nil
+	}
+	data, err := openRecord(bucket, key, data)
+	if err != nil {
+		return true, err
 	}
 	if err := json.Unmarshal(data, dest); err != nil {
 		return true, fmt.Errorf("解析 %s 失败: %w", key, err)

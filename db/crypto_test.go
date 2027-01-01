@@ -484,10 +484,7 @@ func TestCryptoAADBindsRecordPath(t *testing.T) {
 	}
 }
 
-func TestCryptoKeyFilePermissionsUnix(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("unix permission check not applicable on windows")
-	}
+func TestCryptoKeyFileReadableRegardlessOfMode(t *testing.T) {
 	clearDBKeyEnv(t)
 	dir := t.TempDir()
 	keyPath := filepath.Join(dir, "db.key")
@@ -497,21 +494,13 @@ func TestCryptoKeyFilePermissionsUnix(t *testing.T) {
 	}
 	t.Setenv("PHAETHON_DB_KEY_FILE", keyPath)
 	dbPath := filepath.Join(dir, "perm.db")
-	if err := Init(dbPath); err == nil {
-		Close()
-		t.Fatalf("Init should reject world-readable key file")
-	}
-	if err := os.Chmod(keyPath, 0600); err != nil {
-		t.Fatalf("chmod key: %v", err)
-	}
 	if err := Init(dbPath); err != nil {
-		t.Fatalf("Init with 0600 key file: %v", err)
+		t.Fatalf("Init should accept readable key file without mode check: %v", err)
 	}
 	defer Close()
 	if !cryptoEnabled() {
 		t.Fatalf("crypto should be enabled with key file")
 	}
-	// sanity: writes work
 	if err := PutProxy(&config.Proxy{Name: "p1", Type: "trojan", Server: "10.0.0.1", Port: 443, Password: testProxySecret}); err != nil {
 		t.Fatalf("PutProxy: %v", err)
 	}
@@ -519,5 +508,6 @@ func TestCryptoKeyFilePermissionsUnix(t *testing.T) {
 		t.Fatalf("GetProxy: %v %+v", err, got)
 	}
 	// ensure unused import guard
+	_ = runtime.GOOS
 	_ = time.Second
 }

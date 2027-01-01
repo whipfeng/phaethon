@@ -143,9 +143,7 @@ func loadDBKey() ([]byte, string, error) {
 	if fi.IsDir() {
 		return nil, path, fmt.Errorf("数据库密钥路径 %s 是目录", path)
 	}
-	if err := checkDBKeyFilePerms(fi, path); err != nil {
-		return nil, path, err
-	}
+	// 密钥文件权限由部署侧负责；应用只要求可读，不做权限位检查。
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, path, fmt.Errorf("读取数据库密钥文件 %s 失败: %w", path, err)

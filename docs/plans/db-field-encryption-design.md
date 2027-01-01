@@ -40,10 +40,11 @@ bbolt 数据库（`data/<app>.db`）当前以明文保存代理密码、token、
   1. 环境变量 `PHAETHON_DB_KEY`
   2. 环境变量 `PHAETHON_DB_KEY_FILE` 指定的文件（显式指定但不存在/无效 → 启动失败）
   3. 平台默认文件（不存在 → 明文模式）：
-     - Unix: `/etc/phaethon/db.key`
+     - Unix/macOS: 用户配置目录 `phaethon/db.key`（Linux `~/.config/phaethon/db.key`，macOS `~/Library/Application Support/phaethon/db.key`，受 `XDG_CONFIG_HOME` 影响）
      - Windows: `%ProgramData%\phaethon\db.key`（回退 `C:\ProgramData\phaethon\db.key`）
-- Unix 下密钥文件权限不得包含 group/other 位（要求 0600/0400），否则拒绝启动。
-- 密钥文件生成本人负责，例如：`openssl rand -base64 32 > /etc/phaethon/db.key && chmod 600 ...`。
+- 应用只要求密钥文件可读，**不做文件/目录权限位检查**：权限与 ACL 由部署侧负责。
+  拿到密钥即可解密库，这是本方案的威胁模型边界（应用层加密不防宿主权限/密钥泄露）。
+- 密钥文件由部署侧生成与保管，例如 Linux：`mkdir -p ~/.config/phaethon && openssl rand -base64 32 > ~/.config/phaethon/db.key && chmod 600 ...`。
 
 ### 3.2 算法与格式
 
@@ -145,5 +146,6 @@ FakeIP、规则、代理组、解析器、版本/审计/任务等无凭据数据
 
 - 密钥丢失 → 已加密字段不可恢复：备份密钥与数据库分开保管，密钥按节点独立生成或统一管理。
 - 密钥与库同包泄露 → 加密失效：部署纪律要求密钥不进备份/升级包/仓库。
+- 密钥文件放在 dataDir 之外即可（不得与 DB 同目录/同备份/同镜像打包）；不依赖路径隐藏或应用内权限检查。
 - 启用后回滚旧版本 → 凭据字段不可用：启用前确认版本满足要求，启用后禁止回退到旧二进制。
 - 压缩期间需要约 2 倍 DB 的临时磁盘空间；失败自动重试，不影响服务启动（已重加密生效）。

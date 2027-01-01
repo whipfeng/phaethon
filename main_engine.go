@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -160,6 +161,9 @@ func startEngine(meshMgr *mesh.MeshManager, meshConfig *config.MeshConfig, admin
 		dialer.GlobalNetstackDialWithModeBFunc = func(network, addr string, clientAddr string, inbound string, mapping *config.Mapping) (net.Conn, error) {
 			return ns.NetDialWithModeB(network, addr, clientAddr, inbound, mapping, modeBTable)
 		}
+		dialer.GlobalNetstackDialWithModeBContextFunc = func(ctx context.Context, network, addr string, clientAddr string, inbound string, mapping *config.Mapping) (net.Conn, error) {
+			return ns.NetDialWithModeBContext(ctx, network, addr, clientAddr, inbound, mapping, modeBTable)
+		}
 		dialer.GlobalNetstackDialV2Func = ns.NetDialV2
 		dialer.GlobalDNSResolverFunc = ns.ResolveDomain
 		dialer.GlobalRemoteDNSResolverFunc = ns.ResolveDomainViaDNS
@@ -191,14 +195,15 @@ func startEngine(meshMgr *mesh.MeshManager, meshConfig *config.MeshConfig, admin
 
 		nodeSubnet := meshMgr.GetNodeSubnet()
 		connHandler = handler.NewConnectionHandler(handler.ConnectionHandlerConfig{
-			FakeIP:           meshMgr.GetFakeIPPool(),
-			LocalMeshNodeID:  meshMgr.GetNodeID(),
-			LocalMeshVIPs:    localMeshVIPsMap,
-			AdminHandler:     adminHandler,
-			ModeBTable:       modeBTable,
-			TUNConfig:        tunConfig,
-			MeshNetwork:      meshMgr.GetNetwork(),
-			IsMeshIP:         ns.IsMeshIP,
+			FakeIP:            meshMgr.GetFakeIPPool(),
+			LocalMeshNodeID:   meshMgr.GetNodeID(),
+			LocalMeshVIPs:     localMeshVIPsMap,
+			AdminHandler:      adminHandler,
+			ModeBTable:        modeBTable,
+			TUNConfig:         tunConfig,
+			MeshNetwork:       meshMgr.GetNetwork(),
+			IsMeshIP:          ns.IsMeshIP,
+			IsMeshUnreachable: ns.IsMeshUnreachable,
 			// Local console/SSH services accept only this node's own subnet.
 			IsLocalSubnetIP:  func(ip net.IP) bool { return nodeSubnet != nil && nodeSubnet.Contains(ip) },
 			ResolveForDirect: engine.ResolveForDirect,

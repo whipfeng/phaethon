@@ -132,6 +132,115 @@ func TestManagerEnsureBackoff(t *testing.T) {
 	}
 }
 
+func waitEnsureDials(t *testing.T, dials *atomic.Int32, want int32) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for dials.Load() < want && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := dials.Load(); got != want {
+		t.Fatalf("dials=%d want %d", got, want)
+	}
+}
+
+func waitEnsureIdle(t *testing.T, mgr *Manager, peer string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mgr.mu.Lock()
+		_, busy := mgr.sessions[peer]
+		mgr.mu.Unlock()
+		if !busy {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("in-flight handshake placeholder for %s not cleared", peer)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestManagerEnsureSingleFlightConcurrent(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var dials atomic.Int32
+	now := time.Unix(1000, 0)
+	mgr := NewManager(ManagerConfig{
+		Dial: func(context.Context, string) (net.Conn, error) {
+			if dials.Add(1) == 1 {
+				started <- struct{}{}
+			}
+			<-release
+			return nil, errors.New("refused")
+		},
+		ConfigForPeer: func(string) (HandshakeConfig, error) { return HandshakeConfig{}, nil },
+		Now:           func() time.Time { return now },
+	})
+
+	mgr.Ensure("nodeB")
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dial did not start")
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mgr.Ensure("nodeB")
+		}()
+	}
+	wg.Wait()
+	time.Sleep(50 * time.Millisecond)
+	if dials.Load() != 1 {
+		t.Fatalf("concurrent Ensure dials=%d want 1", dials.Load())
+	}
+	close(release)
+	waitEnsureIdle(t, mgr, "nodeB")
+	mgr.Ensure("nodeB")
+	time.Sleep(50 * time.Millisecond)
+	if dials.Load() != 1 {
+		t.Fatalf("backoff dials=%d want 1", dials.Load())
+	}
+}
+
+func TestManagerEnsureExponentialBackoff(t *testing.T) {
+	var dials atomic.Int32
+	now := time.Unix(1000, 0)
+	mgr := NewManager(ManagerConfig{
+		Dial: func(context.Context, string) (net.Conn, error) {
+			dials.Add(1)
+			return nil, errors.New("refused")
+		},
+		ConfigForPeer: func(string) (HandshakeConfig, error) { return HandshakeConfig{}, nil },
+		Now:           func() time.Time { return now },
+	})
+
+	mgr.Ensure("nodeB")
+	waitEnsureDials(t, &dials, 1)
+	waitEnsureIdle(t, mgr, "nodeB")
+
+	for i := 0; i < 7; i++ {
+		delay := ensureBackoff << i
+		if delay > ensureBackoffMax {
+			delay = ensureBackoffMax
+		}
+		// Before the backoff expires, Ensure must be a no-op.
+		now = now.Add(delay - time.Millisecond)
+		mgr.Ensure("nodeB")
+		time.Sleep(20 * time.Millisecond)
+		if got := dials.Load(); got != int32(i+1) {
+			t.Fatalf("step %d: early Ensure dialed: dials=%d want %d", i, got, i+1)
+		}
+		// Once expired, the next Ensure dials exactly once more.
+		now = now.Add(time.Millisecond)
+		mgr.Ensure("nodeB")
+		waitEnsureDials(t, &dials, int32(i+2))
+		waitEnsureIdle(t, mgr, "nodeB")
+	}
+}
+
 func TestManagerRekeyAndRetired(t *testing.T) {
 	caKey, ca := newCA(t)
 	certA := issueCert(t, caKey, ca, "nodeA")

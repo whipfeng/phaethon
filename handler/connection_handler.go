@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,6 +71,10 @@ type ConnectionHandler struct {
 
 	// Callback functions
 	isMeshIP func(ip net.IP) bool
+	// isMeshUnreachable reports whether ip belongs to a mesh subnet that
+	// currently has no usable next-hop route (offline peer / unconverged
+	// topology). Such destinations must be rejected before any dial.
+	isMeshUnreachable func(ip net.IP) bool
 	// isLocalSubnetIP reports whether ip belongs to a subnet owned by THIS
 	// node. Only these addresses may be served locally: a mesh address owned by
 	// another node must never be terminated by our console just because the
@@ -81,33 +86,35 @@ type ConnectionHandler struct {
 
 // ConnectionHandlerConfig holds the configuration for creating a ConnectionHandler.
 type ConnectionHandlerConfig struct {
-	FakeIP           *mesh.FakeIPPool
-	LocalMeshNodeID  string
-	LocalMeshVIPs    map[string]bool
-	AdminHandler     AdminHandler
-	ModeBTable       *mesh.ModeBTable
-	TUNConfig        *config.TUNConfig
-	MeshNetwork      *net.IPNet
-	IsMeshIP         func(ip net.IP) bool
-	IsLocalSubnetIP  func(ip net.IP) bool
-	ResolveForDirect func(domain string) ([]net.IP, error)
-	LocalConsoleAddr string
+	FakeIP            *mesh.FakeIPPool
+	LocalMeshNodeID   string
+	LocalMeshVIPs     map[string]bool
+	AdminHandler      AdminHandler
+	ModeBTable        *mesh.ModeBTable
+	TUNConfig         *config.TUNConfig
+	MeshNetwork       *net.IPNet
+	IsMeshIP          func(ip net.IP) bool
+	IsMeshUnreachable func(ip net.IP) bool
+	IsLocalSubnetIP   func(ip net.IP) bool
+	ResolveForDirect  func(domain string) ([]net.IP, error)
+	LocalConsoleAddr  string
 }
 
 // NewConnectionHandler creates a new ConnectionHandler with the given configuration.
 func NewConnectionHandler(cfg ConnectionHandlerConfig) *ConnectionHandler {
 	return &ConnectionHandler{
-		fakeIP:           cfg.FakeIP,
-		localMeshNodeID:  cfg.LocalMeshNodeID,
-		localMeshVIPs:    cfg.LocalMeshVIPs,
-		adminHandler:     cfg.AdminHandler,
-		modeBTable:       cfg.ModeBTable,
-		tunConfig:        cfg.TUNConfig,
-		meshNetwork:      cfg.MeshNetwork,
-		isMeshIP:         cfg.IsMeshIP,
-		isLocalSubnetIP:  cfg.IsLocalSubnetIP,
-		resolveForDirect: cfg.ResolveForDirect,
-		localConsoleAddr: cfg.LocalConsoleAddr,
+		fakeIP:            cfg.FakeIP,
+		localMeshNodeID:   cfg.LocalMeshNodeID,
+		localMeshVIPs:     cfg.LocalMeshVIPs,
+		adminHandler:      cfg.AdminHandler,
+		modeBTable:        cfg.ModeBTable,
+		tunConfig:         cfg.TUNConfig,
+		meshNetwork:       cfg.MeshNetwork,
+		isMeshIP:          cfg.IsMeshIP,
+		isMeshUnreachable: cfg.IsMeshUnreachable,
+		isLocalSubnetIP:   cfg.IsLocalSubnetIP,
+		resolveForDirect:  cfg.ResolveForDirect,
+		localConsoleAddr:  cfg.LocalConsoleAddr,
 	}
 }
 
@@ -275,6 +282,13 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 		return
 	}
 
+	if !relaySlots.tryAcquire() {
+		util.LogModuleWarn("handler", "[%s] [%s] active relay limit reached (max=%d), rejecting %s:%d",
+			inbound, connID, relaySlots.max, dstAddr, dstPort)
+		return
+	}
+	defer relaySlots.release()
+
 	// A fabric address with no owner route means the peer is offline or not yet
 	// learned. Reject it here: pushing it through proxy rules would try to dial
 	// a mesh address outward and hang or fail confusingly.
@@ -406,6 +420,12 @@ func (h *ConnectionHandler) HandleTCPConn(conn net.Conn, srcAddr string, srcPort
 		// the OS network stack; they must go through the mesh network's gVisor
 		// netstack.
 		if ip := net.ParseIP(dialAddr); ip != nil && h.isMeshIP != nil && h.isMeshIP(ip) {
+			if h.isMeshUnreachable != nil && h.isMeshUnreachable(ip) {
+				err := fmt.Errorf("mesh destination %s has no route", dialAddr)
+				util.LogModuleWarn("handler", "[%s] [%s] mesh dial %s:%d rejected: %v", inbound, connID, dialAddr, resolvedPort, err)
+				rec.Fail(err)
+				return
+			}
 			util.LogModuleDebug("handler", "[TCP-DEBUG] [%s] mesh IP detected: %s, using MeshDial", connID, dialAddr)
 			var fwdKey string
 			targetConn, fwdKey, err = dialer.MeshDial(dialAddr, resolvedPort, srcAddr, inbound, modeBMapping)
@@ -455,7 +475,10 @@ func (h *ConnectionHandler) isUnroutableMeshDst(dstAddr, domain string) bool {
 		return false
 	}
 	if h.isMeshIP != nil && h.isMeshIP(ip) {
-		return false
+		if h.isMeshUnreachable == nil || !h.isMeshUnreachable(ip) {
+			return false
+		}
+		return true
 	}
 	// Addresses in the fake-IP allocation range are handled by the stale
 	// fake-IP check that runs before this guard.
@@ -495,6 +518,12 @@ func (h *ConnectionHandler) HandleUDPConn(netstackConn net.Conn, srcAddr string,
 	if inbound == "" {
 		inbound = "TUN"
 	}
+	if !relaySlots.tryAcquire() {
+		util.LogModuleWarn("handler", "[%s] active relay limit reached (max=%d), rejecting UDP %s:%d",
+			inbound, relaySlots.max, dstAddr, dstPort)
+		return
+	}
+	defer relaySlots.release()
 
 	// Check if this is a Fake-IP: restore original domain.
 	var domain string
@@ -674,16 +703,74 @@ func proxyDesc(p *config.Proxy) string {
 // upstream with a 10 s no-progress timeout (send_timeout) then closes the
 // connection. A 4 KiB step keeps the next target read within ~1-3 s even in
 // that state, at a negligible syscall cost at normal throughput.
-const relayCopyBufSize = 4 * 1024
+const (
+	relayCopyBufSize = 4 * 1024
+
+	defaultMaxActiveRelays  = 3000
+	defaultRelayIdleTimeout = 30 * time.Minute
+)
+
+var (
+	relaySlots            = newRelayLimiter(relayMaxActiveFromEnv())
+	relayIdleTimeout      = relayIdleTimeoutFromEnv()
+	relayIdlePollInterval = 30 * time.Second
+)
+
+// relayLimiter is the process-wide active relay fuse. It bounds memory when
+// a routing/retry storm would otherwise accumulate unbounded hung relays.
+type relayLimiter struct {
+	max    int64
+	active atomic.Int64
+}
+
+func newRelayLimiter(max int64) *relayLimiter {
+	if max <= 0 {
+		max = defaultMaxActiveRelays
+	}
+	return &relayLimiter{max: max}
+}
+
+func (l *relayLimiter) tryAcquire() bool {
+	for {
+		cur := l.active.Load()
+		if cur >= l.max {
+			return false
+		}
+		if l.active.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (l *relayLimiter) release() {
+	l.active.Add(-1)
+}
+
+func relayMaxActiveFromEnv() int64 {
+	if v := strings.TrimSpace(os.Getenv("PHAETHON_MAX_RELAYS")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultMaxActiveRelays
+}
+
+func relayIdleTimeoutFromEnv() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("PHAETHON_RELAY_IDLE_TIMEOUT_SECONDS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return defaultRelayIdleTimeout
+}
 
 // relay copies data bidirectionally between conn and target.
-// No idle timeout: a middlebox must not cap connection lifetime — idle
-// connections are cleaned up by TCP keepalive (gVisor/OS) when the peer
-// actually dies, not by an application-level guess.
-// Direction policy: a clean EOF on one side propagates via CloseWrite so
-// half-close semantics survive (Close fallback); any real read/write error
-// hard-closes both sides so the blocked reverse direction unblocks and the
-// caller's deferred cleanup (gVisor endpoints) runs.
+// Idle connections with no data in either direction for relayIdleTimeout are
+// closed by a watchdog (safety fuse; TCP keepalive alone cannot reclaim hung
+// relays promptly). Direction policy: a clean EOF on one side propagates via
+// CloseWrite so half-close semantics survive (Close fallback); any real
+// read/write error hard-closes both sides so the blocked reverse direction
+// unblocks and the caller's deferred cleanup (gVisor endpoints) runs.
 func relay(conn, target net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -693,6 +780,45 @@ func relay(conn, target net.Conn) {
 	// compared line by line when a connection freezes.
 	pair := relayPairSummary(conn, target)
 
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+	touch := func() { lastActive.Store(time.Now().UnixNano()) }
+
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			conn.Close()
+			target.Close()
+		})
+	}
+
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		timeout := relayIdleTimeout
+		if timeout <= 0 {
+			return
+		}
+		interval := relayIdlePollInterval
+		if interval <= 0 {
+			interval = 30 * time.Second
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if time.Since(time.Unix(0, lastActive.Load())) > timeout {
+					util.LogModuleInfo("relay", "[%s] idle for %v, closing both", pair, timeout)
+					closeBoth()
+					return
+				}
+			case <-stopWatch:
+				return
+			}
+		}
+	}()
+
 	go func() {
 		defer wg.Done()
 		buf := make([]byte, relayCopyBufSize)
@@ -700,12 +826,13 @@ func relay(conn, target net.Conn) {
 		for {
 			n, err := conn.Read(buf)
 			if n > 0 {
+				touch()
 				if _, werr := target.Write(buf[:n]); werr != nil {
 					util.LogModuleInfo("relay", "[%s] left->right write fail bytes=%d err=%v, closing both", pair, total, werr)
-					conn.Close()
-					target.Close()
+					closeBoth()
 					return
 				}
+				touch()
 				total += int64(n)
 			}
 			if err != nil {
@@ -714,8 +841,7 @@ func relay(conn, target net.Conn) {
 					util.CloseWriteOrClose(target)
 				} else {
 					util.LogModuleInfo("relay", "[%s] left->right read fail bytes=%d err=%v, closing both", pair, total, err)
-					conn.Close()
-					target.Close()
+					closeBoth()
 				}
 				return
 			}
@@ -729,12 +855,13 @@ func relay(conn, target net.Conn) {
 		for {
 			n, err := target.Read(buf)
 			if n > 0 {
+				touch()
 				if _, werr := conn.Write(buf[:n]); werr != nil {
 					util.LogModuleInfo("relay", "[%s] right->left write fail bytes=%d err=%v, closing both", pair, total, werr)
-					conn.Close()
-					target.Close()
+					closeBoth()
 					return
 				}
+				touch()
 				total += int64(n)
 			}
 			if err != nil {
@@ -743,8 +870,7 @@ func relay(conn, target net.Conn) {
 					util.CloseWriteOrClose(conn)
 				} else {
 					util.LogModuleInfo("relay", "[%s] right->left read fail bytes=%d err=%v, closing both", pair, total, err)
-					conn.Close()
-					target.Close()
+					closeBoth()
 				}
 				return
 			}

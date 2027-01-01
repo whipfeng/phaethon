@@ -48,6 +48,48 @@ func TestRouteSelectorLocalStack(t *testing.T) {
 	}
 }
 
+// TestRouteSelectorMeshUnreachableDrops pins D27: an assigned mesh subnet with
+// no usable route must be dropped (Drop=true, LocalStack=false), never
+// delivered to the local TCP forwarder.
+func TestRouteSelectorMeshUnreachableDrops(t *testing.T) {
+	_, localSubnet, err := net.ParseCIDR("100.64.1.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, peerSubnet, err := net.ParseCIDR("100.64.2.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := tcpip.AddrFrom4([4]byte{100, 64, 2, 9})
+	var notified []net.IP
+	selector := NewRouteSelector(&RouteSelectorConfig{
+		LocalSubnet: localSubnet,
+		SelectRoute: func(src, dst net.IP) (SelectRouteResult, bool) {
+			return SelectRouteResult{}, false
+		},
+		IsMeshSubnet: func(ip net.IP) bool {
+			return peerSubnet.Contains(ip)
+		},
+		OnMeshUnreachable: func(ip net.IP) {
+			notified = append(notified, ip)
+		},
+	})
+
+	decision := selector(tcpip.Address{}, dst)
+	if !decision.Drop {
+		t.Fatal("mesh unreachable destination must set Drop=true")
+	}
+	if decision.LocalStack {
+		t.Fatal("mesh unreachable destination must not set LocalStack=true")
+	}
+	if decision.Cacheable {
+		t.Fatal("mesh unreachable drop must not be cached")
+	}
+	if len(notified) != 1 || !notified[0].Equal(net.IP{100, 64, 2, 9}) {
+		t.Fatalf("OnMeshUnreachable calls = %v, want [100.64.2.9]", notified)
+	}
+}
+
 // TestRouteSelectorMarksMeshEgress pins that every SelectRoute forwarding
 // decision — direct LinkNIC (branch 2) and IPIP (branch 3) alike — carries the
 // overlay inner budget via MeshEgress, while local branches do not. A branch-2

@@ -78,6 +78,89 @@ func TestUnroutableMeshDst(t *testing.T) {
 	if h.isUnroutableMeshDst("100.64.2.9", "example.com") {
 		t.Fatal("domain target must not be rejected")
 	}
+
+	// Known mesh subnet (owner route exists in route trie) but currently no
+	// usable next hop: must also be rejected before MeshDial.
+	hUnreachable := NewConnectionHandler(ConnectionHandlerConfig{
+		MeshNetwork: netCIDR,
+		IsMeshIP:    func(ip net.IP) bool { return routed[ip.String()] },
+		IsMeshUnreachable: func(ip net.IP) bool {
+			return ip.String() == "100.64.1.9"
+		},
+	})
+	if !hUnreachable.isUnroutableMeshDst("100.64.1.9", "") {
+		t.Fatal("mesh subnet without next hop must be rejected")
+	}
+}
+
+func TestRelayLimiterRejectsWhenFull(t *testing.T) {
+	old := relaySlots
+	relaySlots = newRelayLimiter(2)
+	defer func() { relaySlots = old }()
+
+	if !relaySlots.tryAcquire() || !relaySlots.tryAcquire() {
+		t.Fatal("first two slots must be acquired")
+	}
+	if relaySlots.tryAcquire() {
+		t.Fatal("slot beyond max must be rejected")
+	}
+	relaySlots.release()
+	if !relaySlots.tryAcquire() {
+		t.Fatal("released slot must be reusable")
+	}
+}
+
+func TestHandleTCPConnRejectsAtRelayLimit(t *testing.T) {
+	old := relaySlots
+	relaySlots = newRelayLimiter(1)
+	defer func() { relaySlots = old }()
+	if !relaySlots.tryAcquire() {
+		t.Fatal("setup acquire failed")
+	}
+
+	h := NewConnectionHandler(ConnectionHandlerConfig{})
+	conn := &relayTestConn{}
+	done := make(chan struct{})
+	go func() {
+		h.HandleTCPConn(conn, "192.0.2.10", 12345, "203.0.113.10", 443, "TUN", nil)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("HandleTCPConn did not reject when relay limit was reached")
+	}
+	conn.mu.Lock()
+	closed := conn.closed
+	conn.mu.Unlock()
+	if !closed {
+		t.Fatal("rejected connection must be closed")
+	}
+}
+
+func TestRelayIdleTimeoutClosesBoth(t *testing.T) {
+	oldTimeout, oldPoll := relayIdleTimeout, relayIdlePollInterval
+	relayIdleTimeout = 50 * time.Millisecond
+	relayIdlePollInterval = 10 * time.Millisecond
+	defer func() {
+		relayIdleTimeout = oldTimeout
+		relayIdlePollInterval = oldPoll
+	}()
+
+	c1, c2 := net.Pipe()
+	t1, t2 := net.Pipe()
+	defer c2.Close()
+	defer t2.Close()
+	done := make(chan struct{})
+	go func() {
+		relay(c1, t1)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle relay was not closed")
+	}
 }
 
 // 内建 SSH/控制台/E2E 只在控制台 LIP 上暴露；本机其它地址（VIP/GIP/hostIP）

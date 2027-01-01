@@ -21,6 +21,7 @@ const (
 	e2eSessionTTL   = 10 * time.Minute
 	e2eRekeyEvery   = 30 * time.Minute
 	e2eRetiredTTL   = 2 * time.Minute
+	e2eDialTimeout  = 10 * time.Second
 )
 
 // Recent small packets kept for replay after a recovery handshake. The first
@@ -218,26 +219,9 @@ func (m *MeshManager) dialE2E(ctx context.Context, peer string) (net.Conn, error
 		return nil, fmt.Errorf("e2e: console address for %s unknown", peer)
 	}
 	addr := net.JoinHostPort(console, strconv.Itoa(e2e.ControlPort))
-	type res struct {
-		conn net.Conn
-		err  error
-	}
-	ch := make(chan res, 1)
-	go func() {
-		c, err := m.netstack.NetDial("tcp", addr)
-		ch <- res{conn: c, err: err}
-	}()
-	select {
-	case r := <-ch:
-		return r.conn, r.err
-	case <-ctx.Done():
-		go func() {
-			if r := <-ch; r.conn != nil {
-				_ = r.conn.Close()
-			}
-		}()
-		return nil, ctx.Err()
-	}
+	dialCtx, cancel := context.WithTimeout(ctx, e2eDialTimeout)
+	defer cancel()
+	return m.netstack.NetDialContext(dialCtx, "tcp", addr)
 }
 
 // sealE2E is the netstack hook: it seals an inner packet for egress, splitting

@@ -51,6 +51,11 @@ var GlobalModeBTable interface {
 // before sending SYN. Set by main_engine.go.
 var GlobalNetstackDialWithModeBFunc func(network, addr string, clientAddr string, inbound string, mapping *config.Mapping) (net.Conn, error)
 
+// GlobalNetstackDialWithModeBContextFunc is the context-aware variant used by
+// MeshDial so an unreachable mesh destination cannot block a forwarder
+// connection indefinitely. Set by main_engine.go.
+var GlobalNetstackDialWithModeBContextFunc func(ctx context.Context, network, addr string, clientAddr string, inbound string, mapping *config.Mapping) (net.Conn, error)
+
 // GlobalNetstackDialV2Func dials a TCP connection with a per-endpoint RouteFunc
 // for v2 proxy connections. Set by main_engine.go. The routeFunc parameter is
 // called by the gVisor fork's TCP connect path to determine IPIP routing.
@@ -70,6 +75,11 @@ func UnregisterModeB(proto byte, dstAddr string, dstPort int, srcPort uint16) {
 	dstKey := net.JoinHostPort(dstAddr, strconv.Itoa(dstPort))
 	GlobalModeBTable.Unregister(proto, dstKey, srcPort)
 }
+
+// meshDialTimeout bounds a forwarder's outbound MeshDial. Unreachable mesh
+// destinations are rejected immediately by the RouteSelector Drop decision;
+// this timeout covers the remaining connect hangs.
+const meshDialTimeout = 15 * time.Second
 
 // MeshDial dials destination through mesh network.
 // Registers in ModeBTable before sending SYN, ensuring the forwarder can find
@@ -108,7 +118,15 @@ func MeshDial(dstAddr string, dstPort int, clientAddr string, inbound string, ma
 
 	util.LogModuleInfo("bind", "netstack dialing %s (original dst=%s:%d, domain=%s)", targetAddr, dstAddr, dstPort, dstAddr)
 	netstackDialStart := time.Now()
-	conn, err := GlobalNetstackDialWithModeBFunc("tcp", targetAddr, clientAddr, inbound, mapping)
+	var conn net.Conn
+	var err error
+	if GlobalNetstackDialWithModeBContextFunc != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), meshDialTimeout)
+		conn, err = GlobalNetstackDialWithModeBContextFunc(ctx, "tcp", targetAddr, clientAddr, inbound, mapping)
+		cancel()
+	} else {
+		conn, err = GlobalNetstackDialWithModeBFunc("tcp", targetAddr, clientAddr, inbound, mapping)
+	}
 	netstackDialDuration := time.Since(netstackDialStart)
 	if err != nil {
 		util.LogModuleWarn("bind", "netstack dial failed for %s after %v: %v", targetAddr, netstackDialDuration, err)

@@ -18,9 +18,11 @@ var (
 )
 
 const (
-	ensureBackoff     = 5 * time.Second
-	defaultRekeyEvery = 30 * time.Minute
-	defaultRetiredTTL = 2 * time.Minute
+	ensureBackoff        = 1 * time.Second
+	ensureBackoffMax     = 60 * time.Second
+	ensureHandshakeLimit = 45 * time.Second
+	defaultRekeyEvery    = 30 * time.Minute
+	defaultRetiredTTL    = 2 * time.Minute
 )
 
 // ManagerConfig wires the session manager to the mesh.
@@ -50,11 +52,17 @@ type managedSession struct {
 	err      error
 	created  time.Time
 	lastUsed time.Time
+	cancel   context.CancelFunc
 }
 
 type retiredSession struct {
 	sess    *Session
 	expires time.Time
+}
+
+type backoffState struct {
+	until time.Time
+	delay time.Duration
 }
 
 // Manager caches one E2E session per peer, single-flights handshakes, rekeys
@@ -67,7 +75,7 @@ type Manager struct {
 	sessions map[string]*managedSession
 	retired  map[string][]retiredSession
 	rekeying map[string]bool
-	backoff  map[string]time.Time
+	backoff  map[string]backoffState
 	closed   bool
 }
 
@@ -86,7 +94,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		sessions: make(map[string]*managedSession),
 		retired:  make(map[string][]retiredSession),
 		rekeying: make(map[string]bool),
-		backoff:  make(map[string]time.Time),
+		backoff:  make(map[string]backoffState),
 	}
 }
 
@@ -98,6 +106,9 @@ func (m *Manager) Get(ctx context.Context, peer string) (*Session, error) {
 	}
 	if m.cfg.ConfigForPeer == nil {
 		return nil, ErrNoConfig
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	m.mu.Lock()
@@ -130,24 +141,51 @@ func (m *Manager) Get(ctx context.Context, peer string) (*Session, error) {
 			}
 		}
 	}
-	e := &managedSession{ready: make(chan struct{})}
+	attemptCtx, cancel := context.WithCancel(ctx)
+	e := &managedSession{ready: make(chan struct{}), cancel: cancel}
 	m.sessions[peer] = e
 	m.mu.Unlock()
 
-	sess, err := m.dialAndHandshake(ctx, peer)
+	sess, err := m.dialAndHandshake(attemptCtx, peer)
+	m.finishAttempt(peer, e, sess, err)
+	return sess, err
+}
 
+// finishAttempt publishes one handshake result to waiters, removes the
+// in-flight placeholder on failure and advances the exponential backoff.
+func (m *Manager) finishAttempt(peer string, e *managedSession, sess *Session, err error) {
 	m.mu.Lock()
 	e.sess, e.err = sess, err
-	close(e.ready)
-	e.ready = nil
+	if e.cancel != nil {
+		e.cancel()
+		e.cancel = nil
+	}
+	if e.ready != nil {
+		close(e.ready)
+		e.ready = nil
+	}
 	if err != nil {
-		delete(m.sessions, peer)
+		if cur, ok := m.sessions[peer]; ok && cur == e {
+			delete(m.sessions, peer)
+		}
+		m.recordBackoffLocked(peer, m.cfg.Now())
 	} else {
+		delete(m.backoff, peer)
 		e.created = m.cfg.Now()
 		e.lastUsed = e.created
 	}
 	m.mu.Unlock()
-	return sess, err
+}
+
+func (m *Manager) recordBackoffLocked(peer string, now time.Time) {
+	delay := ensureBackoff
+	if b, ok := m.backoff[peer]; ok && b.delay > 0 {
+		delay = b.delay * 2
+	}
+	if delay > ensureBackoffMax {
+		delay = ensureBackoffMax
+	}
+	m.backoff[peer] = backoffState{until: now.Add(delay), delay: delay}
 }
 
 func (m *Manager) dialAndHandshake(ctx context.Context, peer string) (*Session, error) {
@@ -189,8 +227,11 @@ func (m *Manager) Peek(peer string) (*Session, bool) {
 }
 
 // Ensure starts (or joins) a background handshake for peer. It never blocks the
-// caller and applies a short failure backoff so a peer without E2E support does
-// not trigger a handshake storm from the packet path.
+// caller and applies exponential failure backoff (1s → 2s → … → 60s) so a peer
+// without E2E support does not trigger a handshake storm from the packet path.
+// The in-flight placeholder is inserted under the lock before the goroutine is
+// spawned, so concurrent Ensure calls never create more than one handshake
+// attempt per peer.
 func (m *Manager) Ensure(peer string) {
 	m.mu.Lock()
 	if m.closed {
@@ -201,21 +242,19 @@ func (m *Manager) Ensure(peer string) {
 		m.mu.Unlock()
 		return
 	}
-	if until, ok := m.backoff[peer]; ok && m.cfg.Now().Before(until) {
+	if b, ok := m.backoff[peer]; ok && m.cfg.Now().Before(b.until) {
 		m.mu.Unlock()
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), ensureHandshakeLimit)
+	e := &managedSession{ready: make(chan struct{}), cancel: cancel}
+	m.sessions[peer] = e
 	m.mu.Unlock()
 
 	go func() {
-		_, err := m.Get(context.Background(), peer)
-		m.mu.Lock()
-		if err != nil {
-			m.backoff[peer] = m.cfg.Now().Add(ensureBackoff)
-		} else {
-			delete(m.backoff, peer)
-		}
-		m.mu.Unlock()
+		sess, err := m.dialAndHandshake(ctx, peer)
+		m.finishAttempt(peer, e, sess, err)
+		cancel()
 		if err != nil && m.cfg.OnError != nil {
 			m.cfg.OnError(peer, err)
 		}
@@ -272,7 +311,9 @@ func (m *Manager) rekey(peer string) {
 		m.finishRekey(peer, nil, err)
 		return
 	}
-	conn, err := m.cfg.Dial(context.Background(), peer)
+	ctx, cancel := context.WithTimeout(context.Background(), ensureHandshakeLimit)
+	defer cancel()
+	conn, err := m.cfg.Dial(ctx, peer)
 	if err != nil {
 		m.finishRekey(peer, nil, err)
 		return
@@ -337,10 +378,20 @@ func (m *Manager) Sweep() {
 	m.RekeyStale(now)
 }
 
-// Close drops a cached session (the transport is owned by the caller).
+// Close drops a cached session (the transport is owned by the caller). An
+// in-flight handshake is cancelled but keeps its placeholder until it finishes,
+// so a new Ensure cannot overlap with an attempt that has not failed yet.
 func (m *Manager) Close(peer string) {
 	m.mu.Lock()
-	delete(m.sessions, peer)
+	if e, ok := m.sessions[peer]; ok {
+		if e.ready != nil {
+			if e.cancel != nil {
+				e.cancel()
+			}
+		} else {
+			delete(m.sessions, peer)
+		}
+	}
 	m.mu.Unlock()
 }
 
@@ -348,6 +399,11 @@ func (m *Manager) Close(peer string) {
 func (m *Manager) CloseAll() {
 	m.mu.Lock()
 	m.closed = true
+	for _, e := range m.sessions {
+		if e.ready != nil && e.cancel != nil {
+			e.cancel()
+		}
+	}
 	m.sessions = make(map[string]*managedSession)
 	m.retired = make(map[string][]retiredSession)
 	m.mu.Unlock()

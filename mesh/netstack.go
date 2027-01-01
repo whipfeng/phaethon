@@ -1076,6 +1076,18 @@ func (n *Netstack) IsLocalMeshVIP(ip net.IP) bool {
 
 // NetDial dials a connection through the netstack.
 func (n *Netstack) NetDial(network, addr string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	return n.NetDialContext(ctx, network, addr)
+}
+
+// NetDialContext is NetDial with caller-provided cancellation/deadline.
+// TCP connect aborts promptly on ctx cancellation (dialTCP closes the endpoint
+// and the pending SYN); the caller owns the timeout budget.
+func (n *Netstack) NetDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	util.LogModuleDebug("netstack", "netstack: NetDial called with network=%s addr=%s", network, addr)
 	n.mu.Lock()
 	running := n.running
@@ -1111,9 +1123,6 @@ func (n *Netstack) NetDial(network, addr string) (net.Conn, error) {
 		Port: uint16(portNum),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-
 	switch network {
 	case "tcp", "tcp4":
 		util.LogModuleDebug("netstack", "netstack: DialContextTCP to %s:%d", host, portNum)
@@ -1125,6 +1134,9 @@ func (n *Netstack) NetDial(network, addr string) (net.Conn, error) {
 		util.LogModuleDebug("netstack", "netstack: DialContextTCP succeeded to %s:%d", host, portNum)
 		return conn, nil
 	case "udp", "udp4":
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return gonet.DialUDP(ns, nil, &remoteAddr, ipv4.ProtocolNumber)
 	default:
 		return nil, fmt.Errorf("netstack dial: unsupported network: %s", network)
@@ -1316,6 +1328,17 @@ func (n *Netstack) NetDialWithPreConnect(network, addr string, preConnect func(d
 // NetDialWithModeB dials through the netstack and registers in ModeBTable before sending SYN.
 // This ensures the forwarder can find the entry for local loopback cases.
 func (n *Netstack) NetDialWithModeB(network, addr string, clientAddr string, inbound string, mapping *config.Mapping, modeBTable *ModeBTable) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	return n.NetDialWithModeBContext(ctx, network, addr, clientAddr, inbound, mapping, modeBTable)
+}
+
+// NetDialWithModeBContext is NetDialWithModeB with caller-provided
+// cancellation/deadline for the connect phase.
+func (n *Netstack) NetDialWithModeBContext(ctx context.Context, network, addr string, clientAddr string, inbound string, mapping *config.Mapping, modeBTable *ModeBTable) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dialStart := time.Now()
 	util.LogModuleInfo("netstack", "[NETSTACK-DIAL] starting: network=%s addr=%s client=%s inbound=%s", network, addr, clientAddr, inbound)
 	n.mu.Lock()
@@ -1356,9 +1379,6 @@ func (n *Netstack) NetDialWithModeB(network, addr string, clientAddr string, inb
 		Addr: tcpip.AddrFrom4(arr),
 		Port: uint16(portNum),
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
 
 	if network != "tcp" && network != "tcp4" {
 		util.LogModuleWarn("netstack", "[NETSTACK-DIAL] failed: unsupported network: %s", network)
@@ -1429,6 +1449,9 @@ func (n *Netstack) NetDialWithModeB(network, addr string, clientAddr string, inb
 	select {
 	case <-ctx.Done():
 		util.LogModuleWarn("netstack", "[NETSTACK-DIAL] context done before connect")
+		if modeBTable != nil {
+			modeBTable.Unregister(6, net.JoinHostPort(host, port), srcPort)
+		}
 		ep.Close()
 		return nil, ctx.Err()
 	default:
@@ -1443,6 +1466,9 @@ func (n *Netstack) NetDialWithModeB(network, addr string, clientAddr string, inb
 		select {
 		case <-ctx.Done():
 			util.LogModuleWarn("netstack", "[NETSTACK-DIAL] context timeout while waiting for connect")
+			if modeBTable != nil {
+				modeBTable.Unregister(6, net.JoinHostPort(host, port), srcPort)
+			}
 			ep.Close()
 			return nil, ctx.Err()
 		case <-notifyCh:

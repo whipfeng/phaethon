@@ -197,18 +197,18 @@ func NewRouteSelector(cfg *RouteSelectorConfig) stack.RouteSelector {
 
 		// Branch 4a (D27): the destination is an assigned mesh subnet but no
 		// route matched — the link is down or the topology has not converged.
-		// Drop it explicitly (counted) instead of treating it as an unknown
-		// local destination, so the failure is visible and the upper layer can
-		// retry once routing recovers.
+		// Drop it explicitly (counted) instead of delivering it to the local
+		// stack: local delivery would feed the TCP forwarder, which dials the
+		// same mesh destination again through MeshDial and self-amplifies into
+		// an unbounded relay loop. The upper layer retries once routing recovers.
 		if cfg.IsMeshSubnet != nil && cfg.IsMeshSubnet(dstIP) {
 			if cfg.OnMeshUnreachable != nil {
 				cfg.OnMeshUnreachable(dstIP)
 			}
-			util.LogModuleDebug("route", "[ROUTE-SELECTOR] dst=%s branch=4a mesh_unreachable (no route)", dstIP)
+			util.LogModuleDebug("route", "[ROUTE-SELECTOR] dst=%s branch=4a mesh_unreachable (drop)", dstIP)
 			return stack.RouteDecision{
-				EgressNIC:  1,
-				LocalStack: true,
-				Cacheable:  false,
+				Drop:      true,
+				Cacheable: false,
 			}
 		}
 

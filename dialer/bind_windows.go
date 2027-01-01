@@ -54,6 +54,7 @@ func (b *BindContext) bindSocket(c syscall.RawConn, dst net.IP) error {
 	if idx <= 0 {
 		return nil
 	}
+	util.LogModuleDebug("bind", "bindSocket dst=%v idx=%d tunLuid=%x", dst, idx, b.TUNLUID)
 
 	var sockErr error
 	err := c.Control(func(fd uintptr) {

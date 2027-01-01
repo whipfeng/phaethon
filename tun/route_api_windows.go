@@ -5,6 +5,7 @@ package tun
 import (
 	"fmt"
 	"net"
+	"os/exec"
 	"strings"
 	"unsafe"
 
@@ -392,6 +393,28 @@ func getForwardingEnabledAPI(name string) (bool, error) {
 	return row.ForwardingEnabled != 0, nil
 }
 
+// netshSetIPv4Interface applies IPv4 interface settings through netsh.
+// SetIpInterfaceEntry(AF_INET) returns ERROR_INVALID_PARAMETER (0x57) on
+// Windows 11 24H2 build 26200+; netsh updates the same IPv4 row reliably and is
+// used as the fallback for per-interface settings (forwarding/weak-host/MTU).
+func netshSetIPv4Interface(name string, settings ...string) error {
+	args := []string{"interface", "ipv4", "set", "interface", name}
+	args = append(args, settings...)
+	args = append(args, "store=active")
+	out, err := exec.Command("netsh", args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("netsh %v: %w (%s)", args, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func enabledWord(v bool) string {
+	if v {
+		return "enabled"
+	}
+	return "disabled"
+}
+
 // setForwardingEnabledAPI enables or disables IPv4 forwarding on the named interface.
 func setForwardingEnabledAPI(name string, v bool) error {
 	luid, index, err := getInterfaceLUID(name)
@@ -409,13 +432,27 @@ func setForwardingEnabledAPI(name string, v bool) error {
 	if cur.ForwardingEnabled == want {
 		return nil
 	}
-	return setIpInterfaceEntryAPI(luid, index, func(row *windows.MibIpInterfaceRow) {
+	nativeErr := setIpInterfaceEntryAPI(luid, index, func(row *windows.MibIpInterfaceRow) {
 		row.ForwardingEnabled = want
 	})
+	if nativeErr == nil {
+		return nil
+	}
+	if fallbackErr := netshSetIPv4Interface(name, "forwarding="+enabledWord(v)); fallbackErr != nil {
+		return fmt.Errorf("%v; fallback %w", nativeErr, fallbackErr)
+	}
+	return nil
 }
 
 // setWeakHostSendAPI sets weak-host send on the named interface.
 func setWeakHostSendAPI(name string, v bool) error {
+	send, _, err := getWeakHostStateAPI(name)
+	if err != nil {
+		return err
+	}
+	if send == v {
+		return nil
+	}
 	luid, index, err := getInterfaceLUID(name)
 	if err != nil {
 		return err
@@ -424,13 +461,27 @@ func setWeakHostSendAPI(name string, v bool) error {
 	if v {
 		val = 1
 	}
-	return setIpInterfaceEntryAPI(luid, index, func(row *windows.MibIpInterfaceRow) {
+	nativeErr := setIpInterfaceEntryAPI(luid, index, func(row *windows.MibIpInterfaceRow) {
 		row.WeakHostSend = val
 	})
+	if nativeErr == nil {
+		return nil
+	}
+	if fallbackErr := netshSetIPv4Interface(name, "weakhostsend="+enabledWord(v)); fallbackErr != nil {
+		return fmt.Errorf("%v; fallback %w", nativeErr, fallbackErr)
+	}
+	return nil
 }
 
 // setWeakHostReceiveAPI sets weak-host receive on the named interface.
 func setWeakHostReceiveAPI(name string, v bool) error {
+	_, recv, err := getWeakHostStateAPI(name)
+	if err != nil {
+		return err
+	}
+	if recv == v {
+		return nil
+	}
 	luid, index, err := getInterfaceLUID(name)
 	if err != nil {
 		return err
@@ -439,9 +490,16 @@ func setWeakHostReceiveAPI(name string, v bool) error {
 	if v {
 		val = 1
 	}
-	return setIpInterfaceEntryAPI(luid, index, func(row *windows.MibIpInterfaceRow) {
+	nativeErr := setIpInterfaceEntryAPI(luid, index, func(row *windows.MibIpInterfaceRow) {
 		row.WeakHostReceive = val
 	})
+	if nativeErr == nil {
+		return nil
+	}
+	if fallbackErr := netshSetIPv4Interface(name, "weakhostreceive="+enabledWord(v)); fallbackErr != nil {
+		return fmt.Errorf("%v; fallback %w", nativeErr, fallbackErr)
+	}
+	return nil
 }
 
 // setInterfaceMTUAPI sets the interface MTU through SetIpInterfaceEntry
@@ -452,9 +510,23 @@ func setInterfaceMTUAPI(name string, mtu int) error {
 	if err != nil {
 		return err
 	}
-	return setIpInterfaceEntryAPI(luid, index, func(row *windows.MibIpInterfaceRow) {
+	cur, err := getIpInterfaceEntryAPI(luid, index)
+	if err != nil {
+		return err
+	}
+	if cur.NlMtu == uint32(mtu) {
+		return nil
+	}
+	nativeErr := setIpInterfaceEntryAPI(luid, index, func(row *windows.MibIpInterfaceRow) {
 		row.NlMtu = uint32(mtu)
 	})
+	if nativeErr == nil {
+		return nil
+	}
+	if fallbackErr := netshSetIPv4Interface(name, fmt.Sprintf("mtu=%d", mtu)); fallbackErr != nil {
+		return fmt.Errorf("%v; fallback %w", nativeErr, fallbackErr)
+	}
+	return nil
 }
 
 // setInterfaceMetricAPI sets the interface metric or automatic metric mode.
@@ -463,7 +535,7 @@ func setInterfaceMetricAPI(name string, metric uint32, automatic bool) error {
 	if err != nil {
 		return err
 	}
-	return setIpInterfaceEntryAPI(luid, index, func(row *windows.MibIpInterfaceRow) {
+	nativeErr := setIpInterfaceEntryAPI(luid, index, func(row *windows.MibIpInterfaceRow) {
 		if automatic {
 			row.UseAutomaticMetric = 1
 		} else {
@@ -471,6 +543,17 @@ func setInterfaceMetricAPI(name string, metric uint32, automatic bool) error {
 			row.Metric = metric
 		}
 	})
+	if nativeErr == nil {
+		return nil
+	}
+	setting := fmt.Sprintf("metric=%d", metric)
+	if automatic {
+		setting = "metric=automatic"
+	}
+	if fallbackErr := netshSetIPv4Interface(name, setting); fallbackErr != nil {
+		return fmt.Errorf("%v; fallback %w", nativeErr, fallbackErr)
+	}
+	return nil
 }
 
 // setInterfaceIPAPI sets a static IP address on the interface.

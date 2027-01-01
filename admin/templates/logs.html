@@ -1,26 +1,28 @@
 {{template "layout" .}}
 {{define "content"}}
-<div class="page-content" hx-history="false" style="display:flex; flex-direction:column; flex:1; min-height:0;">
-    <div class="card" style="flex:1; display:flex; flex-direction:column; margin-bottom:0; min-height:0;">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1rem; flex-shrink:0; gap:1rem; flex-wrap:wrap;">
-            <h3 style="margin:0;" data-i18n="logs.title">📋 Logs</h3>
-            <div style="display:flex; align-items:center; gap:1rem;">
+<div class="page-content full-height-page" hx-history="false">
+    <div class="card full-height-card">
+        <div class="page-toolbar log-toolbar">
+            <h3 data-i18n="logs.title">📋 Logs</h3>
+            <div class="toolbar-controls log-controls">
                 <span id="log-active-filter" class="log-filter-chip" style="display:none;" title=""></span>
-                <input type="text" id="log-filter" placeholder="Filter logs..." data-i18n-placeholder="logs.filter" style="padding:0.4rem 0.75rem; border:1px solid var(--border-color); border-radius:6px; background:var(--bg-primary); color:var(--text-primary); font-size:0.85rem; width:200px;">
-                <label style="display:flex; align-items:center; gap:0.5rem; font-size:0.85rem; color:var(--text-secondary); cursor:pointer;">
-                    <input type="checkbox" id="log-errors-only" style="width:16px; height:16px; cursor:pointer;">
-                    <span data-i18n="logs.errorsOnly">只看错误</span>
-                </label>
-                <label style="display:flex; align-items:center; gap:0.5rem; font-size:0.85rem; color:var(--text-secondary); cursor:pointer;">
-                    <input type="checkbox" id="log-auto-scroll" checked style="width:16px; height:16px; cursor:pointer;">
-                    <span data-i18n="logs.autoScroll">Auto-scroll</span>
-                </label>
+                <input type="text" id="log-filter" class="toolbar-input" placeholder="Filter logs..." data-i18n-placeholder="logs.filter">
+                <div class="toolbar-toggles">
+                    <label class="toolbar-check">
+                        <input type="checkbox" id="log-errors-only">
+                        <span data-i18n="logs.errorsOnly">只看错误</span>
+                    </label>
+                    <label class="toolbar-check">
+                        <input type="checkbox" id="log-auto-scroll" checked>
+                        <span data-i18n="logs.autoScroll">Auto-scroll</span>
+                    </label>
+                </div>
             </div>
         </div>
-        <div id="log-status" style="font-size:0.8rem; color:var(--text-muted); margin-bottom:0.5rem; flex-shrink:0;"></div>
+        <div id="log-status" class="log-status-line"></div>
         <!-- No data-i18n here: the panel holds live content, and a later
              i18n.applyTranslations() would overwrite it with "Loading...". -->
-        <pre class="tun-log" id="conn-logs" style="flex:1; max-height:none; margin-bottom:0; overflow-y:auto;">Loading...</pre>
+        <pre class="tun-log full-height-content" id="conn-logs">Loading...</pre>
     </div>
 </div>
 

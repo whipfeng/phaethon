@@ -362,6 +362,17 @@ func listenPacketBound(network, laddr string, dst net.IP, bc *BindContext) (net.
 	if network == "" {
 		network = "udp"
 	}
+	// Go's "udp" listener binds an IPv6 dual-stack wildcard socket on Windows.
+	// IP_UNICAST_IF (IPv4) is ineffective on an AF_INET6 socket, so outbound
+	// IPv4 datagrams fall back to the OS route table (0.0.0.0/1 -> TUN) and
+	// loop back into the forwarder. Force an IPv4 socket for IPv4/no-dst binds.
+	if network == "udp" && (dst == nil || dst.To4() != nil) {
+		if laddr == "" || laddr == ":0" {
+			network = "udp4"
+			laddr = "0.0.0.0:0"
+		}
+	}
+	util.LogModuleDebug("bind", "listenPacketBound network=%s laddr=%s dst=%v", network, laddr, dst)
 
 	lc := net.ListenConfig{}
 

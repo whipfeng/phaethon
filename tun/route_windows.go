@@ -127,41 +127,13 @@ func (r *RouteManager) platformSetup(tunIP string, prefixLen int) error {
 			if err := setWeakHostReceiveAPI(r.DefaultIfaceName, true); err != nil {
 				util.LogModuleWarn("route", "enable physical weakhostreceive fail: %v", err)
 			}
-			// Bypass gateway: allow Windows to forward LAN client packets between
-			// the physical interface and the TUN adapter. Save originals first so
-			// teardown / crash cleanup can restore them.
-			var fwdCopy *bool
-			if r.bypassGateway {
-				if orig, ferr := getForwardingEnabledAPI(r.DefaultIfaceName); ferr == nil {
-					r.originalPhysicalForwarding = orig
-					r.hasOriginalPhysicalForwarding = true
-					util.LogModuleInfo("route", "physical %s original IPv4 forwarding: %v", r.DefaultIfaceName, orig)
-				} else {
-					util.LogModuleWarn("route", "read physical %s IPv4 forwarding fail: %v", r.DefaultIfaceName, ferr)
-				}
-				if ferr := setForwardingEnabledAPI(r.DefaultIfaceName, true); ferr != nil {
-					util.LogModuleWarn("route", "enable IPv4 forwarding on physical %s fail: %v", r.DefaultIfaceName, ferr)
-				} else {
-					util.LogModuleInfo("route", "enabled IPv4 forwarding on physical %s", r.DefaultIfaceName)
-				}
-				if ferr := setForwardingEnabledAPI(r.devName, true); ferr != nil {
-					util.LogModuleWarn("route", "enable IPv4 forwarding on %s fail: %v", r.devName, ferr)
-				} else {
-					util.LogModuleInfo("route", "enabled IPv4 forwarding on %s", r.devName)
-				}
-				if r.hasOriginalPhysicalForwarding {
-					v := r.originalPhysicalForwarding
-					fwdCopy = &v
-				}
-			}
 			// Persist originals so a crash can restore them (D19).
 			recvCopy := r.originalPhysicalWeakHostReceive
 			saveWindowsTunState(windowsTunState{
-				PhysicalIface:      r.DefaultIfaceName,
-				TunIP:              tunIP,
-				DNSServers:         append([]string(nil), r.OriginalDNSServers...),
-				WeakHostRecv:       &recvCopy,
-				PhysicalForwarding: fwdCopy,
+				PhysicalIface: r.DefaultIfaceName,
+				TunIP:         tunIP,
+				DNSServers:    append([]string(nil), r.OriginalDNSServers...),
+				WeakHostRecv:  &recvCopy,
 			})
 		}
 	}
@@ -356,46 +328,11 @@ func bestRouteInterface(dst net.IP) (uint64, uint32) {
 	return bestLuid, bestIdx
 }
 
-// EnsureGatewayRules keeps bypass-gateway IPv4 forwarding enabled on Windows.
-// The gateway health loop calls this every 30s; teardown/disabled modes are no-ops.
-func (r *RouteManager) EnsureGatewayRules() {
-	if !r.bypassGateway || r.teardown.Load() {
-		return
-	}
-	if r.DefaultIfaceName != "" {
-		enabled, err := getForwardingEnabledAPI(r.DefaultIfaceName)
-		if err == nil && !enabled {
-			if err := setForwardingEnabledAPI(r.DefaultIfaceName, true); err != nil {
-				util.LogModuleWarn("route", "ensure IPv4 forwarding on physical %s fail: %v", r.DefaultIfaceName, err)
-			}
-		} else if err != nil {
-			util.LogModuleWarn("route", "read IPv4 forwarding on physical %s fail: %v", r.DefaultIfaceName, err)
-		}
-	}
-	if r.devName != "" {
-		enabled, err := getForwardingEnabledAPI(r.devName)
-		if err == nil && !enabled {
-			if err := setForwardingEnabledAPI(r.devName, true); err != nil {
-				util.LogModuleWarn("route", "ensure IPv4 forwarding on %s fail: %v", r.devName, err)
-			}
-		} else if err != nil {
-			util.LogModuleWarn("route", "read IPv4 forwarding on %s fail: %v", r.devName, err)
-		}
-	}
-}
-
 func (r *RouteManager) platformTeardown() {
 	r.teardown.Store(true)
 	// Restore the physical interface state first: it must not depend
 	// on the TUN adapter still existing (D19).
 	if r.DefaultIfaceName != "" {
-		if r.bypassGateway && r.hasOriginalPhysicalForwarding {
-			if err := setForwardingEnabledAPI(r.DefaultIfaceName, r.originalPhysicalForwarding); err != nil {
-				util.LogModuleWarn("route", "restore IPv4 forwarding on physical %s fail: %v", r.DefaultIfaceName, err)
-			} else {
-				util.LogModuleInfo("route", "restored IPv4 forwarding on physical %s to %v", r.DefaultIfaceName, r.originalPhysicalForwarding)
-			}
-		}
 		if err := setWeakHostReceiveAPI(r.DefaultIfaceName, r.originalPhysicalWeakHostReceive); err != nil {
 			util.LogModuleWarn("route", "restore physical weakhostreceive fail: %v", err)
 		}

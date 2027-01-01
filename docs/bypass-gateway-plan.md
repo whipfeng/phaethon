@@ -1,5 +1,7 @@
 # QG 旁路网关方案
 
+> 旁路网关仅支持 Linux 平台。Windows 与 macOS 明确不支持：Windows 单网卡开启转发会破坏进程源地址约束路由（自身出站回灌 TUN 成环），macOS 无主机转发/NAT 配置。Windows 仅保留本机 TUN 代理模式；需要旁路网关时请使用 Linux 主机或虚拟机。
+
 ## 状态：DNS 架构已验证，待部署旁路网关
 
 目录：`/root/bypass-gateway/`

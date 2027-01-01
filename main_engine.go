@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -41,7 +42,12 @@ func startEngine(meshMgr *mesh.MeshManager, meshConfig *config.MeshConfig, admin
 	}
 
 	tunEnabled := tunConfig != nil && tunConfig.IsEnabled()
-	util.LogModuleInfo("system", "[STARTUP] startEngine: tunConfig=%v tun.enabled=%v bypass=%v dhcp=%v meshMgr=%v", tunConfig != nil, tunEnabled, tunConfig != nil && tunConfig.IsBypassGateway(), tunConfig != nil && tunConfig.IsDHCPEnabled(), meshMgr != nil)
+	bypassSupported := tun.BypassGatewaySupported()
+	bypassRequested := tunConfig != nil && tunConfig.IsBypassGateway()
+	util.LogModuleInfo("system", "[STARTUP] startEngine: tunConfig=%v tun.enabled=%v bypass=%v bypassSupported=%v dhcp=%v meshMgr=%v", tunConfig != nil, tunEnabled, bypassRequested && bypassSupported, bypassSupported, tunConfig != nil && tunConfig.IsDHCPEnabled(), meshMgr != nil)
+	if bypassRequested && !bypassSupported {
+		util.LogModuleWarn("engine", "bypass-gateway requested but not supported on %s; ignoring (Linux only)", runtime.GOOS)
+	}
 
 	// Always attempt residual cleanup: a previous crash can leave routes, DNS
 	// or a persisted Windows adapter even when TUN is now disabled. Cleanup

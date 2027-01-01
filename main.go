@@ -144,11 +144,12 @@ func buildTUNStatus(res *activeResources) map[string]interface{} {
 	tunConfig, _ := db.GetTUNConfig()
 	if res == nil || tunConfig == nil {
 		return map[string]interface{}{
-			"available":     tun.Available(),
-			"enabled":       false,
-			"bypassGateway": false,
-			"dhcpEnabled":   false,
-			"running":       false,
+			"available":              tun.Available(),
+			"enabled":                false,
+			"bypassGateway":          false,
+			"bypassGatewaySupported": tun.BypassGatewaySupported(),
+			"dhcpEnabled":            false,
+			"running":                false,
 			"deviceName":    "",
 			"routes": map[string]interface{}{
 				"applied":           false,
@@ -165,11 +166,13 @@ func buildTUNStatus(res *activeResources) map[string]interface{} {
 		}
 	}
 	enabled := tunConfig.IsEnabled()
+	bypassSupported := tun.BypassGatewaySupported()
 	status := map[string]interface{}{
-		"available":          tun.Available(),
-		"enabled":            enabled,
-		"bypassGateway":      tunConfig.IsBypassGateway(),
-		"dhcpEnabled":        tunConfig.IsDHCPEnabled(),
+		"available":              tun.Available(),
+		"enabled":                enabled,
+		"bypassGateway":          tunConfig.IsBypassGateway() && bypassSupported,
+		"bypassGatewaySupported": bypassSupported,
+		"dhcpEnabled":            tunConfig.IsDHCPEnabled(),
 		"dhcpStaticBindings": tunConfig.DHCPStaticBindings(),
 		"running":            false,
 		"deviceName":         "",

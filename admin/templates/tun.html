@@ -22,6 +22,9 @@
                 <span class="slider"></span>
             </label>
         </div>
+        <div class="tun-header" id="tun-bypass-unsupported" style="display:none;padding-top:0;">
+            <span style="font-size:0.85rem;color:var(--text-muted);" data-i18n="tun.bypassUnsupported">旁路网关仅支持 Linux 平台</span>
+        </div>
         <div class="tun-header" id="tun-dhcp-row" style="display:none;padding-top:0;">
             <span style="font-size:0.85rem;color:var(--text-secondary);" data-i18n="tun.dhcp">DHCP 服务器</span>
             <label class="switch" title="Toggle DHCP server" style="transform:scale(0.8);transform-origin:right center;">
@@ -135,19 +138,24 @@
             toggle.disabled = false;
         }
 
+        var bypassSupported = !!data.bypassGatewaySupported;
         var bypassRow = document.getElementById('tun-bypass-row');
         var bypassToggle = document.getElementById('tun-bypass-toggle');
         if (bypassRow) {
-            bypassRow.style.display = data.available ? 'flex' : 'none';
+            bypassRow.style.display = (data.available && bypassSupported) ? 'flex' : 'none';
         }
         if (bypassToggle) {
             bypassToggle.checked = !!data.bypassGateway;
+        }
+        var bypassUnsupported = document.getElementById('tun-bypass-unsupported');
+        if (bypassUnsupported) {
+            bypassUnsupported.style.display = (data.available && !bypassSupported) ? 'flex' : 'none';
         }
 
         var dhcpRow = document.getElementById('tun-dhcp-row');
         var dhcpToggle = document.getElementById('tun-dhcp-toggle');
         if (dhcpRow) {
-            dhcpRow.style.display = (data.available && data.bypassGateway) ? 'flex' : 'none';
+            dhcpRow.style.display = (data.available && bypassSupported && data.bypassGateway) ? 'flex' : 'none';
         }
         if (dhcpToggle) {
             dhcpToggle.checked = !!data.dhcpEnabled;
@@ -232,7 +240,7 @@
         var bindingsSection = document.getElementById('tun-dhcp-bindings-section');
         var bindingsBody = document.getElementById('tun-dhcp-bindings');
         if (bindingsSection && bindingsBody) {
-            var showBindings = data.available && data.bypassGateway;
+            var showBindings = data.available && bypassSupported && data.bypassGateway;
             bindingsSection.style.display = showBindings ? 'block' : 'none';
             if (showBindings) {
                 var bindings = data.dhcpStaticBindings || [];

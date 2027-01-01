@@ -688,8 +688,17 @@ func (e *Manager) StartTUN() (err error) {
 	// outbound sockets are bound to the correct physical interface by the
 	// dialer package, so proxy traffic does not loop back into TUN.
 	e.routeMgr = NewRouteManager(dev.Name(), dev.GUID())
+	bypassGateway := false
 	if e.tunConfig != nil {
-		e.routeMgr.bypassGateway = e.tunConfig.IsBypassGateway()
+		bypassGateway = e.tunConfig.IsBypassGateway()
+		if bypassGateway && !BypassGatewaySupported() {
+			util.LogModuleWarn("tun", "bypass-gateway is not supported on %s; ignoring (Linux only)", runtime.GOOS)
+			e.logEvent("bypass-gateway is not supported on %s; ignored (Linux only)", runtime.GOOS)
+			bypassGateway = false
+		}
+	}
+	if bypassGateway {
+		e.routeMgr.bypassGateway = true
 	}
 	// On Windows the Wintun adapter LUID is available immediately; passing it in
 	// avoids waiting for the TCP/IP stack to register the adapter by name.
@@ -765,8 +774,7 @@ func (e *Manager) StartTUN() (err error) {
 	}
 
 	// Start DHCP server if bypass-gateway and DHCP are both enabled.
-	if e.tunConfig != nil &&
-		e.tunConfig.IsBypassGateway() && e.tunConfig.IsDHCPEnabled() {
+	if bypassGateway && e.tunConfig.IsDHCPEnabled() {
 		ifaceName := ""
 		if e.tunConfig.DHCP != nil && e.tunConfig.DHCP.Interface != "" {
 			ifaceName = e.tunConfig.DHCP.Interface
@@ -792,7 +800,7 @@ func (e *Manager) StartTUN() (err error) {
 	// loop re-asserts ip_forward + the existing FORWARD tuples after a restart
 	// or a Docker/iptables flush. Without it, a partially failed startup can
 	// leave LAN clients without egress until the next full restart.
-	if e.tunConfig != nil && e.tunConfig.IsBypassGateway() {
+	if bypassGateway {
 		closeCh := e.tunCloseCh
 		e.tunWG.Add(1)
 		go func() {

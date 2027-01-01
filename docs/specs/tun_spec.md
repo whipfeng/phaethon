@@ -17,6 +17,7 @@
 | v0.4.0 | 2026-08-26 | VLESS 接入方式更新为自研 Dialer + DialRouteAware；移除 xray-core / proxyclient 依赖描述 | 工程团队 |
 | v0.5.0 | 2026-08-26 | 取消代理服务器 exclusion route 兜底；保留 LAN/私网 exclusion route；明确不做引擎级内部看门狗 | 工程团队 |
 | v0.6.0 | 2026-09-08 | 新增旁路网关模式、DHCP 服务器规格 | 工程团队 |
+| v0.6.1 | 2027-01-01 | 明确旁路网关仅支持 Linux，Windows/macOS 不支持 | 工程团队 |
 
 ## 1. 概述
 
@@ -238,7 +239,9 @@ DNS 查询 socket 同样应通过 `dialer.DialRouteAware()` 创建，使其复�
 - QG 的物理网卡作为 LAN 客户端的网关
 - TUN 启动后自动配置 `rp_filter`、`ip_forward`、iptables FORWARD 规则
 - iptables FORWARD 规则：`tun0↔eth1` + `eth1→eth1`（同接口转发到真实网关）
-- 仅 Linux 平台支持
+- **仅 Linux 平台支持**。Windows 与 macOS 明确不支持：Windows 单网卡开启接口转发后，系统会忽略 `IP_UNICAST_IF`/源地址绑定，导致 phaethon 自身出站流量回灌 TUN 形成环路；macOS 没有主机转发/NAT 配置。Windows 仅支持本机 TUN 代理模式。
+- 需要旁路网关能力时，应使用 Linux 主机，或在 Windows 上通过虚拟机运行 Linux 节点。
+- 非 Linux 平台收到 `bypass-gateway: true` 时会忽略该配置（运行时与 Admin API 均按未启用处理，PATCH 开启返回 400）。
 
 ### 9.2 配置
 

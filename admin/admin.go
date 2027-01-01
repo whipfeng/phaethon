@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -6534,14 +6535,15 @@ func (s *AdminServer) apiTUN(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		status := map[string]interface{}{
-			"available":     tun.Available(),
-			"enabled":       true,
-			"bypassGateway": false,
-			"dhcpEnabled":   false,
-			"running":       false,
-			"deviceName":    "",
-			"routes":        tun.RouteSnapshot{},
-			"logs":          []string{},
+			"available":              tun.Available(),
+			"enabled":                true,
+			"bypassGateway":          false,
+			"bypassGatewaySupported": tun.BypassGatewaySupported(),
+			"dhcpEnabled":            false,
+			"running":                false,
+			"deviceName":             "",
+			"routes":                 tun.RouteSnapshot{},
+			"logs":                   []string{},
 		}
 		if s.GetTUNStatus != nil {
 			if runtime := s.GetTUNStatus(); runtime != nil {
@@ -6556,7 +6558,7 @@ func (s *AdminServer) apiTUN(w http.ResponseWriter, r *http.Request) {
 				if tunCfg.Enabled != nil {
 					status["enabled"] = *tunCfg.Enabled
 				}
-				status["bypassGateway"] = tunCfg.IsBypassGateway()
+				status["bypassGateway"] = tunCfg.IsBypassGateway() && tun.BypassGatewaySupported()
 				status["dhcpEnabled"] = tunCfg.IsDHCPEnabled()
 				if tunCfg.DHCP != nil {
 					status["dhcpStaticBindings"] = tunCfg.DHCP.StaticBindings
@@ -6603,7 +6605,13 @@ func (s *AdminServer) apiTUN(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Bypass gateway toggle — config-only, takes effect on next TUN start.
+		// Unsupported platforms reject enabling it instead of persisting a
+		// setting that would silently do nothing.
 		if req.BypassGateway != nil {
+			if *req.BypassGateway && !tun.BypassGatewaySupported() {
+				httpError(w, fmt.Sprintf("bypass gateway is only supported on Linux (current: %s)", runtime.GOOS), http.StatusBadRequest)
+				return
+			}
 			s.mu.Lock()
 			tunCfg, _ := db.GetTUNConfig()
 			if tunCfg == nil {
